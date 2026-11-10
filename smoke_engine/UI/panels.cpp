@@ -286,6 +286,7 @@ static ImU32 VizColorU32(const ImVec4& c, float alphaMul = 1.0f) {
 }
 
 static const char* PressureSolverLabel3D(int mode) {
+    // The 3D water path always uses MGPCG now; the smoke path keeps its modes.
     switch (mode) {
         case 0: return "Multigrid";
         case 1: return "RBGS";
@@ -293,6 +294,8 @@ static const char* PressureSolverLabel3D(int mode) {
         default: return "Unknown";
     }
 }
+
+static const char* WaterPressureSolverLabel3D() { return "MGPCG"; }
 
 const char* ActiveWorkspaceLabel(int workspace) {
     switch (workspace) {
@@ -816,18 +819,28 @@ static void DrawViziorHub(MAC2D& sim,
         g_requestSaveLayout = true;
     }
 
-    ImGui::SameLine();
+    // Workspace switch: one button per workspace on two rows, so it stays
+    // reachable in a narrow hub panel (the old combo sat to the right of the
+    // layout buttons and was clipped off-screen at the default dock width).
     ui.activeWorkspace = std::clamp(ui.activeWorkspace, (int)kWorkspaceSmoke2D, (int)kWorkspaceCoupled);
-    ImGui::SetNextItemWidth(170.0f);
-    if (ImGui::BeginCombo("##HubWorkspaceCombo", ActiveWorkspaceLabel(ui.activeWorkspace))) {
-        for (int workspace = kWorkspaceSmoke2D; workspace <= kWorkspaceCoupled; ++workspace) {
-            const bool selected = (ui.activeWorkspace == workspace);
-            if (ImGui::Selectable(ActiveWorkspaceLabel(workspace), selected)) {
-                ui.activeWorkspace = workspace;
+    ImGui::TextDisabled("Workspace");
+    {
+        const int rowA[] = { kWorkspaceSmoke2D, kWorkspaceWater2D, kWorkspaceCoupled };
+        const int rowB[] = { kWorkspaceSmoke3D, kWorkspaceWater3D };
+        auto drawRow = [&](const int* row, int count) {
+            for (int n = 0; n < count; ++n) {
+                const int workspace = row[n];
+                const bool selected = (ui.activeWorkspace == workspace);
+                if (n > 0) ImGui::SameLine(0.0f, 6.0f);
+                if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(kVizAccent.x, kVizAccent.y, kVizAccent.z, 0.45f));
+                if (ImGui::Button(ActiveWorkspaceLabel(workspace))) {
+                    ui.activeWorkspace = workspace;
+                }
+                if (selected) ImGui::PopStyleColor();
             }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
+        };
+        drawRow(rowA, 3);
+        drawRow(rowB, 2);
     }
 
     ImGui::Separator();
@@ -842,7 +855,7 @@ static void DrawViziorHub(MAC2D& sim,
         ImGui::TableSetColumnIndex(1);
         ImGui::TextDisabled("3D numerics");
         ImGui::Text("Smoke: %s", PressureSolverLabel3D(ui.smoke3DPressureSolverMode));
-        ImGui::Text("Water: %s", PressureSolverLabel3D(ui.water3DPressureSolverMode));
+        ImGui::Text("Water: %s", WaterPressureSolverLabel3D());
         ImGui::Text("Smoke active: %d | Water particles: %d", smoke3D.stats().activeCells, water3D.stats().particleCount);
         ImGui::EndTable();
     }
@@ -1560,25 +1573,102 @@ static Actions drawControls(MAC2D& sim,
         ImGui::SameLine();
         if (ImGui::Button("Reset Water 3D")) a.resetWater3DRequested = true;
 
-        const char* solverItems[] = { "Multigrid", "RBGS", "Jacobi" };
-        ui.water3DPressureSolverMode = std::clamp(ui.water3DPressureSolverMode, 0, 2);
-        ImGui::Combo("Water 3D pressure solver", &ui.water3DPressureSolverMode, solverItems, 3);
-        if (ui.water3DPressureSolverMode == 0) {
-            ImGui::SliderInt("Water 3D MG V-cycles", &ui.water3DPressureMGVCycles, 2, 160);
-            ImGui::SliderInt("Water 3D MG coarse iters", &ui.water3DPressureMGCoarseIters, 8, 320);
-            ImGui::SliderFloat("Water 3D MG omega", &ui.water3DPressureMGOmega, 0.1f, 1.95f);
-        } else {
-            ImGui::SliderInt("Water 3D pressure iters", &ui.water3DPressureIters, 20, 2000);
-            ImGui::SliderFloat("Water 3D pressure omega", &ui.water3DPressureOmega, 0.1f, 1.95f);
+        ui.water3DPressureSolverMode = 0;  // MGPCG is the only 3D water solver
+        ImGui::TextDisabled("Pressure: MGPCG | last solve %.2f ms, %d iters, residual %.2e, post-div %.2e",
+                            water3D.stats().pressureMs, water3D.stats().pressureIters,
+                            water3D.stats().pressureResidual, water3D.stats().postProjectionMaxDivergence);
+        ImGui::SliderInt("Water 3D MGPCG max iters", &ui.water3DPressureMGVCycles, 2, 200);
+        ImGui::SliderInt("Water 3D MG coarse sweeps", &ui.water3DPressureMGCoarseIters, 8, 320);
+        ImGui::SliderFloat("Water 3D MG omega (CPU)", &ui.water3DPressureMGOmega, 0.1f, 1.95f);
+        ImGui::SliderInt("Water 3D particles/cell", &ui.water3DParticlesPerCell, 1, 16);
+        ImGui::InputInt("Water 3D max particles", &ui.water3DMaxParticles, 100000, 1000000);
+        ui.water3DMaxParticles = std::clamp(ui.water3DMaxParticles, 10000, 50000000);
+        ImGui::SliderFloat("Water 3D viscosity (m^2/s)", &ui.water3DViscosity, 0.0f, 1.0e-3f, "%.2e", ImGuiSliderFlags_Logarithmic);
+        if (water3D.stats().cudaEnabled) {
+            ImGui::TextDisabled("GPU memory in use: %.0f%%", 100.0f * water3D.stats().deviceMemoryFraction);
         }
         ImGui::Checkbox("Water 3D APIC", &ui.water3DUseAPIC);
         ImGui::BeginDisabled(ui.water3DUseAPIC);
         ImGui::SliderFloat("Water 3D FLIP blend", &ui.water3DFlipBlend, 0.0f, 1.0f);
         ImGui::EndDisabled();
-        ImGui::Checkbox("Water 3D volume preservation", &ui.water3DVolumePreserve);
-        ImGui::SliderFloat("Water 3D preserve strength", &ui.water3DVolumePreserveStrength, 0.0f, 0.25f);
+        ImGui::Checkbox("Water 3D density projection", &ui.water3DDensityProjection);
+        ImGui::SetItemTooltip("Relaxes the particle density back to particles/cell through the pressure solve,\n"
+                              "so poured water raises the level instead of compressing the liquid.");
+        ImGui::SliderFloat("Water 3D density relax time (s)", &ui.water3DDensityRelaxTime, 0.02f, 0.50f);
+        ImGui::TextDisabled("Max density excess: %.0f%%", 100.0f * water3D.stats().maxDensityError);
+        ImGui::Checkbox("Water 3D open top (outflow)", &ui.water3DOpenTop);
+        ImGui::SetItemTooltip("Open: the top is a free surface and liquid that crosses it leaves the box.\nClosed: the top is a wall, nothing is lost.");
+        if (water3D.stats().particlesLeftDomain > 0) {
+            ImGui::TextDisabled("Left through the top: %d particles", water3D.stats().particlesLeftDomain);
+        }
         ImGui::SliderInt("Water 3D relax iters", &ui.water3DRelaxIters, 0, 8);
         ImGui::SliderFloat("Water 3D relax strength", &ui.water3DRelaxStrength, 0.0f, 1.0f);
+        ImGui::Checkbox("Water 3D two-phase air (MultiFLIP)", &ui.water3DTwoPhase);
+        ImGui::SetItemTooltip("Boyd & Bridson 2012: the air is a second incompressible fluid with its own\n"
+                              "particles and velocity field, so trapped air, bubbles, gulping and buoyancy appear.\n"
+                              "Runs on the CPU and the CUDA backend.");
+        if (ui.water3DTwoPhase) {
+            ImGui::SliderFloat("Water 3D air density (kg/m^3)", &ui.water3DAirDensity, 0.1f, 200.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Water 3D surface tension (N/m)", &ui.water3DSurfaceTension, 0.0f, 0.2f, "%.3f");
+            ImGui::SetItemTooltip("Pressure jump sigma * curvature at the interface (water: 0.073 N/m). Needs small time steps.");
+            ImGui::Checkbox("Water 3D volume control", &ui.water3DVolumeControl);
+            ImGui::SetItemTooltip("Holds the level-set liquid volume at the injected volume (paper section 3.5) by inflating or\n"
+                                  "deflating the whole pool. Off by default: the particles conserve the liquid and the density\n"
+                                  "projection keeps its density; the controller mostly reacted to how bubbles are represented\n"
+                                  "and heaved the pool at every burst.");
+            ImGui::Checkbox("Water 3D liquid-defined surface", &ui.water3DLiquidInterface);
+            ImGui::SetItemTooltip("On: the surface is the water particles' own surface (shared with the air only inside\n"
+                                  "bubble walls) and the water carries every face of its cells. Off: the paper's surface\n"
+                                  "midway between water and air particles, which let a sloshing wave gain energy (about\n"
+                                  "2 percent per period at 64^3).");
+            ImGui::Checkbox("Water 3D per-phase projection", &ui.water3DPhaseCoefficients);
+            ImGui::SetItemTooltip("On: water on a face that lies just on the air side of the surface is accelerated with the\n"
+                                  "water's density and falls under gravity. Off: the paper's single coefficient per face, which\n"
+                                  "accelerated that water 833 times too much and threw it at the lid when bubbles burst.");
+            ImGui::Checkbox("Water 3D air refill creates water", &ui.water3DRefillLiquid);
+            ImGui::SetItemTooltip("Off: the air refill only creates air, the water is conserved particle by particle.\n"
+                                  "On: the paper's rule; water appears near the surface and is thinned at depth to hold the\n"
+                                  "count, which lifts mass for free.");
+            ImGui::SliderFloat("Water 3D air speed cap (m/s)", &ui.water3DAirMaxSpeed, 0.0f, 100.0f, "%.1f");
+            ImGui::SetItemTooltip("Clamps the air velocity after the projection (0 = off). Incompressible air reacts\n"
+                                  "about 833x faster than water to the same pressure difference, so bursting films and\n"
+                                  "closing gaps would otherwise drive air jets of hundreds of m/s and stall the time step.");
+            ImGui::Checkbox("Water 3D brush injects air", &ui.water3DBrushAir);
+            ImGui::SetItemTooltip("LMB in the viewport replaces the liquid inside the brush sphere with air particles:\n"
+                                  "a bubble per click, a bubble train while held. Uses the source velocity sliders and the\n"
+                                  "brush radius.");
+            if (ui.water3DBrushAir) {
+                ImGui::SliderFloat("Air brush bubbles per second", &ui.water3DAirBrushRate, 0.0f, 10.0f, "%.1f");
+                ImGui::SetItemTooltip("While the button is held. 0 = top the sphere up every frame (a continuous column,\n"
+                                      "which erupts like a chimney); keep it below about 3 so the bubbles stay apart.");
+            }
+            const bool geyserOn = ui.water3DGeyserTimeLeft > 0.0f;
+            if (ImGui::Button(geyserOn ? "Stop geyser" : "Geyser: blast air from the floor")) {
+                ui.water3DGeyserTimeLeft = geyserOn ? 0.0f : ui.water3DGeyserDuration;
+            }
+            ImGui::SetItemTooltip("An air sphere at the bottom centre of the tank is topped up every step for the duration,\n"
+                                  "moving up at the geyser speed. The liquid inside it is swapped for air, so nothing is\n"
+                                  "compressed: the volume moves from liquid to air and rises by buoyancy and momentum.\n"
+                                  "The air flow is about pi * radius^2 * speed: 0.5 m/s through a 4 cm sphere is ~2.5 L/s,\n"
+                                  "4 m/s through 5 cm is ~30 L/s, an air lance that throws the water column at the lid.\n"
+                                  "Runs while the simulation plays; open the top (Water 3D open top) to let the fountain out.");
+            if (geyserOn) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%.2f s left", ui.water3DGeyserTimeLeft);
+            }
+            ImGui::SliderFloat("Geyser bubbles per second", &ui.water3DGeyserRate, 0.0f, 10.0f, "%.1f");
+            ImGui::SetItemTooltip("Separate bubbles rise and burst one at a time. 0 = a continuous column topped up every\n"
+                                  "step: an unlimited air supply that becomes a chimney in an incompressible model (the\n"
+                                  "air rushes through it at tens of m/s) and throws the water up. Above about 3 per second\n"
+                                  "the bubbles merge into a column as well.");
+            ImGui::SliderFloat("Geyser speed (m/s)", &ui.water3DGeyserSpeed, 0.0f, 20.0f, "%.1f");
+            ImGui::SliderFloat("Geyser radius (box fraction)", &ui.water3DGeyserRadius, 0.01f, 0.20f, "%.3f");
+            ImGui::SliderFloat("Geyser duration (s)", &ui.water3DGeyserDuration, 0.05f, 3.0f, "%.2f");
+            const auto& st2 = water3D.stats();
+            ImGui::TextDisabled("Liquid %d | air %d particles | volume %.3g of %.3g | escaped %d | bumped %d",
+                                st2.liquidParticleCount, st2.airParticleCount, st2.liquidVolume, st2.liquidVolumeTarget,
+                                st2.particlesEscaped, st2.particlesBumped);
+        }
         ImGui::SliderFloat("Water 3D source vel X", &ui.water3DSourceVelX, -5.0f, 5.0f);
         ImGui::SliderFloat("Water 3D source vel Y", &ui.water3DSourceVelY, -5.0f, 5.0f);
         ImGui::SliderFloat("Water 3D source vel Z", &ui.water3DSourceVelZ, -5.0f, 5.0f);
@@ -1589,6 +1679,17 @@ static Actions drawControls(MAC2D& sim,
         const char* waterDisplayItems[] = { "Overlay only", "Particles only", "Overlay + particles" };
         ui.water3DDisplayMode = std::clamp(ui.water3DDisplayMode, 0, 2);
         ImGui::Combo("Water 3D display", &ui.water3DDisplayMode, waterDisplayItems, 3);
+        if (ui.water3DTwoPhase) {
+            ImGui::Checkbox("Show water particles", &ui.water3DShowLiquidParticles);
+            ImGui::SameLine();
+            ImGui::Checkbox("Show air particles", &ui.water3DShowAirParticles);
+            ImGui::SetItemTooltip("Particle display modes only: water particles are yellow, air particles white.\n"
+                                  "Showing air alone reveals bubbles and the geyser plume inside the pool.");
+            ImGui::Checkbox("Air: only under water (bubbles)", &ui.water3DAirSubmergedOnly);
+            ImGui::SetItemTooltip("Hides the air above the pool and draws only air particles that have water above them,\n"
+                                  "so bubbles and plumes show through the surface with \"Overlay + particles\".");
+        }
+        ImGui::SliderInt("Water 3D particles drawn", &ui.water3DParticleDrawCount, 2000, 100000);
         if (ui.water3DViewMode == 1) {
             const char* axisItems[] = { "XY", "XZ", "YZ" };
             ui.water3DSliceAxis = std::clamp(ui.water3DSliceAxis, 0, 2);
@@ -1599,9 +1700,9 @@ static Actions drawControls(MAC2D& sim,
                     ? std::max(0, water3D.ny - 1)
                     : std::max(0, water3D.nx - 1);
             ui.water3DSliceIndex = std::clamp(ui.water3DSliceIndex, 0, maxSlice);
-            const char* fieldItems[] = { "Water", "Pressure", "Divergence", "Speed" };
-            ui.water3DDebugField = std::clamp(ui.water3DDebugField, 0, 3);
-            ImGui::Combo("Water 3D debug field", &ui.water3DDebugField, fieldItems, 4);
+            const char* fieldItems[] = { "Water", "Pressure", "Divergence", "Speed", "Level set" };
+            ui.water3DDebugField = std::clamp(ui.water3DDebugField, 0, 4);
+            ImGui::Combo("Water 3D debug field", &ui.water3DDebugField, fieldItems, 5);
             ImGui::SliderInt("Water 3D slice index", &ui.water3DSliceIndex, 0, std::max(0, maxSlice));
         } else {
             ImGui::SliderFloat("Water 3D yaw", &ui.water3DViewYawDeg, -180.0f, 180.0f);
@@ -2570,7 +2671,7 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
     ImGui::SetNextWindowDockID(dock_id, ImGuiCond_FirstUseEver);
     ImGui::Begin(kWinWater3D);
 
-    DrawViewportHeader(ui, "Water 3D", PressureSolverLabel3D(ui.water3DPressureSolverMode), ui.useWater3D ? "ACTIVE" : "IDLE");
+    DrawViewportHeader(ui, "Water 3D", WaterPressureSolverLabel3D(), ui.useWater3D ? "ACTIVE" : "IDLE");
     {
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         ui.water3DViewportWidth = std::max(160.0f, avail.x);
@@ -2581,6 +2682,10 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
     const bool sliceMode = (viewMode == 1);
     const bool showWaterOverlay = (displayMode != 1);
     const bool showParticleOverlay = (displayMode != 0);
+
+    // Highest cell holding water in each (i, k) column, rebuilt with the
+    // particle sync: an air particle below it is under water (a bubble).
+    static std::vector<int> s_topWater;
 
     if (showParticleOverlay) {
         static int s_lastParticleSyncStepCounter = std::numeric_limits<int>::min();
@@ -2596,6 +2701,25 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
 
         if (displayModeChanged || (simAdvanced && intervalElapsed) || firstSync) {
             water3D.syncHostParticles();
+            if (ui.water3DTwoPhase && ui.water3DShowAirParticles && ui.water3DAirSubmergedOnly) {
+                water3D.syncHostVolume();
+                const int tnx = water3D.nx, tny = water3D.ny, tnz = water3D.nz;
+                s_topWater.assign((size_t)tnx * (size_t)tnz, -1);
+                if ((long long)water3D.water.size() == (long long)tnx * tny * tnz) {
+                    for (int kk = 0; kk < tnz; ++kk) {
+                        for (int ii = 0; ii < tnx; ++ii) {
+                            for (int jj = tny - 1; jj >= 0; --jj) {
+                                if (water3D.water[(size_t)(ii + tnx * (jj + tny * kk))] > 0.5f) {
+                                    s_topWater[(size_t)(ii + tnx * kk)] = jj;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                s_topWater.clear();
+            }
             s_lastParticleSyncStepCounter = water3D.stepCounter;
             s_lastParticleSyncDisplayMode = displayMode;
             s_lastParticleSyncTime = now;
@@ -2609,6 +2733,11 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
             const int axis = std::clamp(ui.water3DSliceAxis, 0, 2);
             sourceW = (axis == 2) ? std::max(1, water3D.ny) : std::max(1, water3D.nx);
             sourceH = (axis == 0) ? std::max(1, water3D.ny) : std::max(1, water3D.nz);
+            // Particle-only slices have no texture behind them: draw them
+            // about 800 px across instead of one pixel per cell.
+            const int up = std::max(1, 800 / std::max(sourceW, sourceH));
+            sourceW *= up;
+            sourceH *= up;
         } else {
             sourceW = std::max(1, (int)std::round(ui.water3DViewportWidth));
             sourceH = std::max(1, (int)std::round(ui.water3DViewportHeight));
@@ -2627,6 +2756,32 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
         ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)renderer.waterTex(), p0, p1);
     }
     const bool hovered = ImGui::IsItemHovered();
+    // Viewport shortcuts (mouse over the view): the display controls sit far
+    // down the inspector, these keep them one key away.
+    if (hovered && !ImGui::GetIO().WantTextInput) {
+        if (ImGui::IsKeyPressed(ImGuiKey_P, false)) ui.water3DDisplayMode = (std::clamp(ui.water3DDisplayMode, 0, 2) + 1) % 3;
+        if (ImGui::IsKeyPressed(ImGuiKey_V, false)) {
+            // surface -> slice -> volume; a slice still at index 0 starts in the middle.
+            ui.water3DViewMode = (ui.water3DViewMode == 2) ? 1 : (ui.water3DViewMode == 1) ? 0 : 2;
+            if (ui.water3DViewMode == 1 && ui.water3DSliceIndex == 0) {
+                const int axisNow = std::clamp(ui.water3DSliceAxis, 0, 2);
+                ui.water3DSliceIndex = ((axisNow == 0) ? water3D.nz : (axisNow == 1) ? water3D.ny : water3D.nx) / 2;
+            }
+        }
+        if (ui.water3DViewMode == 1) {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, true)) ui.water3DSliceIndex = std::max(0, ui.water3DSliceIndex - 1);
+            if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, true)) ui.water3DSliceIndex = ui.water3DSliceIndex + 1;   // clamped where it is used
+        }
+        if (ui.water3DTwoPhase) {
+            if (ImGui::IsKeyPressed(ImGuiKey_W, false)) ui.water3DShowLiquidParticles = !ui.water3DShowLiquidParticles;
+            if (ImGui::IsKeyPressed(ImGuiKey_A, false)) ui.water3DShowAirParticles = !ui.water3DShowAirParticles;
+            if (ImGui::IsKeyPressed(ImGuiKey_U, false)) ui.water3DAirSubmergedOnly = !ui.water3DAirSubmergedOnly;
+            if (ImGui::IsKeyPressed(ImGuiKey_B, false)) ui.water3DBrushAir = !ui.water3DBrushAir;
+            if (ImGui::IsKeyPressed(ImGuiKey_G, false)) {
+                ui.water3DGeyserTimeLeft = (ui.water3DGeyserTimeLeft > 0.0f) ? 0.0f : ui.water3DGeyserDuration;
+            }
+        }
+    }
 
     const float domainX = std::max(1e-6f, water3D.nx * water3D.dx);
     const float domainY = std::max(1e-6f, water3D.ny * water3D.dx);
@@ -2642,11 +2797,14 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
                            1.15f);
     }
 
-    const bool canPaintVolume = !ui.offlineBakeRunning && hovered && ui.paintWater && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+    // In the Water 3D view the left button always injects water: there is no
+    // other LMB tool here, and the "Paint water source" toggle (default off)
+    // silently swallowed clicks before.
+    const bool canPaintVolume = !ui.offlineBakeRunning && hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
                                 !ImGui::GetIO().KeyAlt &&
                                 !ImGui::IsMouseDown(ImGuiMouseButton_Right) &&
                                 !ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-    const bool canPaintSlice = !ui.offlineBakeRunning && hovered && ui.paintWater && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+    const bool canPaintSlice = !ui.offlineBakeRunning && hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
                                !ImGui::GetIO().KeyAlt;
 
     if (!sliceMode) {
@@ -2689,15 +2847,25 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
         }
 
         if (showParticleOverlay && !water3D.particles.empty()) {
-            const size_t maxDraw = 10000;
+            const size_t maxDraw = (size_t)std::clamp(ui.water3DParticleDrawCount, 2000, 100000);
             const size_t n = water3D.particles.size();
-            const size_t stride = std::max<size_t>(1, n / maxDraw);
-            for (size_t k = 0; k < n; k += stride) {
-                const auto& p = water3D.particles[k];
+            // Two-phase: each phase is sampled by its own count, so a few
+            // thousand bubble particles among millions of others still show.
+            const bool twoPhaseDraw = ui.water3DTwoPhase;
+            const bool drawLiquid = !twoPhaseDraw || ui.water3DShowLiquidParticles;
+            const bool drawAir = twoPhaseDraw && ui.water3DShowAirParticles;
+            const bool submergedOnly = twoPhaseDraw && ui.water3DAirSubmergedOnly
+                                     && (long long)s_topWater.size() == (long long)water3D.nx * water3D.nz;
+            const auto& stp = water3D.stats();
+            const size_t liquidCount = twoPhaseDraw ? (size_t)std::max(0, stp.liquidParticleCount) : n;
+            const size_t airCount = twoPhaseDraw ? (size_t)std::max(0, stp.airParticleCount) : 0;
+            const float invDxP = 1.0f / std::max(1.0e-6f, water3D.dx);
+
+            auto drawOne = [&](const MACWater3D::Particle& p, bool isAir, bool bubble) -> bool {
                 const float ux = p.x / domainX;
                 const float uy = p.y / domainY;
                 const float uz = p.z / domainZ;
-                if (ux < 0.0f || ux > 1.0f || uy < 0.0f || uy > 1.0f || uz < 0.0f || uz > 1.0f) continue;
+                if (ux < 0.0f || ux > 1.0f || uy < 0.0f || uy > 1.0f || uz < 0.0f || uz > 1.0f) return false;
 
                 float depth = 0.0f;
                 const ImVec2 sp = projectWater3DPanelPoint(
@@ -2708,12 +2876,55 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
                     ui.water3DViewZoom,
                     p0, p1,
                     &depth);
-                if (depth <= 0.0f) continue;
-                if (sp.x < p0.x || sp.x > p1.x || sp.y < p0.y || sp.y > p1.y) continue;
+                if (depth <= 0.0f) return false;
+                if (sp.x < p0.x || sp.x > p1.x || sp.y < p0.y || sp.y > p1.y) return false;
 
                 const float radiusPx = std::clamp(3.0f / (0.35f + depth), 1.2f, 3.0f);
                 const float alpha = std::clamp(255.0f * (1.2f / (0.4f + depth)), 60.0f, 210.0f);
-                dl->AddCircleFilled(sp, radiusPx, IM_COL32(255, 245, 120, (int)alpha), 8);
+                // Liquid yellow, air white; bubbles (air under water) larger and opaque.
+                const ImU32 col = isAir
+                    ? (bubble ? IM_COL32(255, 255, 255, 235) : IM_COL32(240, 244, 255, (int)alpha))
+                    : IM_COL32(255, 245, 120, (int)alpha);
+                const float r = isAir ? (bubble ? 1.25f * radiusPx : 0.85f * radiusPx) : radiusPx;
+                dl->AddCircleFilled(sp, r, col, 8);
+                return true;
+            };
+
+            // Jittered stride: the particles arrive sorted by cell, so a fixed
+            // stride samples a regular sub-lattice and draws moire stripes.
+            // The step is pseudo-random with the same mean and depends only on
+            // the index, so the sample stays put from frame to frame.
+            auto nextStep = [](size_t k, size_t stride) -> size_t {
+                if (stride <= 1) return 1;
+                uint32_t h = (uint32_t)k * 2654435761u;
+                h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+                return 1 + (size_t)(h % (uint32_t)(2 * stride - 1));
+            };
+
+            if (drawLiquid && liquidCount > 0) {
+                const size_t stride = std::max<size_t>(1, liquidCount / maxDraw);
+                for (size_t k = 0; k < n; k += nextStep(k, stride)) {
+                    const auto& p = water3D.particles[k];
+                    if (p.phase == MACWater3D::kPhaseAir) continue;
+                    drawOne(p, false, false);
+                }
+            }
+            if (drawAir && airCount > 0) {
+                // Under-water filter: look at up to ~400 k air particles and draw
+                // at most maxDraw of those that have water above them.
+                const size_t stride = submergedOnly ? std::max<size_t>(1, airCount / 400000)
+                                                    : std::max<size_t>(1, airCount / maxDraw);
+                size_t drawn = 0;
+                for (size_t k = 0; k < n && drawn < maxDraw; k += nextStep(k, stride)) {
+                    const auto& p = water3D.particles[k];
+                    if (p.phase != MACWater3D::kPhaseAir) continue;
+                    if (submergedOnly) {
+                        const int ci = std::clamp((int)(p.x * invDxP), 0, water3D.nx - 1);
+                        const int ck = std::clamp((int)(p.z * invDxP), 0, water3D.nz - 1);
+                        if ((int)(p.y * invDxP) >= s_topWater[(size_t)(ci + water3D.nx * ck)]) continue;
+                    }
+                    if (drawOne(p, true, submergedOnly)) ++drawn;
+                }
             }
         }
 
@@ -2743,7 +2954,14 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
                     const float sourceScale = std::min({domainX, domainY, domainZ});
                     const float radius = std::max(water3D.dx, ui.brushRadius * sourceScale);
                     const MACWater3D::Vec3 velocity{ui.water3DSourceVelX, ui.water3DSourceVelY, ui.water3DSourceVelZ};
-                    water3D.addWaterSourceSphere(center, radius, velocity);
+                    if (ui.water3DBrushAir && ui.water3DTwoPhase) {
+                        if (ui.water3DAirBrushRate <= 0.0f || ui.water3DAirBrushTimer <= 0.0f) {
+                            water3D.addAirSourceSphere(center, radius, velocity);
+                            ui.water3DAirBrushTimer = (ui.water3DAirBrushRate > 0.0f) ? 1.0f / ui.water3DAirBrushRate : 0.0f;
+                        }
+                    } else {
+                        water3D.addWaterSourceSphere(center, radius, velocity);
+                    }
                 }
             }
         }
@@ -2762,13 +2980,30 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
             const int sliceIndex = std::clamp(ui.water3DSliceIndex, 0, maxSlice);
             const float sliceCoord = (sliceIndex + 0.5f) * water3D.dx;
             const float sliceHalfThickness = 0.75f * water3D.dx;
-            const size_t maxDraw = 8000;
+            const size_t maxDraw = (size_t)std::clamp(ui.water3DParticleDrawCount, 2000, 100000);
             const size_t n = water3D.particles.size();
-            const size_t stride = std::max<size_t>(1, n / maxDraw);
+            const bool twoPhaseDraw = ui.water3DTwoPhase;
+            const bool drawLiquid = !twoPhaseDraw || ui.water3DShowLiquidParticles;
+            const bool drawAir = twoPhaseDraw && ui.water3DShowAirParticles;
+            // The cross-section shows all the selected air (the under-water
+            // filter is for the 3D views, where the air above hides the pool).
+            // The slice holds about 1.5 cells of the box: scan up to ~2 M
+            // particles and draw those that fall into it.
+            const size_t stride = std::max<size_t>(1, n / 2000000);
             const float radiusPx = std::max(1.5f, 0.30f * ui.viewScale);
+            size_t drawn = 0;
+            // Particles expected in the slice; above the draw budget they are
+            // thinned evenly by a hash of the index (a hard stop cut the rows
+            // that come last in the cell order).
+            const float depthSpan = (axis == 0) ? domainZ : (axis == 1) ? domainY : domainX;
+            const double expectedInSlice = ((double)n / (double)stride) * (2.0 * sliceHalfThickness / std::max(1e-6f, depthSpan));
+            const uint32_t keep16 = (expectedInSlice > (double)maxDraw)
+                ? (uint32_t)(65536.0 * (double)maxDraw / expectedInSlice) : 65536u;
 
-            for (size_t k = 0; k < n; k += stride) {
+            for (size_t k = 0; k < n && drawn < 3 * maxDraw; k += stride) {
                 const auto& p = water3D.particles[k];
+                const bool isAir = (p.phase == MACWater3D::kPhaseAir);
+                if (isAir ? !drawAir : !drawLiquid) continue;
                 float px = 0.0f;
                 float py = 0.0f;
                 float sliceDist = 0.0f;
@@ -2787,11 +3022,20 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
                 }
                 if (sliceDist > sliceHalfThickness) continue;
                 if (px < 0.0f || px > 1.0f || py < 0.0f || py > 1.0f) continue;
+                if (keep16 < 65536u) {
+                    uint32_t h = (uint32_t)k * 2654435761u;
+                    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+                    if ((h & 0xFFFFu) >= keep16) continue;
+                }
 
                 const float sx = p0.x + px * w;
                 const float sy = p1.y - py * h;
                 const float alpha = std::clamp(255.0f * (1.0f - sliceDist / std::max(1e-6f, sliceHalfThickness)), 40.0f, 220.0f);
-                dl->AddCircleFilled(ImVec2(sx, sy), radiusPx, IM_COL32(255, 245, 120, (int)alpha), 8);
+                const ImU32 col = isAir
+                    ? IM_COL32(240, 244, 255, (int)alpha)
+                    : IM_COL32(255, 245, 120, (int)alpha);
+                dl->AddCircleFilled(ImVec2(sx, sy), isAir ? 0.85f * radiusPx : radiusPx, col, 8);
+                ++drawn;
             }
             dl->PopClipRect();
         }
@@ -2830,7 +3074,14 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
             const float sourceScale = std::min({domainX, domainY, domainZ});
             const float radius = std::max(water3D.dx, ui.brushRadius * sourceScale);
             const MACWater3D::Vec3 velocity{ui.water3DSourceVelX, ui.water3DSourceVelY, ui.water3DSourceVelZ};
-            water3D.addWaterSourceSphere(center, radius, velocity);
+            if (ui.water3DBrushAir && ui.water3DTwoPhase) {
+                if (ui.water3DAirBrushRate <= 0.0f || ui.water3DAirBrushTimer <= 0.0f) {
+                    water3D.addAirSourceSphere(center, radius, velocity);
+                    ui.water3DAirBrushTimer = (ui.water3DAirBrushRate > 0.0f) ? 1.0f / ui.water3DAirBrushRate : 0.0f;
+                }
+            } else {
+                water3D.addWaterSourceSphere(center, radius, velocity);
+            }
         }
     }
 
@@ -2839,6 +3090,22 @@ static void drawWater3DViewAndInteract(MACWater3D& water3D,
             ImGui::TextDisabled("Slice paint: LMB inject | switch slice axis/index in Inspector.");
         } else {
             ImGui::TextDisabled("MMB/RMB/Alt+LMB orbit | wheel or Alt+RMB zoom | double-click MMB reset | LMB inject.");
+        }
+        static const char* kDisplayNames[] = { "surface", "particles", "surface + particles" };
+        static const char* kViewNames[] = { "volume", "slice", "surface" };
+        const char* displayName = kDisplayNames[std::clamp(ui.water3DDisplayMode, 0, 2)];
+        ImGui::TextDisabled("Keys (mouse over the view): V view [%s]%s", kViewNames[std::clamp(ui.water3DViewMode, 0, 2)],
+                            sliceMode ? " | [ and ] move the slice" : "");
+        if (ui.water3DTwoPhase) {
+            ImGui::TextDisabled("P display [%s] | W water particles [%s] | A air particles [%s] | "
+                                "U air under water only [%s] | B brush [%s] | G geyser",
+                                displayName,
+                                ui.water3DShowLiquidParticles ? "on" : "off",
+                                ui.water3DShowAirParticles ? "on" : "off",
+                                ui.water3DAirSubmergedOnly ? "on" : "off",
+                                ui.water3DBrushAir ? "air" : "water");
+        } else {
+            ImGui::TextDisabled("P display [%s]", displayName);
         }
     }
 

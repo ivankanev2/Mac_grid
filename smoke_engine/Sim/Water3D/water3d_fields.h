@@ -5,16 +5,15 @@
 #include <algorithm>
 #include <cmath>
 
-inline void MACWater3D::rasterizeWaterField() {
+// Trilinear splat of unit particle masses to cell centres (solid cells get
+// nothing; the weights are renormalised).  Shared by the display raster and
+// the ghost-fluid liquid fraction.
+inline void MACWater3D::splatParticleMass(std::vector<float>& mass) {
     const int cellCount = nx * ny * nz;
-    if ((int)water.size() != cellCount) water.assign((std::size_t)cellCount, 0.0f);
-    if ((int)divergence.size() != cellCount) divergence.assign((std::size_t)cellCount, 0.0f);
-    if ((int)speed.size() != cellCount) speed.assign((std::size_t)cellCount, 0.0f);
-    if ((int)pressureTmp.size() != cellCount) pressureTmp.assign((std::size_t)cellCount, 0.0f);
-    std::fill(pressureTmp.begin(), pressureTmp.end(), 0.0f);
-    std::vector<float>& mass = pressureTmp;
-
+    if ((int)mass.size() != cellCount) mass.assign((std::size_t)cellCount, 0.0f);
+    else std::fill(mass.begin(), mass.end(), 0.0f);
     for (const Particle& p : particles) {
+        if (p.phase == kPhaseAir) continue;   // the raster shows the liquid
         const float fx = p.x / dx - 0.5f;
         const float fy = p.y / dx - 0.5f;
         const float fz = p.z / dx - 0.5f;
@@ -71,6 +70,17 @@ inline void MACWater3D::rasterizeWaterField() {
         mass[(std::size_t)id111] += w111 * inv;
     }
 
+}
+
+inline void MACWater3D::rasterizeWaterField() {
+    const int cellCount = nx * ny * nz;
+    if ((int)water.size() != cellCount) water.assign((std::size_t)cellCount, 0.0f);
+    if ((int)divergence.size() != cellCount) divergence.assign((std::size_t)cellCount, 0.0f);
+    if ((int)speed.size() != cellCount) speed.assign((std::size_t)cellCount, 0.0f);
+    std::vector<float>& mass = pressureTmp;
+
+    splatParticleMass(mass);
+
     const float invPpc = 1.0f / (float)std::max(1, params.particlesPerCell);
     double sumMass = 0.0;
 
@@ -92,65 +102,23 @@ inline void MACWater3D::rasterizeWaterField() {
 
     // --- Smooth the rendered density field ---------------------------------
     // With only a few particles per cell the raw mass splat is noisy at the
-    // cell grid scale, which makes the ray-marched surface look like a mass
-    // of disconnected blocky strands.  A short separable blur over the
-    // `water` field (rendering-only; `liquid` mask and pressure solve are
-    // unaffected) rounds out the density so the renderer's isosurface and
-    // alpha-accumulation paths show a continuous body of liquid.
-    //
-    // Previously we ran 2 passes of a 3x3x3 stencil.  That left visible
-    // cell-scale lumps because each pass only reaches 1 cell outward, so
-    // stochastic variance at cell scale only diffused ~2 cells total, about
-    // the same size as the rasterized chunks themselves.  We now run 4
-    // passes of a separable 1D triangular filter (radius 2), which is
-    // ~equivalent to a 9x9x9 Gaussian-ish blur and kills the blockiness.
+    // cell grid scale, which makes the ray-marched surface look dimpled even
+    // when the liquid is at rest.  Two separable triangular blurs
+    // ({1,2,3,2,1}, rendering-only; the liquid mask and the pressure solve are
+    // unaffected) round the density so the isosurface and alpha paths show a
+    // smooth body of liquid; more passes erase one-cell films and drops.
+    // The CUDA raster uses the same count (kRasterBlurPasses).
     {
         const int cellCountAll = nx * ny * nz;
         static thread_local std::vector<float> blurScratch;
         if ((int)blurScratch.size() != cellCountAll) {
             blurScratch.assign((std::size_t)cellCountAll, 0.0f);
         }
-
-        // Separable 1D triangular kernel with radius 2: weights {1,2,3,2,1}.
-        // Skips Solid neighbours so density can't bleed into pipe walls.
-        auto blurAxis = [&](int axis) {
-            std::copy(water.begin(), water.end(), blurScratch.begin());
-            for (int k = 0; k < nz; ++k) {
-                for (int j = 0; j < ny; ++j) {
-                    for (int i = 0; i < nx; ++i) {
-                        const int id = idxCell(i, j, k);
-                        if (solid[(std::size_t)id]) continue;
-
-                        float acc = 0.0f;
-                        float wsum = 0.0f;
-                        for (int off = -2; off <= 2; ++off) {
-                            int ii = i, jj = j, kk = k;
-                            if      (axis == 0) ii += off;
-                            else if (axis == 1) jj += off;
-                            else                kk += off;
-                            if (ii < 0 || ii >= nx) continue;
-                            if (jj < 0 || jj >= ny) continue;
-                            if (kk < 0 || kk >= nz) continue;
-                            const int nid = idxCell(ii, jj, kk);
-                            if (solid[(std::size_t)nid]) continue;
-                            // Triangular weights: 1,2,3,2,1.
-                            const float wgt = (float)(3 - std::abs(off));
-                            acc  += wgt * blurScratch[(std::size_t)nid];
-                            wsum += wgt;
-                        }
-                        if (wsum > 0.0f) {
-                            water[(std::size_t)id] = acc / wsum;
-                        }
-                    }
-                }
-            }
-        };
-
-        constexpr int BLUR_PASSES = 4;
-        for (int pass = 0; pass < BLUR_PASSES; ++pass) {
-            blurAxis(0);
-            blurAxis(1);
-            blurAxis(2);
+        for (int pass = 0; pass < 2; ++pass) {
+            water3d_internal::blurTriangular5Axis(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 0);
+            water3d_internal::blurTriangular5Axis(blurScratch.data(), water.data(), solid.data(), nx, ny, nz, 1);
+            water3d_internal::blurTriangular5Axis(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 2);
+            std::copy(blurScratch.begin(), blurScratch.end(), water.begin());
         }
     }
 
@@ -213,6 +181,30 @@ inline void MACWater3D::rasterizeDebugFields() {
     ensureDerivedDebugFields();
 }
 
+// Mechanical energy of the host particles (Stats::kineticEnergyLiquid etc.):
+// a particle carries density * dx^3 / particlesPerCell.
+inline MACWater3D::ParticleEnergy MACWater3D::particleEnergy() const {
+    ParticleEnergy e;
+    const double cellVolume = (double)dx * (double)dx * (double)dx;
+    const double perCell = (double)std::max(1, params.particlesPerCell);
+    const double massL = (double)std::max(0.0f, params.liquidDensity) * cellVolume / perCell;
+    const double massA = (double)std::max(0.0f, params.airDensity) * cellVolume / perCell;
+    const double g = std::fabs((double)params.gravity);
+    double sumSqL = 0.0, sumYL = 0.0, sumSqA = 0.0, sumYA = 0.0;
+    float maxY = 0.0f;
+    for (const Particle& p : particles) {
+        const double s2 = (double)p.u * p.u + (double)p.v * p.v + (double)p.w * p.w;
+        if (p.phase == kPhaseAir) { sumSqA += s2; sumYA += (double)p.y; }
+        else { sumSqL += s2; sumYL += (double)p.y; if (p.y > maxY) maxY = p.y; }
+    }
+    e.kineticLiquid = 0.5 * massL * sumSqL;
+    e.potentialLiquid = massL * g * sumYL;
+    e.kineticAir = 0.5 * massA * sumSqA;
+    e.potentialAir = massA * g * sumYA;
+    e.maxLiquidY = maxY;
+    return e;
+}
+
 inline void MACWater3D::updateStats(float stepMs) {
     // Patch A (diagnostic): per-step reset of the mid-open face flux counter.
     // The existing nearClosed* counters are intentionally NOT reset here to
@@ -231,6 +223,11 @@ inline void MACWater3D::updateStats(float stepMs) {
     lastStats.maxDivergence = 0.0f;
     lastStats.preProjectionMaxDivergence = preProjectionMaxDivergence;
     lastStats.postProjectionMaxDivergence = postProjectionMaxDivergence;
+    lastStats.maxDensityError = maxDensityError;
+    lastStats.meanDensityError = meanDensityError;
+    lastStats.particlesLeftDomain = particlesLeftDomain;
+    lastStats.particlesReseeded = reseededLastStep;
+    lastStats.particlesThinned = thinnedLastStep;
     lastStats.pressureOpenFaceCount = pressureOpenFaceCount;
     lastStats.pressureBlockedFaceCount = pressureBlockedFaceCount;
     lastStats.pressureWeightedFaceCount = pressureWeightedFaceCount;
@@ -329,6 +326,59 @@ inline void MACWater3D::updateStats(float stepMs) {
     for (float value : u) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
     for (float value : v) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
     for (float value : w) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
+    lastStats.twoPhaseActive = params.twoPhase;
+    if (params.twoPhase) {
+        // The air field counts towards the CFL speed.
+        for (float value : uA) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
+        for (float value : vA) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
+        for (float value : wA) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
+    }
+    {
+        // RMS speed of the liquid particles; the air phase is reported apart.
+        double sumSq = 0.0, sumSqAir = 0.0;
+        long long nLiquid = 0, nAir = 0;
+        for (const Particle& p : particles) {
+            const double s2 = (double)(p.u * p.u + p.v * p.v + p.w * p.w);
+            if (p.phase == kPhaseAir) { sumSqAir += s2; ++nAir; }
+            else { sumSq += s2; ++nLiquid; }
+        }
+        lastStats.rmsParticleSpeed = (nLiquid > 0) ? (float)std::sqrt(sumSq / (double)nLiquid) : 0.0f;
+        lastStats.rmsAirSpeed = (nAir > 0) ? (float)std::sqrt(sumSqAir / (double)nAir) : 0.0f;
+        lastStats.liquidParticleCount = (int)nLiquid;
+        lastStats.airParticleCount = (int)nAir;
+    }
+    lastStats.liquidVolume = liquidVolumeLast;
+    lastStats.liquidVolumeTarget = liquidVolumeTargetLast;
+    lastStats.particlesBumped = bumpedLastStep;
+    lastStats.particlesEscaped = escapedLastStep;
+    lastStats.airParticlesSeeded = airSpawnedLastStep;
+    lastStats.liquidSpawnedFromPhi = liquidSpawnedFromPhiLastStep;
+    {
+        const ParticleEnergy e = particleEnergy();
+        lastStats.kineticEnergyLiquid = e.kineticLiquid;
+        lastStats.potentialEnergyLiquid = e.potentialLiquid;
+        lastStats.kineticEnergyAir = e.kineticAir;
+        lastStats.potentialEnergyAir = e.potentialAir;
+        lastStats.maxLiquidHeight = e.maxLiquidY;
+        lastStats.potentialEnergyLevelSet = params.twoPhase
+            ? (double)std::max(0.0f, params.liquidDensity) * std::fabs((double)params.gravity) * liquidMomentYLast : 0.0;
+    }
+    {
+        double sumSq = 0.0;
+        long long n = 0;
+        auto liq = [&](int i, int j, int k) -> bool {
+            if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return false;
+            const int id = idxCell(i, j, k);
+            return liquid[(std::size_t)id] != 0 && solid[(std::size_t)id] == 0;
+        };
+        for (int k = 0; k < nz; ++k) for (int j = 0; j < ny; ++j) for (int i = 0; i <= nx; ++i)
+            if (liq(i - 1, j, k) || liq(i, j, k)) { const float a = u[(std::size_t)idxU(i, j, k)]; sumSq += (double)a * a; ++n; }
+        for (int k = 0; k < nz; ++k) for (int j = 0; j <= ny; ++j) for (int i = 0; i < nx; ++i)
+            if (liq(i, j - 1, k) || liq(i, j, k)) { const float a = v[(std::size_t)idxV(i, j, k)]; sumSq += (double)a * a; ++n; }
+        for (int k = 0; k <= nz; ++k) for (int j = 0; j < ny; ++j) for (int i = 0; i < nx; ++i)
+            if (liq(i, j, k - 1) || liq(i, j, k)) { const float a = w[(std::size_t)idxW(i, j, k)]; sumSq += (double)a * a; ++n; }
+        lastStats.rmsGridSpeed = (n > 0) ? (float)std::sqrt(3.0 * sumSq / (double)n) : 0.0f;
+    }
 
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {

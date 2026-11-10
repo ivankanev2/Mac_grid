@@ -63,42 +63,44 @@ inline void MACWater3D::rebuildBorderSolids() {
     topologyDirty = false;
 }
 
+// True when any face carries a partial open fraction, i.e. pipe/cut-cell
+// geometry is present.  Lets the plain box case skip per-face work.
+inline bool MACWater3D::nearWallFaceCheckNeeded() const {
+    return partialFacesPresent;
+}
+
+inline void MACWater3D::refreshPartialFaceFlag() {
+    partialFacesPresent = false;
+    auto scan = [&](const std::vector<float>& faces) {
+        for (float f : faces) {
+            if (f < 0.9999f) { partialFacesPresent = true; return; }
+        }
+    };
+    scan(uFaceOpen);
+    if (!partialFacesPresent) scan(vFaceOpen);
+    if (!partialFacesPresent) scan(wFaceOpen);
+}
+
+// Velocity boundary conditions on the grid: faces touching a solid cell, a
+// closed domain wall, or a fully closed cut face are set to zero.  Partially
+// open faces keep their fluid velocity; their reduced area enters through the
+// face weights of the pressure operator instead of by repeatedly scaling the
+// velocity (which previously compounded on every call).
+// Free-slip walls: only the no-penetration faces, faces deep inside solids
+// and closed cut faces are held at zero (water3d_internal::classifyFace).
+// Faces running along a wall keep the velocity the extrapolation gave them.
 inline void MACWater3D::applyBoundary() {
-
-    for (int k = 0; k < nz; ++k) {
-        for (int j = 0; j < ny; ++j) {
-            u[(std::size_t)idxU(0, j, k)] = 0.0f;
-            u[(std::size_t)idxU(nx, j, k)] = 0.0f;
-        }
-    }
-
-    for (int k = 0; k < nz; ++k) {
-        for (int i = 0; i < nx; ++i) {
-            v[(std::size_t)idxV(i, 0, k)] = 0.0f;
-            if (!params.openTop) {
-                v[(std::size_t)idxV(i, ny, k)] = 0.0f;
-            }
-        }
-    }
-
-    for (int j = 0; j < ny; ++j) {
-        for (int i = 0; i < nx; ++i) {
-            w[(std::size_t)idxW(i, j, 0)] = 0.0f;
-            w[(std::size_t)idxW(i, j, nz)] = 0.0f;
-        }
-    }
+    const bool partial = partialFacesPresent;
+    auto solidAt = [&](int i, int j, int k) { return isSolidCell(i, j, k); };
 
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i <= nx; ++i) {
                 const int faceId = idxU(i, j, k);
-                const float open = water3dFaceOpenClamped(uFaceOpen, faceId);
-                const bool leftSolid = (i - 1 >= 0) ? isSolidCell(i - 1, j, k) : true;
-                const bool rightSolid = (i < nx) ? isSolidCell(i, j, k) : true;
-                if (leftSolid || rightSolid || open <= 0.0f) {
+                const bool closed = partial && (water3dFaceOpenClamped(uFaceOpen, faceId) <= 0.0f);
+                if (closed || water3d_internal::faceHeldAtZero(
+                        water3d_internal::classifyFace(0, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     u[(std::size_t)faceId] = 0.0f;
-                } else {
-                    u[(std::size_t)faceId] *= open;
                 }
             }
         }
@@ -108,21 +110,10 @@ inline void MACWater3D::applyBoundary() {
         for (int j = 0; j <= ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxV(i, j, k);
-                const float open = water3dFaceOpenClamped(vFaceOpen, faceId);
-                if (j == 0) continue;
-                if (j == ny) {
-                    if (params.openTop && isSolidCell(i, ny - 1, k)) {
-                        v[(std::size_t)faceId] = 0.0f;
-                    }
-                    continue;
-                }
-
-                const bool botSolid = isSolidCell(i, j - 1, k);
-                const bool topSolid = isSolidCell(i, j, k);
-                if (botSolid || topSolid || open <= 0.0f) {
+                const bool closed = partial && (water3dFaceOpenClamped(vFaceOpen, faceId) <= 0.0f);
+                if (closed || water3d_internal::faceHeldAtZero(
+                        water3d_internal::classifyFace(1, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     v[(std::size_t)faceId] = 0.0f;
-                } else {
-                    v[(std::size_t)faceId] *= open;
                 }
             }
         }
@@ -132,16 +123,12 @@ inline void MACWater3D::applyBoundary() {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxW(i, j, k);
-                const float open = water3dFaceOpenClamped(wFaceOpen, faceId);
-                const bool backSolid = (k - 1 >= 0) ? isSolidCell(i, j, k - 1) : true;
-                const bool frontSolid = (k < nz) ? isSolidCell(i, j, k) : true;
-                if (backSolid || frontSolid || open <= 0.0f) {
+                const bool closed = partial && (water3dFaceOpenClamped(wFaceOpen, faceId) <= 0.0f);
+                if (closed || water3d_internal::faceHeldAtZero(
+                        water3d_internal::classifyFace(2, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     w[(std::size_t)faceId] = 0.0f;
-                } else {
-                    w[(std::size_t)faceId] *= open;
                 }
             }
         }
     }
 }
-

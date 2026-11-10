@@ -101,15 +101,15 @@ struct Settings {
 
     // View display and volume-render resolution (display only; simulation resolution stays unchanged)
     float viewScale = 1.0f;
-    float volumeRenderScale = 0.75f;
+    float volumeRenderScale = 1.0f;   // native resolution: the 3D views render in well under a frame now
     float smoke3DViewportWidth = 0.0f;
     float smoke3DViewportHeight = 0.0f;
     float water3DViewportWidth = 0.0f;
     float water3DViewportHeight = 0.0f;
     bool  smoke3DThrottleRendering = true;
     float smoke3DRenderFPS = 10.0f;
-    bool  water3DThrottleRendering = true;
-    float water3DRenderFPS = 10.0f;
+    bool  water3DThrottleRendering = false;   // a rendered frame costs ~0.5 ms with the device volume path
+    float water3DRenderFPS = 30.0f;
 
     bool  showCombinedView = true;
     float combinedWaterAlpha = 0.5f;   // water overlay strength
@@ -156,8 +156,12 @@ struct Settings {
     int   water3DNX = 64;
     int   water3DNY = 64;
     int   water3DNZ = 48;
-    int   water3DViewMode = 0;     // 0=volume, 1=slice, 2=surface
+    int   water3DViewMode = 2;     // 0=volume, 1=slice, 2=surface (lit isosurface: the water look)
     int   water3DDisplayMode = 0;  // 0=overlay only, 1=particles only, 2=both
+    bool  water3DShowLiquidParticles = true;  // particle display: liquid (yellow)
+    bool  water3DShowAirParticles = true;     // particle display: air (white), two-phase
+    bool  water3DAirSubmergedOnly = true;     // draw only air that has water above it (bubbles, plumes)
+    int   water3DParticleDrawCount = 30000;   // particles drawn per frame in the overlay
     float water3DViewYawDeg = 35.0f;
     float water3DViewPitchDeg = 20.0f;
     float water3DViewZoom = 1.15f;
@@ -166,20 +170,51 @@ struct Settings {
     float water3DSourceDepth = 0.5f; // used in volume/surface mode [0..1]
     int   water3DSliceAxis = 0;    // 0=XY, 1=XZ, 2=YZ
     int   water3DSliceIndex = 0;
-    int   water3DDebugField = 0;   // 0=water,1=pressure,2=divergence,3=speed
+    int   water3DDebugField = 0;   // 0=water,1=pressure,2=divergence,3=speed,4=level set (two-phase)
     int   water3DPressureIters = 200;
     int   water3DPressureMGVCycles = 200;
     int   water3DPressureMGCoarseIters = 80;
     int   water3DPressureSolverMode = 0; // 0=Multigrid, 1=RBGS, 2=Jacobi
     int   water3DBackendMode = 0;        // 0=Auto, 1=CPU, 2=CUDA
     bool  water3DUseAPIC = true;
-    float water3DFlipBlend = 0.10f;
+    float water3DFlipBlend = 0.95f;
     float water3DPressureOmega = 1.70f;
-    float water3DPressureMGOmega = 1.40f;
-    bool  water3DVolumePreserve = true;
-    float water3DVolumePreserveStrength = 0.05f;
-    int   water3DRelaxIters = 2;
+    float water3DPressureMGOmega = 1.00f;
+    bool  water3DDensityProjection = true;
+    float water3DDensityRelaxTime = 0.08f;
+    // Open top = outflow (particles that cross the top leave); closed = ceiling.
+    bool  water3DOpenTop = false;
+    int   water3DParticlesPerCell = 8;
+    int   water3DMaxParticles = 4000000;
+    float water3DViscosity = 1.0e-6f;
+    int   water3DRelaxIters = 1;
     float water3DRelaxStrength = 0.45f;
+    // MultiFLIP two-phase air (both backends).
+    bool  water3DTwoPhase = false;
+    float water3DAirDensity = 1.2f;
+    float water3DSurfaceTension = 0.0f;
+    bool  water3DVolumeControl = false;  // paper 3.5; off by default, see Params::twoPhaseVolumeControl
+    // The 2026-11-05 energy fixes (Params::twoPhaseLiquidInterface + twoPhaseLiquidFaces,
+    // twoPhasePhaseCoefficients, twoPhaseRefillLiquid): off / off / on restores the paper's rules.
+    bool  water3DLiquidInterface = true;
+    bool  water3DPhaseCoefficients = true;
+    bool  water3DRefillLiquid = false;
+    float water3DAirMaxSpeed = 0.0f;     // m/s, 0 = off (experimental, see Params::twoPhaseAirMaxSpeed)
+    bool  water3DBrushAir = false;       // two-phase: the viewport brush injects air instead of water
+    // Geyser: a strong upward air source at the bottom centre of the tank,
+    // topped up every step while the timer runs (two-phase only).
+    float water3DGeyserSpeed = 0.5f;     // m/s, upward (air flow ~ pi r^2 v: 0.5 m/s through a 4 cm sphere ~ 2.5 L/s)
+    float water3DGeyserRadius = 0.04f;   // fraction of the smallest box side
+    float water3DGeyserDuration = 1.0f;  // seconds of simulated time per press
+    float water3DGeyserTimeLeft = 0.0f;  // runtime state, not a setting
+    // Separate bubbles, not a continuous column: a column connected to the
+    // source is a chimney in an incompressible model (air rushes through it
+    // at Bernoulli speed, hundreds of m/s) and erupts; bubbles spaced more
+    // than two diameters apart rise and burst one at a time.  0 = continuous.
+    float water3DGeyserRate = 2.0f;      // bubbles per second
+    float water3DGeyserEmitTimer = 0.0f; // runtime state
+    float water3DAirBrushRate = 3.0f;    // bubbles per second while the air brush is held (0 = every frame)
+    float water3DAirBrushTimer = 0.0f;   // runtime state
     float water3DSourceVelX = 0.0f;
     float water3DSourceVelY = 0.0f;
     float water3DSourceVelZ = 0.0f;

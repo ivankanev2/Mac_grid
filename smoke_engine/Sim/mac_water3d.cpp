@@ -1,12 +1,15 @@
 #include "mac_water3d.h"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include "Water3D/water3d_common.h"
 #include "Water3D/water3d_solids.h"
 #include "Water3D/water3d_particles.h"
 #include "Water3D/water3d_grid.h"
 #include "Water3D/water3d_pressure.h"
+#include "Water3D/water3d_twophase.h"
 #include "Water3D/water3d_fields.h"
 #include "Water3D/water3d_slices.h"
 #include "Water3D/water3d_cuda_backend.h"
@@ -23,13 +26,22 @@ public:
                                       const MACWater3D::Vec3& center,
                                       float radius,
                                       const MACWater3D::Vec3& velocity) = 0;
+    virtual void addAirSourceSphere(MACWater3D& sim,
+                                    const MACWater3D::Vec3& center,
+                                    float radius,
+                                    const MACWater3D::Vec3& velocity) = 0;
+    virtual void addParticlesDirect(MACWater3D& sim,
+                                    const std::vector<MACWater3D::Vec3>& positions,
+                                    const std::vector<MACWater3D::Vec3>& velocities) = 0;
     virtual void setVoxelSolids(MACWater3D& sim,
                                 const std::vector<uint8_t>& mask) = 0;
+    virtual void faceOpenFractionsChanged(MACWater3D& sim) = 0;
     virtual void syncHostAll(MACWater3D& sim) = 0;
     virtual void syncHostVolume(MACWater3D& sim) = 0;
     virtual void syncHostParticles(MACWater3D& sim) = 0;
     virtual void syncHostDebugField(MACWater3D& sim,
                                     MACWater3D::DebugField field) = 0;
+    virtual bool blitVolumeToGL(MACWater3D&, unsigned int, unsigned int, int*) { return false; }
 };
 
 static inline void clearTransientStats(MACWater3D& sim, float stepMs = 0.0f) {
@@ -66,9 +78,28 @@ public:
         sim.addWaterSourceSphereCpu(center, radius, velocity);
     }
 
+    void addAirSourceSphere(MACWater3D& sim,
+                            const MACWater3D::Vec3& center,
+                            float radius,
+                            const MACWater3D::Vec3& velocity) override {
+        sim.addAirSourceSphereCpu(center, radius, velocity);
+    }
+
+    void addParticlesDirect(MACWater3D& sim,
+                            const std::vector<MACWater3D::Vec3>& positions,
+                            const std::vector<MACWater3D::Vec3>& velocities) override {
+        sim.addParticlesDirectCpu(positions, velocities);
+    }
+
     void setVoxelSolids(MACWater3D& sim,
                         const std::vector<uint8_t>& mask) override {
         sim.setVoxelSolidsCpu(mask);
+    }
+
+    void faceOpenFractionsChanged(MACWater3D& sim) override {
+        sim.applyBoundary();
+        sim.derivedFieldsDirty = true;
+        sim.clearCudaHostStateDirtyAll();
     }
 
     void syncHostAll(MACWater3D& sim) override {
@@ -88,6 +119,10 @@ public:
     }
 };
 
+// CUDA backend facade.  Every entry point falls back to the CPU implementation
+// when the device backend is missing or has reported a failure, so a grid that
+// does not fit in device memory degrades to the CPU solver instead of
+// terminating the application.
 class Water3DBackendCuda final : public MACWater3DBackend {
 public:
     Water3DBackendCuda() {
@@ -102,25 +137,31 @@ public:
     }
 
     bool available() const override {
-        return backend_ != nullptr;
+        return backend_ != nullptr && water3dCudaIsHealthy(backend_);
     }
 
     const char* name() const override { return "CUDA MAC 3D"; }
 
     void activate(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.clearCudaHostStateDirtyAll();
             sim.updateStats(0.0f);
             clearTransientStats(sim, 0.0f);
             return;
         }
-        water3dCudaReset(backend_, sim);
+        if (!water3dCudaReset(backend_, sim)) {
+            // Device could not hold this grid: host state is still authoritative.
+            sim.clearCudaHostStateDirtyAll();
+            sim.updateStats(0.0f);
+            clearTransientStats(sim, 0.0f);
+            return;
+        }
         sim.clearCudaHostStateDirtyAll();
         sim.derivedFieldsDirty = false;
     }
 
     void setParams(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.setParamsCpu();
             return;
         }
@@ -130,11 +171,17 @@ public:
     }
 
     void step(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.stepCpu();
             return;
         }
         water3dCudaStep(backend_, sim);
+        if (!water3dCudaIsHealthy(backend_)) {
+            std::fprintf(stderr, "[water3d] CUDA backend failed during a step; continuing on the CPU.\n");
+            sim.clearCudaHostStateDirtyAll();
+            sim.updateStats(0.0f);
+            return;
+        }
         sim.markCudaHostStateDirtyAll();
         sim.derivedFieldsDirty = false;
     }
@@ -143,7 +190,7 @@ public:
                               const MACWater3D::Vec3& center,
                               float radius,
                               const MACWater3D::Vec3& velocity) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.addWaterSourceSphereCpu(center, radius, velocity);
             return;
         }
@@ -152,9 +199,34 @@ public:
         sim.derivedFieldsDirty = false;
     }
 
+    void addAirSourceSphere(MACWater3D& sim,
+                            const MACWater3D::Vec3& center,
+                            float radius,
+                            const MACWater3D::Vec3& velocity) override {
+        if (!available()) {
+            sim.addAirSourceSphereCpu(center, radius, velocity);
+            return;
+        }
+        water3dCudaAddAirSourceSphere(backend_, sim, center, radius, velocity);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
+    void addParticlesDirect(MACWater3D& sim,
+                            const std::vector<MACWater3D::Vec3>& positions,
+                            const std::vector<MACWater3D::Vec3>& velocities) override {
+        if (!available()) {
+            sim.addParticlesDirectCpu(positions, velocities);
+            return;
+        }
+        water3dCudaAddParticlesDirect(backend_, sim, positions, velocities);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
     void setVoxelSolids(MACWater3D& sim,
                         const std::vector<uint8_t>& mask) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.setVoxelSolidsCpu(mask);
             return;
         }
@@ -170,8 +242,20 @@ public:
         sim.derivedFieldsDirty = false;
     }
 
+    void faceOpenFractionsChanged(MACWater3D& sim) override {
+        if (!available()) {
+            sim.applyBoundary();
+            sim.derivedFieldsDirty = true;
+            sim.clearCudaHostStateDirtyAll();
+            return;
+        }
+        water3dCudaSetFaceOpenFractions(backend_, sim);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
     void syncHostAll(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.clearCudaHostStateDirtyAll();
             return;
         }
@@ -181,7 +265,7 @@ public:
     }
 
     void syncHostVolume(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.clearCudaHostStateDirtyAll();
             return;
         }
@@ -191,7 +275,7 @@ public:
     }
 
     void syncHostParticles(MACWater3D& sim) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.clearCudaHostStateDirtyAll();
             return;
         }
@@ -200,7 +284,7 @@ public:
     }
 
     void syncHostDebugField(MACWater3D& sim, MACWater3D::DebugField field) override {
-        if (backend_ == nullptr) {
+        if (!available()) {
             sim.clearCudaHostStateDirtyAll();
             return;
         }
@@ -213,6 +297,11 @@ public:
             sim.cudaHostDerivedDirty = false;
         }
         sim.derivedFieldsDirty = false;
+    }
+
+    bool blitVolumeToGL(MACWater3D& sim, unsigned int volumeTex, unsigned int solidTex, int bounds[6]) override {
+        if (!available()) return false;
+        return water3dCudaBlitVolumeToGL(backend_, sim, volumeTex, solidTex, bounds);
     }
 
 private:
@@ -234,6 +323,8 @@ MACWater3DBackend* MACWater3D::activeBackend() const {
     MACWater3DBackend* cuda = cudaBackendImpl.get();
     const bool canUseCuda = (cuda != nullptr) && cuda->available();
 
+    // Both backends implement the MultiFLIP two-phase mode (the device path
+    // in Water3D/water3d_cuda_twophase.cuh).
     switch (backendPreference) {
         case BackendPreference::CPU:
             return cpu;
@@ -297,6 +388,7 @@ void MACWater3D::reset() {
     uFaceOpen.assign((std::size_t)uCount, 1.0f);
     vFaceOpen.assign((std::size_t)vCount, 1.0f);
     wFaceOpen.assign((std::size_t)wCount, 1.0f);
+    partialFacesPresent = false;
 
     uPrev.assign((std::size_t)uCount, 0.0f);
     vPrev.assign((std::size_t)vCount, 0.0f);
@@ -309,6 +401,54 @@ void MACWater3D::reset() {
     uTmp.assign((std::size_t)uCount, 0.0f);
     vTmp.assign((std::size_t)vCount, 0.0f);
     wTmp.assign((std::size_t)wCount, 0.0f);
+
+    // Two-phase state (used only with Params::twoPhase).
+    uA.assign((std::size_t)uCount, 0.0f);
+    vA.assign((std::size_t)vCount, 0.0f);
+    wA.assign((std::size_t)wCount, 0.0f);
+    uWeightA.assign((std::size_t)uCount, 0.0f);
+    vWeightA.assign((std::size_t)vCount, 0.0f);
+    wWeightA.assign((std::size_t)wCount, 0.0f);
+    uPrevA.assign((std::size_t)uCount, 0.0f);
+    vPrevA.assign((std::size_t)vCount, 0.0f);
+    wPrevA.assign((std::size_t)wCount, 0.0f);
+    uDeltaA.assign((std::size_t)uCount, 0.0f);
+    vDeltaA.assign((std::size_t)vCount, 0.0f);
+    wDeltaA.assign((std::size_t)wCount, 0.0f);
+    validUA.clear();
+    validVA.clear();
+    validWA.clear();
+    phi.clear();
+    phiProj.clear();
+    kappa.clear();
+    gradPhiX.clear();
+    gradPhiY.clear();
+    gradPhiZ.clear();
+    phiScratchA.clear();
+    phiScratchB.clear();
+    phiScratchC.clear();
+    phiState.clear();
+    faceFracU.clear(); faceFracV.clear(); faceFracW.clear();
+    faceThetaU.clear(); faceThetaV.clear(); faceThetaW.clear();
+    faceWeightU.clear(); faceWeightV.clear(); faceWeightW.clear();
+    binOffsets.clear();
+    binParticles.clear();
+    particleCellIndex.clear();
+    binCountL.clear();
+    binCountA.clear();
+    reseedCountsAir.assign((std::size_t)cellCount, 0);
+    particleEscaped.clear();
+    escapedList.clear();
+    binLiquidTotal = 0;
+    binAirTotal = 0;
+    bumpedLastStep = 0;
+    escapedLastStep = 0;
+    airSpawnedLastStep = 0;
+    liquidSpawnedFromPhiLastStep = 0;
+    liquidVolumeLast = 0.0f;
+    liquidVolumeTargetLast = 0.0f;
+    volumeReference = 0.0f;
+    volumeReferenceMass = -1.0f;
 
     validU.assign((std::size_t)uCount, (uint8_t)0);
     validV.assign((std::size_t)vCount, (uint8_t)0);
@@ -323,21 +463,16 @@ void MACWater3D::reset() {
     extrapNextFrontierV.clear();
     extrapNextFrontierW.clear();
 
+    viscosityActiveU.clear();
+    viscosityActiveV.clear();
+    viscosityActiveW.clear();
+
     uDiffusionStencil.clear();
     vDiffusionStencil.clear();
     wDiffusionStencil.clear();
-    uDiffusionScratch.r.clear();
-    uDiffusionScratch.z.clear();
-    uDiffusionScratch.p.clear();
-    uDiffusionScratch.q.clear();
-    vDiffusionScratch.r.clear();
-    vDiffusionScratch.z.clear();
-    vDiffusionScratch.p.clear();
-    vDiffusionScratch.q.clear();
-    wDiffusionScratch.r.clear();
-    wDiffusionScratch.z.clear();
-    wDiffusionScratch.p.clear();
-    wDiffusionScratch.q.clear();
+    uDiffusionScratch = DiffusionScratchSet{};
+    vDiffusionScratch = DiffusionScratchSet{};
+    wDiffusionScratch = DiffusionScratchSet{};
     reseedCounts.assign((std::size_t)cellCount, 0);
     reseedOccupied.assign((std::size_t)cellCount, (uint8_t)0);
     reseedRegion.assign((std::size_t)cellCount, (uint8_t)0);
@@ -345,6 +480,10 @@ void MACWater3D::reset() {
     relaxBucketOffsets.assign((std::size_t)cellCount + 1u, 0);
     relaxBucketCursor.assign((std::size_t)cellCount, 0);
     relaxBucketParticles.clear();
+    relaxMask.assign((std::size_t)cellCount, (uint8_t)0);
+    relaxMaskDilated.assign((std::size_t)cellCount, (uint8_t)0);
+    relaxMove.clear();
+    relaxPending = false;
     pressureComponentLabel.assign((std::size_t)cellCount, -1);
     pressureComponentQueue.clear();
     pressureComponentCells.clear();
@@ -354,7 +493,11 @@ void MACWater3D::reset() {
     stepCounter = 0;
     targetMass = 0.0f;
     desiredMass = -1.0f;
+    particlesLeftDomain = 0;
+    reseededLastStep = 0;
+    thinnedLastStep = 0;
     topologyDirty = true;
+    lastPressureResidual = 0.0f;
     pressureRegion.clear();
 
     rebuildBorderSolids();
@@ -381,11 +524,37 @@ void MACWater3D::reset(int NX, int NY, int NZ, float DX, float DT) {
 }
 
 void MACWater3D::setParams(const Params& newParams) {
+    MACWater3DBackend* oldBackend = activeBackend();
+    const bool wasTwoPhase = params.twoPhase;
     params = newParams;
     diffusionStencilDirty = true;
 
-    if (MACWater3DBackend* backend = activeBackend()) {
-        backend->setParams(*this);
+    // A backend change brings the device state home first; the air phase is
+    // seeded or dropped with the two-phase toggle (the CUDA backend handles
+    // its own particles in water3dCudaSetParams and seeds the air at its
+    // first two-phase step).
+    MACWater3DBackend* newBackend = activeBackend();
+    if (newBackend != oldBackend && oldBackend != nullptr && oldBackend == cudaBackendImpl.get()) {
+        oldBackend->syncHostAll(*this);
+        clearCudaHostStateDirtyAll();
+    }
+    if (wasTwoPhase && !params.twoPhase) {
+        removeAirParticles();
+        phi.clear();
+        phiProj.clear();
+        kappa.clear();
+    }
+    if (!wasTwoPhase && params.twoPhase) {
+        rebuildBorderSolids();
+        if (newBackend == cpuBackendImpl.get()) seedAirPhase();
+        volumeReferenceMass = -1.0f;   // the volume controller restarts from the next step
+    }
+    if (newBackend != oldBackend && newBackend != nullptr) {
+        newBackend->activate(*this);
+    }
+
+    if (newBackend != nullptr) {
+        newBackend->setParams(*this);
     } else {
         setParamsCpu();
     }
@@ -441,6 +610,12 @@ void MACWater3D::syncHostParticles() {
     }
 }
 
+bool MACWater3D::blitVolumeToGL(unsigned int volumeTex, unsigned int solidTex, int bounds[6]) {
+    if (!isCudaEnabled()) return false;
+    MACWater3DBackend* backend = activeBackend();
+    return backend != nullptr && backend->blitVolumeToGL(*this, volumeTex, solidTex, bounds);
+}
+
 void MACWater3D::syncHostDebugField(DebugField field) {
     if (!isCudaEnabled()) return;
     switch (field) {
@@ -452,6 +627,7 @@ void MACWater3D::syncHostDebugField(DebugField field) {
             break;
         case DebugField::Divergence:
         case DebugField::Speed:
+        case DebugField::LevelSet:
             if (!cudaHostDerivedDirty) return;
             break;
     }
@@ -482,6 +658,11 @@ void MACWater3D::step() {
 }
 
 void MACWater3D::stepCpu() {
+    if (params.twoPhase) {
+        stepCpuTwoPhase();
+        return;
+    }
+
     using clock = std::chrono::high_resolution_clock;
     const auto frameStart = clock::now();
     auto stageStart = frameStart;
@@ -496,9 +677,41 @@ void MACWater3D::stepCpu() {
         stageStart = now;
     };
 
+    // W3D_DEBUG_STAGES=1 prints the velocity magnitude after every stage.
+    static const bool debugStages = (std::getenv("W3D_DEBUG_STAGES") != nullptr);
+    auto debugStage = [&](const char* name) {
+        if (!debugStages) return;
+        float mu = 0.0f, mv = 0.0f, mw = 0.0f;
+        int nonFinite = 0;
+        for (float x : u) { if (!std::isfinite(x)) ++nonFinite; else mu = std::max(mu, std::fabs(x)); }
+        for (float x : v) { if (!std::isfinite(x)) ++nonFinite; else mv = std::max(mv, std::fabs(x)); }
+        for (float x : w) { if (!std::isfinite(x)) ++nonFinite; else mw = std::max(mw, std::fabs(x)); }
+        float mp = 0.0f;
+        for (float x : pressure) { if (std::isfinite(x)) mp = std::max(mp, std::fabs(x)); else ++nonFinite; }
+        std::fprintf(stderr, "[w3d step %d] %-14s max|u|=%g max|v|=%g max|w|=%g max|p|=%g nonfinite=%d particles=%zu\n",
+                     stepCounter, name, mu, mv, mw, mp, nonFinite, particles.size());
+    };
+
     if (topologyDirty) rebuildBorderSolids();
     removeParticlesInSolids();
     enforceParticleBounds();
+    // Energy audit (EnergyAudit), as in the two-phase step: the single-phase
+    // step has no bumping and its density-projection work is not separated
+    // from `dynamics`.
+    const bool audit = energyAuditEnabled;
+    ParticleEnergy auditLast;
+    if (audit) auditLast = particleEnergy();
+    auto auditMark = [&]() -> double {
+        if (!audit) return 0.0;
+        const ParticleEnergy now = particleEnergy();
+        const double delta = now.total() - auditLast.total();
+        auditLast = now;
+        return delta;
+    };
+    // Push-apart of the particles seeded last step (reseeding or the brush)
+    // and of their neighbours; same placement as the CUDA backend.
+    relaxParticles(params.reseedRelaxIters, params.reseedRelaxStrength);
+    if (audit) { energyAudit.relax += auditMark(); ++energyAudit.steps; }
     markStage(timings.setupMs);
 
     if (particles.empty()) {
@@ -529,29 +742,39 @@ void MACWater3D::stepCpu() {
 
     particleToGrid();
     markStage(timings.particleToGridMs);
+    debugStage("p2g");
 
     buildLiquidMask();
     markStage(timings.liquidMaskMs);
 
-    applyExternalForces();
-    markStage(timings.forcesMs);
-
-    applyBoundary();
-    markStage(timings.boundaryMs);
-
-    diffuseVelocityImplicit();
-    markStage(timings.diffuseVelocityMs);
-
-    applyBoundary();
-    markStage(timings.boundaryMs);
-
+    // FLIP baseline: the grid velocity right after the transfer, so that the
+    // delta handed back to particles contains gravity, viscosity and pressure.
     uPrev = u;
     vPrev = v;
     wPrev = w;
     markStage(timings.setupMs);
 
+    // Viscosity acts on the transferred (projected last step) velocity,
+    // before gravity: solving it after adding gravity let the no-slip wall
+    // faces damp the uniform g*dt increment, a creeping flow that slowly
+    // stirred still liquid.  Same order as the CUDA backend.
+    diffuseVelocityImplicit();
+    markStage(timings.diffuseVelocityMs);
+    debugStage("viscosity");
+
+    applyBoundary();
+    markStage(timings.boundaryMs);
+
+    applyExternalForces();
+    markStage(timings.forcesMs);
+    debugStage("forces");
+
+    applyBoundary();
+    markStage(timings.boundaryMs);
+
     projectLiquid();
     markStage(timings.projectMs);
+    debugStage("pressure");
 
     applyBoundary();
     markStage(timings.boundaryMs);
@@ -563,6 +786,7 @@ void MACWater3D::stepCpu() {
 
     extrapolateVelocity();
     markStage(timings.extrapolateMs);
+    debugStage("extrapolate");
 
     applyBoundary();
     markStage(timings.boundaryMs);
@@ -573,16 +797,20 @@ void MACWater3D::stepCpu() {
     advectParticles();
     enforceParticleBounds();
     removeParticlesInSolids();
+    if (audit) energyAudit.dynamics += auditMark();
     markStage(timings.advectParticlesMs);
 
-    buildLiquidMask(false);
-    markStage(timings.liquidMaskMs);
-
-    reseedParticles();
-    if (params.reseedRelaxIters > 0 && params.reseedRelaxStrength > 0.0f) {
-        relaxParticles(params.reseedRelaxIters, params.reseedRelaxStrength);
+    // Interior reseeding every reseedInterval steps (same schedule as the
+    // CUDA backend); the seeded particles are relaxed at the start of the
+    // next step.
+    reseededLastStep = 0;
+    thinnedLastStep = 0;
+    if (params.reseedInterval <= 1 || (stepCounter % std::max(1, params.reseedInterval)) == 0) {
+        reseedParticles();
+        if (audit) energyAudit.reseedLiquid += auditMark();
     }
     applyDissipation();
+    if (audit) energyAudit.dissipation += auditMark();
     markStage(timings.reseedMs);
 
     buildLiquidMask();
@@ -601,6 +829,231 @@ void MACWater3D::stepCpu() {
     lastStats.lastStepMs = stepMs;
     lastStats.pressureMs = lastPressureSolveMs;
     lastStats.pressureIters = lastPressureIterations;
+    lastStats.pressureResidual = lastPressureResidual;
+    lastStats.timings = timings;
+    lastStats.timings.totalMs = stepMs;
+}
+
+// MultiFLIP two-phase step (Water3D/water3d_twophase.h).  Same skeleton as
+// stepCpu with the air as a second fluid: level set from both particle sets,
+// per-phase transfers, bumping, one combined projection and per-phase
+// advection and reseeding.
+void MACWater3D::stepCpuTwoPhase() {
+    using clock = std::chrono::high_resolution_clock;
+    const auto frameStart = clock::now();
+    auto stageStart = frameStart;
+    SimStageTimings timings;
+    lastPressureSolveMs = 0.0f;
+    lastPressureIterations = 0;
+    ++stepCounter;
+
+    auto markStage = [&](float& bucket) {
+        const auto now = clock::now();
+        bucket += std::chrono::duration<float, std::milli>(now - stageStart).count();
+        stageStart = now;
+    };
+
+    static const bool debugStages = (std::getenv("W3D_DEBUG_STAGES") != nullptr);
+    auto debugStage = [&](const char* name) {
+        if (!debugStages) return;
+        auto maxAbs = [](const std::vector<float>& f, int& nonFinite) {
+            float m = 0.0f;
+            for (float x : f) { if (!std::isfinite(x)) ++nonFinite; else m = std::max(m, std::fabs(x)); }
+            return m;
+        };
+        int nonFinite = 0;
+        const float mu = maxAbs(u, nonFinite), mv = maxAbs(v, nonFinite), mw = maxAbs(w, nonFinite);
+        const float ma = std::max({maxAbs(uA, nonFinite), maxAbs(vA, nonFinite), maxAbs(wA, nonFinite)});
+        const float mp = maxAbs(pressure, nonFinite);
+        std::fprintf(stderr, "[w3d step %d] %-14s max|u|=%g max|v|=%g max|w|=%g max|uA|=%g max|p|=%g nonfinite=%d particles=%zu (liquid %d, air %d) escaped=%d bumped=%d\n",
+                     stepCounter, name, mu, mv, mw, ma, mp, nonFinite, particles.size(), binLiquidTotal, binAirTotal,
+                     escapedLastStep, bumpedLastStep);
+        // Where the fastest V face of each field sits, with its liquid
+        // fraction, interface position and solver weight.
+        auto report = [&](const char* label, const std::vector<float>& f) {
+            std::size_t best = 0;
+            float bestV = -1.0f;
+            for (std::size_t i = 0; i < f.size(); ++i) if (std::fabs(f[i]) > bestV) { bestV = std::fabs(f[i]); best = i; }
+            if (bestV < 0.0f) return;
+            const int i = (int)(best % (std::size_t)nx);
+            const std::size_t t = best / (std::size_t)nx;
+            const int j = (int)(t % (std::size_t)(ny + 1));
+            const int k = (int)(t / (std::size_t)(ny + 1));
+            const float frac = (faceFracV.size() == f.size()) ? faceFracV[best] : -1.0f;
+            const float theta = (faceThetaV.size() == f.size()) ? faceThetaV[best] : -1.0f;
+            const float wgt = (faceWeightV.size() == f.size()) ? faceWeightV[best] : -1.0f;
+            const int below = (j > 0) ? (int)liquid[(std::size_t)idxCell(i, j - 1, k)] : -1;
+            const int above = (j < ny) ? (int)liquid[(std::size_t)idxCell(i, j, k)] : -1;
+            const int sBelow = (j > 0) ? (int)solid[(std::size_t)idxCell(i, j - 1, k)] : -1;
+            const int sAbove = (j < ny) ? (int)solid[(std::size_t)idxCell(i, j, k)] : -1;
+            std::fprintf(stderr, "    %s max at face (%d,%d,%d) = %g frac=%g theta=%g weight=%g liquid(below,above)=(%d,%d) solid=(%d,%d)\n",
+                         label, i, j, k, f[best], frac, theta, wgt, below, above, sBelow, sAbove);
+        };
+        report("v ", v);
+        report("vA", vA);
+    };
+
+    if (topologyDirty) rebuildBorderSolids();
+    removeParticlesInSolids();
+    enforceParticleBounds();
+    // Energy audit (EnergyAudit): the particles' mechanical energy between
+    // the stages; `auditMark` returns the change since the previous mark.
+    const bool audit = energyAuditEnabled;
+    ParticleEnergy auditLast;
+    if (audit) auditLast = particleEnergy();
+    auto auditMark = [&](double* liquidPart = nullptr) -> double {
+        if (!audit) return 0.0;
+        const ParticleEnergy now = particleEnergy();
+        const double delta = now.total() - auditLast.total();
+        if (liquidPart != nullptr) *liquidPart = now.liquid() - auditLast.liquid();
+        auditLast = now;
+        return delta;
+    };
+    relaxParticles(params.reseedRelaxIters, params.reseedRelaxStrength);
+    if (audit) { energyAudit.relax += auditMark(); ++energyAudit.steps; }
+    // The air fills every cell without liquid the first time a scene runs
+    // two-phase (scenes are usually seeded after setParams).
+    buildParticleBins();
+    if (binAirTotal == 0 && binLiquidTotal > 0) {
+        seedAirPhase();
+        buildParticleBins();
+        (void)auditMark();   // the initial air fill is not a stage
+    }
+    markStage(timings.setupMs);
+
+    if (particles.empty()) {
+        std::fill(u.begin(), u.end(), 0.0f);
+        std::fill(v.begin(), v.end(), 0.0f);
+        std::fill(w.begin(), w.end(), 0.0f);
+        std::fill(uA.begin(), uA.end(), 0.0f);
+        std::fill(vA.begin(), vA.end(), 0.0f);
+        std::fill(wA.begin(), wA.end(), 0.0f);
+        buildLiquidMask();
+        markStage(timings.liquidMaskMs);
+        applyBoundary();
+        markStage(timings.boundaryMs);
+        rasterizeWaterField();
+        markStage(timings.rasterizeMs);
+
+        auto statsStart = clock::now();
+        updateStats(0.0f);
+        auto statsEnd = clock::now();
+        timings.statsMs += std::chrono::duration<float, std::milli>(statsEnd - statsStart).count();
+
+        const float stepMs = std::chrono::duration<float, std::milli>(statsEnd - frameStart).count();
+        clearCudaHostStateDirtyAll();
+        lastStats.lastStepMs = stepMs;
+        lastStats.pressureMs = 0.0f;
+        lastStats.pressureIters = 0;
+        lastStats.timings = timings;
+        lastStats.timings.totalMs = stepMs;
+        return;
+    }
+
+    // 1. Level set from both particle sets; the liquid mask and the face
+    //    fractions follow from it.
+    buildLevelSet();
+    buildFaceFractions();
+    markStage(timings.liquidMaskMs);
+
+    // 2. Particle -> grid per phase; faces no particle of a phase touched are
+    //    extrapolated, the air field equals the liquid field inside the liquid.
+    particleToGrid();
+    markStage(timings.particleToGridMs);
+    extrapolateTwoPhaseFields(false);
+    applyBoundaryTo(u, v, w);
+    applyBoundaryTo(uA, vA, wA);
+    markStage(timings.extrapolateMs);
+    debugStage("p2g");
+
+    // 3. Bumping and escaped particles; the projection sees the carved level set.
+    bumpParticles();
+    if (audit) energyAudit.bump += auditMark();
+    carveEscapedParticles();
+    buildFaceFractions();
+    markStage(timings.liquidMaskMs);
+
+    uPrev = u;
+    vPrev = v;
+    wPrev = w;
+    uPrevA = uA;
+    vPrevA = vA;
+    wPrevA = wA;
+    markStage(timings.setupMs);
+
+    // 4. Viscosity on the liquid field, gravity on both.
+    diffuseVelocityImplicit();
+    markStage(timings.diffuseVelocityMs);
+    applyBoundaryTo(u, v, w);
+    applyExternalForces();
+    applyBoundaryTo(u, v, w);
+    applyBoundaryTo(uA, vA, wA);
+    markStage(timings.forcesMs);
+    debugStage("forces");
+
+    // 5. Combined projection.
+    projectTwoPhase();
+    markStage(timings.projectMs);
+    debugStage("pressure");
+
+    for (std::size_t i = 0; i < u.size(); ++i) { uDelta[i] = u[i] - uPrev[i]; uDeltaA[i] = uA[i] - uPrevA[i]; }
+    for (std::size_t i = 0; i < v.size(); ++i) { vDelta[i] = v[i] - vPrev[i]; vDeltaA[i] = vA[i] - vPrevA[i]; }
+    for (std::size_t i = 0; i < w.size(); ++i) { wDelta[i] = w[i] - wPrev[i]; wDeltaA[i] = wA[i] - wPrevA[i]; }
+    markStage(timings.setupMs);
+
+    // 6. Both fields extrapolated from the faces the projection defined.
+    extrapolateTwoPhaseFields(true);
+    applyBoundaryTo(u, v, w);
+    applyBoundaryTo(uA, vA, wA);
+    markStage(timings.extrapolateMs);
+    debugStage("extrapolate");
+
+    // 7. Grid -> particle and advection through the own phase's field.
+    gridToParticles();
+    markStage(timings.gridToParticlesMs);
+    advectParticles();
+    enforceParticleBounds();
+    removeParticlesInSolids();
+    if (audit) energyAudit.dynamics += auditMark();
+    markStage(timings.advectParticlesMs);
+
+    // 8. Reseeding: liquid interior on the usual schedule, air every step.
+    reseededLastStep = 0;
+    thinnedLastStep = 0;
+    if (params.reseedInterval <= 1 || (stepCounter % std::max(1, params.reseedInterval)) == 0) {
+        reseedParticles();
+        if (audit) energyAudit.reseedLiquid += auditMark();
+    } else {
+        buildReseedCounts();
+    }
+    reseedAirParticles();
+    if (audit) {
+        double liquidPart = 0.0;
+        const double total = auditMark(&liquidPart);
+        energyAudit.liquidFromPhi += liquidPart;
+        energyAudit.reseedAir += total - liquidPart;
+    }
+    applyDissipation();
+    if (audit) energyAudit.dissipation += auditMark();
+    markStage(timings.reseedMs);
+
+    buildLiquidMask();
+    markStage(timings.liquidMaskMs);
+
+    rasterizeWaterField();
+    markStage(timings.rasterizeMs);
+
+    auto statsStart = clock::now();
+    updateStats(0.0f);
+    auto statsEnd = clock::now();
+    timings.statsMs += std::chrono::duration<float, std::milli>(statsEnd - statsStart).count();
+
+    const float stepMs = std::chrono::duration<float, std::milli>(statsEnd - frameStart).count();
+    clearCudaHostStateDirtyAll();
+    lastStats.lastStepMs = stepMs;
+    lastStats.pressureMs = lastPressureSolveMs;
+    lastStats.pressureIters = lastPressureIterations;
+    lastStats.pressureResidual = lastPressureResidual;
     lastStats.timings = timings;
     lastStats.timings.totalMs = stepMs;
 }
@@ -613,11 +1066,25 @@ void MACWater3D::addWaterSourceSphere(const Vec3& center, float radius, const Ve
     }
 }
 
+void MACWater3D::addAirSourceSphere(const Vec3& center, float radius, const Vec3& velocity) {
+    if (!params.twoPhase) return;
+    if (MACWater3DBackend* backend = activeBackend()) {
+        backend->addAirSourceSphere(*this, center, radius, velocity);
+    } else {
+        addAirSourceSphereCpu(center, radius, velocity);
+    }
+}
+
+// Fills the cells of a sphere up to particlesPerCell.  Cells that already hold
+// enough particles are skipped, so holding an interactive brush over the same
+// spot does not pile particles up without bound.
 void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const Vec3& velocity) {
     rebuildBorderSolids();
 
     const float r = std::max(0.0f, radius);
     if (r <= 0.0f || params.particlesPerCell <= 0) return;
+
+    buildReseedCounts();
 
     const int minI = water3d_internal::clampi((int)std::floor((center.x - r) / dx), 0, nx - 1);
     const int maxI = water3d_internal::clampi((int)std::floor((center.x + r) / dx), 0, nx - 1);
@@ -627,6 +1094,9 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
     const int maxK = water3d_internal::clampi((int)std::floor((center.z + r) / dx), 0, nz - 1);
 
     const float r2 = r * r;
+    const int spawnPerCell = std::max(1, params.particlesPerCell);
+    const int cellCount = nx * ny * nz;
+    if ((int)relaxMask.size() != cellCount) relaxMask.assign((std::size_t)cellCount, (uint8_t)0);
 
     for (int k = minK; k <= maxK; ++k) {
         for (int j = minJ; j <= maxJ; ++j) {
@@ -645,11 +1115,13 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
 
                 liquid[(std::size_t)id] = 1;
 
-                const int spawnPerCell = std::max(1, params.particlesPerCell);
+                const int have = reseedCounts[(std::size_t)id];
+                if (have >= spawnPerCell) continue;
+
                 const int canSpawn = (params.maxParticles > 0)
                     ? std::max(0, params.maxParticles - (int)particles.size())
                     : spawnPerCell;
-                const int spawnCount = std::min(spawnPerCell, canSpawn);
+                const int spawnCount = std::min(spawnPerCell - have, canSpawn);
 
                 for (int n = 0; n < spawnCount; ++n) {
                     uint32_t seed =
@@ -661,18 +1133,17 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
                     p.u = velocity.x;
                     p.v = velocity.y;
                     p.w = velocity.z;
-                    p.c00 = p.c01 = p.c02 = 0.0f;
-                    p.c10 = p.c11 = p.c12 = 0.0f;
-                    p.c20 = p.c21 = p.c22 = 0.0f;
                     particles.push_back(p);
+                    relaxMask[(std::size_t)id] = (uint8_t)1;   // relaxed at the start of the next step
+                    relaxPending = true;
 
                     if (desiredMass >= 0.0f) {
                         desiredMass += 1.0f;
                     }
+                }
 
-                    if (params.maxParticles > 0 && (int)particles.size() >= params.maxParticles) {
-                        break;
-                    }
+                if (params.maxParticles > 0 && (int)particles.size() >= params.maxParticles) {
+                    break;
                 }
             }
         }
@@ -680,6 +1151,7 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
 
     enforceParticleBounds();
     removeParticlesInSolids();
+    removeAirInLiquidCells();
     buildLiquidMask();
     rasterizeWaterField();
     clearCudaHostStateDirtyAll();
@@ -687,30 +1159,23 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
     clearTransientStats(*this, 0.0f);
 }
 
-// -----------------------------------------------------------------------------
-// Particle-direct injection
-//
-// Used by the column emitter (Tier B) when running in particle-direct mode --
-// see viewer/main_gui.cpp.  Each input position becomes one particle in
-// particles[], with the given velocity.  Cells containing injected particles
-// get marked as liquid so the pressure solver advects them properly.
-//
-// Particles whose containing cell is solid, or which fall outside the grid,
-// are silently skipped (matches addWaterSourceSphereCpu's behaviour).  No CFL
-// or maxParticles handling is done here -- that's the caller's responsibility.
-// We only enforce the maxParticles ceiling so we never run unbounded.
-// -----------------------------------------------------------------------------
 void MACWater3D::addParticlesDirect(const std::vector<Vec3>& positions,
                                     const std::vector<Vec3>& velocities) {
+    if (MACWater3DBackend* backend = activeBackend()) {
+        backend->addParticlesDirect(*this, positions, velocities);
+    } else {
+        addParticlesDirectCpu(positions, velocities);
+    }
+}
+
+void MACWater3D::addParticlesDirectCpu(const std::vector<Vec3>& positions,
+                                       const std::vector<Vec3>& velocities) {
     rebuildBorderSolids();
     if (positions.size() != velocities.size()) return;
     if (positions.empty()) return;
 
     const float invDx = (dx > 0.0f) ? (1.0f / dx) : 0.0f;
     const int N = static_cast<int>(positions.size());
-    int n_added = 0;
-    int n_skipped_solid = 0;
-    int n_skipped_oob = 0;
 
     for (int p_idx = 0; p_idx < N; ++p_idx) {
         const int canSpawn = (params.maxParticles > 0)
@@ -721,41 +1186,28 @@ void MACWater3D::addParticlesDirect(const std::vector<Vec3>& positions,
         const Vec3& pos = positions[p_idx];
         const Vec3& vel = velocities[p_idx];
 
-        // Compute containing cell.
-        int i = static_cast<int>(std::floor(pos.x * invDx));
-        int j = static_cast<int>(std::floor(pos.y * invDx));
-        int k = static_cast<int>(std::floor(pos.z * invDx));
-        if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) {
-            ++n_skipped_oob;
-            continue;
-        }
+        const int i = static_cast<int>(std::floor(pos.x * invDx));
+        const int j = static_cast<int>(std::floor(pos.y * invDx));
+        const int k = static_cast<int>(std::floor(pos.z * invDx));
+        if (i < 0 || i >= nx || j < 0 || j >= ny || k < 0 || k >= nz) continue;
         const int id = idxCell(i, j, k);
-        if (solid[(std::size_t)id]) {
-            ++n_skipped_solid;
-            continue;
-        }
+        if (solid[(std::size_t)id]) continue;
 
         liquid[(std::size_t)id] = 1;
 
         Particle p;
         p.x = pos.x; p.y = pos.y; p.z = pos.z;
         p.u = vel.x; p.v = vel.y; p.w = vel.z;
-        p.c00 = p.c01 = p.c02 = 0.0f;
-        p.c10 = p.c11 = p.c12 = 0.0f;
-        p.c20 = p.c21 = p.c22 = 0.0f;
         particles.push_back(p);
 
         if (desiredMass >= 0.0f) {
             desiredMass += 1.0f;
         }
-        ++n_added;
     }
 
-    if (n_added > 0) {
-        markCudaHostStateDirtyAll();
-    }
-    (void)n_skipped_solid;  // silence-unused if logging removed
-    (void)n_skipped_oob;
+    removeAirInLiquidCells();
+    derivedFieldsDirty = true;
+    clearCudaHostStateDirtyAll();
 }
 
 void MACWater3D::setVoxelSolids(const std::vector<uint8_t>& mask) {
@@ -802,9 +1254,15 @@ void MACWater3D::setFaceOpenFractions(const std::vector<float>& uOpen,
     if (vOpen.size() == vCount) vFaceOpen = vOpen;
     if (wOpen.size() == wCount) wFaceOpen = wOpen;
 
-    applyBoundary();
-    derivedFieldsDirty = true;
-    clearCudaHostStateDirtyAll();
+    refreshPartialFaceFlag();
+
+    if (MACWater3DBackend* backend = activeBackend()) {
+        backend->faceOpenFractionsChanged(*this);
+    } else {
+        applyBoundary();
+        derivedFieldsDirty = true;
+        clearCudaHostStateDirtyAll();
+    }
 }
 
 MACWater3D::SliceData MACWater3D::copyDebugSlice(SliceAxis axis, int index, DebugField field) {
@@ -823,6 +1281,9 @@ MACWater3D::SliceData MACWater3D::copyDebugSlice(SliceAxis axis, int index, Debu
         case DebugField::Speed:
             if (!isCudaEnabled()) ensureDerivedDebugFields();
             src = &speed;
+            break;
+        case DebugField::LevelSet:
+            src = &phi;
             break;
     }
 

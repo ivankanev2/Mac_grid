@@ -1,4 +1,5 @@
 #include "pressure_solver3d.h"
+#include "Water3D/water3d_common.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,8 @@ constexpr int kPressure3DTransferMinRows = 4;
 // Keep the direct solve only for genuinely small coarse systems and fall back to
 // the existing coarse RBGS smoother otherwise.
 constexpr int kPressure3DCoarseDirectMaxUnknowns = 256;
+// Structured dense-box kernels are disabled: see detectCompactDenseBox().
+constexpr bool kPressure3DEnableDenseBoxFastPath = false;
 
 inline int pressure3DResolvedChunkSize(ChunkWorkerPool& pool, int count, int minChunk) {
     const int safeMinChunk = std::max(1, minChunk);
@@ -110,8 +113,14 @@ void PressureSolver3D::configure(int nx, int ny, int nz, float dx,
                                  bool removeMeanForGauge,
                                  const std::vector<float>* faceOpenU,
                                  const std::vector<float>* faceOpenV,
-                                 const std::vector<float>* faceOpenW)
+                                 const std::vector<float>* faceOpenW,
+                                 const std::vector<float>* liquidFraction)
 {
+    if (liquidFraction != nullptr && (int)liquidFraction->size() == std::max(0, nx * ny * nz)) {
+        m_rho = *liquidFraction;
+    } else {
+        m_rho.clear();
+    }
     m_nx = nx;
     m_ny = ny;
     m_nz = nz;
@@ -190,6 +199,10 @@ void PressureSolver3D::detectCompactDenseBox()
     m_compactBoxNy = 0;
     m_compactBoxNz = 0;
     m_compactBoxOpenTopDirichlet = false;
+
+    // The structured dense-box fast path diverges on solid blocks of liquid
+    // (dam break, resting pool): the generic masked path is used everywhere.
+    if (!kPressure3DEnableDenseBoxFastPath) return;
 
     const int nx = m_nx;
     const int ny = m_ny;
@@ -391,11 +404,14 @@ void PressureSolver3D::rebuildOperator()
                             slotNbr = nid;
                             wNbr = wFace;
                             diagW += wFace;
+                        } else if (!m_rho.empty()) {
+                            diagW += wFace / water3d_internal::ghostFluidTheta(m_rho[(std::size_t)id], m_rho[(std::size_t)nid]);
                         } else {
                             diagW += wFace;
                         }
                     } else if (outsideIsDirichlet) {
-                        diagW += wFace;
+                        diagW += m_rho.empty() ? wFace
+                               : wFace / water3d_internal::ghostFluidTheta(m_rho[(std::size_t)id], 0.0f);
                     }
                 };
 
@@ -753,6 +769,7 @@ void PressureSolver3D::detectDenseBox(MGLevel& L) const
     L.boxJ0 = L.boxJ1 = 0;
     L.boxK0 = L.boxK1 = 0;
     L.boxOpenTopDirichlet = false;
+    if (!kPressure3DEnableDenseBoxFastPath) return;
 
     const int nx = L.nx;
     const int ny = L.ny;
@@ -909,11 +926,14 @@ void PressureSolver3D::buildLevelStencil(MGLevel& L) const
                         wNbr = wFace;
                     }
                     diagW += wFace;
+                } else if (!L.rho.empty()) {
+                    diagW += wFace / water3d_internal::ghostFluidTheta(L.rho[(std::size_t)id], L.rho[(std::size_t)nid]);
                 } else {
                     diagW += wFace;
                 }
             } else if (outsideIsDirichlet) {
-                diagW += wFace;
+                diagW += L.rho.empty() ? wFace
+                       : wFace / water3d_internal::ghostFluidTheta(L.rho[(std::size_t)id], 0.0f);
             }
         };
 
@@ -1249,6 +1269,7 @@ void PressureSolver3D::ensureMultigrid()
         L0.faceOpenU = m_faceOpenU;
         L0.faceOpenV = m_faceOpenV;
         L0.faceOpenW = m_faceOpenW;
+        L0.rho = m_rho;   // ghost-fluid coupling on the finest level only
         buildLevelStencil(L0);
         mgLevels.push_back(std::move(L0));
     }

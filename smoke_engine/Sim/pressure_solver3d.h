@@ -26,7 +26,10 @@ public:
                    bool removeMeanForGauge,
                    const std::vector<float>* faceOpenU = nullptr,   // (nx+1)*ny*nz
                    const std::vector<float>* faceOpenV = nullptr,   // nx*(ny+1)*nz
-                   const std::vector<float>* faceOpenW = nullptr);  // nx*ny*(nz+1)
+                   const std::vector<float>* faceOpenW = nullptr,   // nx*ny*(nz+1)
+                   // Ghost-fluid free surface: liquid fraction per cell (0..1);
+                   // Dirichlet faces then couple with weight w / theta.
+                   const std::vector<float>* liquidFraction = nullptr);
 
     // Solve A*p = rhs. p is warm-started from its current values.
     int solvePCG(std::vector<float>& p,
@@ -96,6 +99,7 @@ private:
     std::vector<float> m_faceOpenU;
     std::vector<float> m_faceOpenV;
     std::vector<float> m_faceOpenW;
+    std::vector<float> m_rho;   // ghost-fluid liquid fraction (empty = off)
 
     std::vector<int> m_xm, m_xp, m_ym, m_yp, m_zm, m_zp;
     std::vector<float> m_wXm, m_wXp, m_wYm, m_wYp, m_wZm, m_wZp;
@@ -179,6 +183,7 @@ private:
         std::vector<float> faceOpenU;
         std::vector<float> faceOpenV;
         std::vector<float> faceOpenW;
+        std::vector<float> rho;   // ghost-fluid liquid fraction (finest level only)
 
         // Full-grid <-> compact-fluid mappings for this MG level.
         std::vector<int> fluidCells;

@@ -27,6 +27,14 @@ struct WaterRenderSettings {
     int   themeMode = 0;
 };
 
+// A 3D water volume the simulation has already written into the renderer's
+// textures (CUDA-OpenGL interop): the ray-marcher skips the host upload and
+// takes the active bounds (inclusive cell indices) from here.
+struct WaterVolumeExternal {
+    bool hasData = false;
+    int i0 = 0, j0 = 0, k0 = 0, i1 = 0, j1 = 0, k1 = 0;
+};
+
 struct OverlaySettings {
     bool showDiv  = false;
     bool showVort = false;
@@ -97,12 +105,26 @@ public:
                                float surfaceThreshold,
                                const WaterRenderSettings& water);
 
+    // Device-side volume path: allocates the renderer's 3D textures for the
+    // grid (R16F water, R8 solid) and hands back their ids so the simulation
+    // can write them directly; then renders from them without any upload.
+    // Both return false when the GPU ray-marcher is unavailable.
+    bool prepareWaterVolumeTextures(int nx, int ny, int nz, unsigned int& volumeTex, unsigned int& solidTex);
+    bool updateWaterFromDeviceVolume(int nx, int ny, int nz, int viewMode,
+                                     float yawDeg, float pitchDeg, float zoom,
+                                     float densityScale, float surfaceThreshold,
+                                     const WaterRenderSettings& water,
+                                     const WaterVolumeExternal& external);
+
     unsigned int smokeTex() const { return m_smokeTex; }
     unsigned int divTex()   const { return m_divTex; }
     unsigned int vortTex()  const { return m_vortTex; }
     unsigned int waterTex() const { return m_waterTex; }
     int width() const { return m_w; }
     int height() const { return m_h; }
+
+    // True when the last 3D water view was ray-marched on the GPU.
+    bool waterVolumeOnGpu() const { return m_gpuWater.ok; }
 
 private:
     int m_w = 0, m_h = 0;
@@ -112,6 +134,36 @@ private:
     unsigned int m_waterTex = 0;
     // Reused temporary RGBA buffer for CPU image generation paths.
     std::vector<uint8_t> m_rgbaScratch;
+
+    // GPU ray-marcher for the 3D water view (Renderer/water_volume_gpu.cpp).
+    // The CPU path in updateWaterFromVolume stays as the fallback.
+    struct GpuWaterState {
+        bool tried = false;
+        bool ok = false;
+        unsigned int program = 0;
+        unsigned int vao = 0;
+        unsigned int fbo = 0;
+        unsigned int volumeTex = 0;
+        unsigned int solidTex = 0;
+        int nx = 0, ny = 0, nz = 0;
+        int locResolution = -1, locBoxHalf = -1, locCam = -1, locYawPitch = -1;
+        int locActiveMin = -1, locActiveMax = -1, locStep = -1, locIso = -1;
+        int locSigmaScale = -1, locAlpha = -1, locMode = -1, locBgA = -1, locBgB = -1;
+        int locVolume = -1, locSolid = -1;
+    };
+    GpuWaterState m_gpuWater;
+
+    bool initGpuWaterRenderer();
+    void destroyGpuWaterRenderer();
+    bool ensureWaterVolumeTextures(int nx, int ny, int nz);
+    bool renderWaterVolumeGpu(const std::vector<float>& values,
+                              const std::vector<uint8_t>& solid,
+                              int nx, int ny, int nz,
+                              int viewMode,
+                              float yawDeg, float pitchDeg, float zoom,
+                              float densityScale, float surfaceThreshold,
+                              const WaterRenderSettings& water,
+                              const WaterVolumeExternal* external);
 
     unsigned int makeTexture(int w, int h);
     void uploadSmokeRGBA(const std::vector<float>& smoke,

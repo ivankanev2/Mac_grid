@@ -2,36 +2,69 @@
 
 #include "../mac_water3d.h"
 
+// Opaque CUDA backend state (defined in water3d_cuda_backend.cu).
 struct MACWater3DCudaBackend;
 
 #if SMOKE_ENABLE_CUDA
 MACWater3DCudaBackend* water3dCreateCudaBackend();
 void water3dDestroyCudaBackend(MACWater3DCudaBackend* backend);
-void water3dCudaReset(MACWater3DCudaBackend* backend, MACWater3D& sim);
+
+// False once the backend has hit an unrecoverable device error, or when the
+// current grid could not be allocated on the device.  The facade then runs
+// the CPU implementation instead.
+bool water3dCudaIsHealthy(const MACWater3DCudaBackend* backend);
+
+// Uploads the host state for the sim's current grid.  Returns false (and
+// leaves the host state untouched) when the device cannot hold the grid.
+bool water3dCudaReset(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaSetParams(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaSetVoxelSolids(MACWater3DCudaBackend* backend, MACWater3D& sim);
+void water3dCudaSetFaceOpenFractions(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaAddWaterSourceSphere(MACWater3DCudaBackend* backend, MACWater3D& sim,
                                      const MACWater3D::Vec3& center, float radius,
                                      const MACWater3D::Vec3& velocity);
+void water3dCudaAddAirSourceSphere(MACWater3DCudaBackend* backend, MACWater3D& sim,
+                                   const MACWater3D::Vec3& center, float radius,
+                                   const MACWater3D::Vec3& velocity);
+void water3dCudaAddParticlesDirect(MACWater3DCudaBackend* backend, MACWater3D& sim,
+                                   const std::vector<MACWater3D::Vec3>& positions,
+                                   const std::vector<MACWater3D::Vec3>& velocities);
 void water3dCudaStep(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostAll(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostVolume(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostParticles(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostDebugField(MACWater3DCudaBackend* backend, MACWater3D& sim,
                                       MACWater3D::DebugField field);
+// CUDA-OpenGL interop for the viewer: writes the display raster (R16F 3D
+// texture) and the solid mask (R8) straight into the given textures, no
+// host round trip, and returns the inclusive bounds of the cells holding
+// water as {minI, minJ, minK, maxI, maxJ, maxK} (maxI < minI = none).
+// Must be called with the OpenGL context current.  False when interop is
+// unavailable; the caller then uploads the host copy.
+bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend* backend, MACWater3D& sim,
+                               unsigned int volumeTex, unsigned int solidTex, int bounds[6]);
 #else
 inline MACWater3DCudaBackend* water3dCreateCudaBackend() { return nullptr; }
 inline void water3dDestroyCudaBackend(MACWater3DCudaBackend*) {}
-inline void water3dCudaReset(MACWater3DCudaBackend*, MACWater3D&) {}
+inline bool water3dCudaIsHealthy(const MACWater3DCudaBackend*) { return false; }
+inline bool water3dCudaReset(MACWater3DCudaBackend*, MACWater3D&) { return false; }
 inline void water3dCudaSetParams(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaSetVoxelSolids(MACWater3DCudaBackend*, MACWater3D&) {}
+inline void water3dCudaSetFaceOpenFractions(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaAddWaterSourceSphere(MACWater3DCudaBackend*, MACWater3D&,
                                             const MACWater3D::Vec3&, float,
                                             const MACWater3D::Vec3&) {}
+inline void water3dCudaAddAirSourceSphere(MACWater3DCudaBackend*, MACWater3D&,
+                                          const MACWater3D::Vec3&, float,
+                                          const MACWater3D::Vec3&) {}
+inline void water3dCudaAddParticlesDirect(MACWater3DCudaBackend*, MACWater3D&,
+                                          const std::vector<MACWater3D::Vec3>&,
+                                          const std::vector<MACWater3D::Vec3>&) {}
 inline void water3dCudaStep(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostAll(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostVolume(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostParticles(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostDebugField(MACWater3DCudaBackend*, MACWater3D&,
                                               MACWater3D::DebugField) {}
+inline bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend*, MACWater3D&, unsigned int, unsigned int, int*) { return false; }
 #endif

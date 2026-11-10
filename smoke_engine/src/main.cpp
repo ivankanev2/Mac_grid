@@ -43,6 +43,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "Sim/mac_smoke_sim.h"
 #include "Sim/mac_water_sim.h"
 #include "Sim/mac_water3d.h"
+#include "Sim/Water3D/water3d_test_scenes.h"
 #include "Sim/mac_smoke3d.h"
 #include "Sim/pressure_solver.h"
 #include "Renderer/smoke_renderer.h"
@@ -129,17 +130,17 @@ static float coverageForStroke(float dist, float halfWidth, float aa) {
     return clamp01((halfWidth + aa - dist) / std::max(1.0e-6f, 2.0f * aa));
 }
 
+// Steps allowed per frame.  The simulation gets a fixed wall-clock budget per
+// frame; when a step costs more than that, one step per frame runs and the
+// simulated clock simply falls behind real time instead of the frame rate
+// collapsing (the 3D workspaces previously ran up to 8 steps per frame).
 static int computeWorkspaceStepCap(int workspace, float recentStepMs, int fallbackCap) {
+    (void)workspace;
     fallbackCap = std::max(1, fallbackCap);
-    const bool is2DHeavy = (workspace == UI::kWorkspaceSmoke2D) ||
-                           (workspace == UI::kWorkspaceWater2D) ||
-                           (workspace == UI::kWorkspaceCoupled);
-    if (!is2DHeavy) return fallbackCap;
-
     if (!(recentStepMs > 0.0f)) return std::min(fallbackCap, 2);
-    if (recentStepMs <= 8.0f)  return std::min(fallbackCap, 4);
-    if (recentStepMs <= 18.0f) return std::min(fallbackCap, 2);
-    return 1;
+    constexpr float kSimBudgetMs = 14.0f;
+    const int byBudget = (int)(kSimBudgetMs / std::max(0.1f, recentStepMs));
+    return std::clamp(byBudget, 1, fallbackCap);
 }
 
 static void blendOver(unsigned char& dstR,
@@ -772,7 +773,7 @@ static bool captureWorkspaceFrame(int workspace,
                         ? std::max(0, water3D.ny - 1)
                         : std::max(0, water3D.nx - 1);
                 const int sliceIndex = std::clamp(renderUi.water3DSliceIndex, 0, maxSlice);
-                const int field = std::clamp(renderUi.water3DDebugField, 0, 3);
+                const int field = std::clamp(renderUi.water3DDebugField, 0, 4);
                 auto slice = water3D.copyDebugSlice(
                     static_cast<MACWater3D::SliceAxis>(axis),
                     sliceIndex,
@@ -870,7 +871,12 @@ int main()
     glfwGetWindowSize(win, &ui.windowWidth, &ui.windowHeight);
 
     glfwMakeContextCurrent(win);
-    glfwSwapInterval(1);
+    // VIZIOR_VSYNC=0 turns vsync off: a hidden or locked window is otherwise
+    // throttled to about one frame per second, which starves headless runs.
+    {
+        const char* vs = std::getenv("VIZIOR_VSYNC");
+        glfwSwapInterval((vs != nullptr && vs[0] == '0') ? 0 : 1);
+    }
 
     // ImGui init
     IMGUI_CHECKVERSION();
@@ -917,6 +923,8 @@ int main()
     float lastSmoke2DStepMs = 0.0f;
     float lastWater2DStepMs = 0.0f;
     float lastCoupledStepMs = 0.0f;
+    float lastSmoke3DStepMs = 0.0f;
+    float lastWater3DStepMs = 0.0f;
     auto invalidate3DRenderCaches = [&]() {
         smoke3DRenderCache = {};
         water3DRenderCache = {};
@@ -993,6 +1001,71 @@ int main()
             const int ny3 = std::max(1, ui.water3DNY);
             const int nz3 = std::max(1, ui.water3DNZ);
             water3D.reset(nx3, ny3, nz3, dxForGrid(nx3, ny3, nz3), water3D.dt);
+            // VIZIOR_WATER3D_SCENE=dambreak|pool seeds a test volume at start-up
+            // (same blocks as tools/water3d_backend_compare.cpp).
+            if (const char* scene = std::getenv("VIZIOR_WATER3D_SCENE")) {
+                const std::string sc(scene);
+                const float domX = water3D.nx * water3D.dx;
+                const float domY = water3D.ny * water3D.dx;
+                const float domZ = water3D.nz * water3D.dx;
+                float fx = 0.45f, fy = 0.70f, fz = 0.45f;
+                if (sc == "pool") { fx = 1.0f; fy = 0.40f; fz = 1.0f; }
+                if (sc == "dambreak" || sc == "pool") {
+                    const int ppc = std::max(1, water3D.params.particlesPerCell);
+                    const int n1 = (int)std::ceil(std::cbrt((float)ppc));
+                    std::vector<MACWater3D::Vec3> pos;
+                    std::vector<MACWater3D::Vec3> vel;
+                    for (int k = 0; k < water3D.nz; ++k)
+                        for (int j = 0; j < water3D.ny; ++j)
+                            for (int i = 0; i < water3D.nx; ++i) {
+                                const float cx = (i + 0.5f) * water3D.dx;
+                                const float cy = (j + 0.5f) * water3D.dx;
+                                const float cz = (k + 0.5f) * water3D.dx;
+                                if (cx > fx * domX || cy > fy * domY || cz > fz * domZ) continue;
+                                for (int c = 0; c < n1; ++c)
+                                    for (int b = 0; b < n1; ++b)
+                                        for (int a = 0; a < n1; ++a) {
+                                            pos.push_back({(i + (a + 0.5f) / n1) * water3D.dx,
+                                                           (j + (b + 0.5f) / n1) * water3D.dx,
+                                                           (k + (c + 0.5f) / n1) * water3D.dx});
+                                            vel.push_back({0.0f, 0.0f, 0.0f});
+                                        }
+                            }
+                    // The scene must fit: raise the particle cap when needed.
+                    const int needed = (int)std::min<std::size_t>(pos.size() + pos.size() / 8, (std::size_t)50000000);
+                    if (water3D.params.maxParticles < needed) {
+                        ui.water3DMaxParticles = needed;
+                        MACWater3D::Params p3s = water3D.params;
+                        p3s.maxParticles = needed;
+                        water3D.setParams(p3s);
+                    }
+                    water3D.addParticlesDirect(pos, vel);
+                }
+                // Two-phase test scenes (Sim/Water3D/water3d_test_scenes.h):
+                // a pool with an air pocket, and an inverted bottle above a
+                // pool.  Both want "Water 3D two-phase air" on to behave.
+                if (sc == "bubble" || sc == "bottle") {
+                    std::vector<MACWater3D::Vec3> pos;
+                    std::vector<MACWater3D::Vec3> vel;
+                    if (sc == "bubble") {
+                        water3d_scenes::seedBubble(water3D, pos, vel, water3d_scenes::bubbleGeometry(water3D));
+                    } else {
+                        const water3d_scenes::BottleGeometry g = water3d_scenes::bottleGeometry(water3D);
+                        water3D.setVoxelSolids(water3d_scenes::bottleSolidMask(water3D, g));
+                        water3d_scenes::seedBottle(water3D, pos, vel, g);
+                    }
+                    const long long cells = (long long)water3D.nx * water3D.ny * water3D.nz;
+                    const long long air = cells * (long long)std::max(1, water3D.params.particlesPerCell);
+                    const int needed = (int)std::min<long long>((long long)pos.size() + air + air / 4, 50000000LL);
+                    if (water3D.params.maxParticles < needed) {
+                        ui.water3DMaxParticles = needed;
+                        MACWater3D::Params p3s = water3D.params;
+                        p3s.maxParticles = needed;
+                        water3D.setParams(p3s);
+                    }
+                    water3D.addParticlesDirect(pos, vel);
+                }
+            }
         }
 
         ++smoke3DSimVersion;
@@ -1000,6 +1073,60 @@ int main()
         invalidate3DRenderCaches();
         accumulator = 0.0;
     };
+
+    // Start-up overrides for remote/headless checks:
+    //   VIZIOR_START_WORKSPACE=water3d|smoke3d|smoke2d|water2d|coupled
+    //   VIZIOR_WATER3D_GRID=NX,NY,NZ
+    if (const char* ws = std::getenv("VIZIOR_START_WORKSPACE")) {
+        const std::string w(ws);
+        if (w == "water3d") ui.activeWorkspace = UI::kWorkspaceWater3D;
+        else if (w == "smoke3d") ui.activeWorkspace = UI::kWorkspaceSmoke3D;
+        else if (w == "water2d") ui.activeWorkspace = UI::kWorkspaceWater2D;
+        else if (w == "coupled") ui.activeWorkspace = UI::kWorkspaceCoupled;
+        else if (w == "smoke2d") ui.activeWorkspace = UI::kWorkspaceSmoke2D;
+    }
+    if (const char* view = std::getenv("VIZIOR_WATER3D_VIEW")) {
+        const std::string v(view);
+        if (v == "volume") ui.water3DViewMode = 0;
+        else if (v == "slice") ui.water3DViewMode = 1;
+        else if (v == "surface") ui.water3DViewMode = 2;
+    }
+    //   VIZIOR_WATER3D_DISPLAY=overlay|particles|both|bubbles sets "Water 3D
+    //   display" (particles: yellow water and, in two-phase, white air;
+    //   bubbles: the surface plus only the air that is under water).
+    if (const char* disp = std::getenv("VIZIOR_WATER3D_DISPLAY")) {
+        const std::string v(disp);
+        if (v == "overlay") ui.water3DDisplayMode = 0;
+        else if (v == "particles") ui.water3DDisplayMode = 1;
+        else if (v == "both") ui.water3DDisplayMode = 2;
+        else if (v == "bubbles") {
+            ui.water3DDisplayMode = 2;
+            ui.water3DShowLiquidParticles = false;
+            ui.water3DShowAirParticles = true;
+            ui.water3DAirSubmergedOnly = true;
+        }
+    }
+    //   VIZIOR_WATER3D_SLICE_INDEX=N picks the slice of the slice view.
+    if (const char* si = std::getenv("VIZIOR_WATER3D_SLICE_INDEX")) ui.water3DSliceIndex = std::max(0, std::atoi(si));
+    if (const char* grid = std::getenv("VIZIOR_WATER3D_GRID")) {
+        int gx = 0, gy = 0, gz = 0;
+        if (std::sscanf(grid, "%d,%d,%d", &gx, &gy, &gz) == 3 && gx >= 16 && gy >= 16 && gz >= 16) {
+            ui.water3DNX = gx;
+            ui.water3DNY = gy;
+            ui.water3DNZ = gz;
+        }
+    }
+    //   VIZIOR_PLAY=1 starts the simulation running (headless timing runs).
+    if (std::getenv("VIZIOR_PLAY") != nullptr) ui.playing = true;
+    //   VIZIOR_WATER3D_TWO_PHASE=1 starts the 3D water in MultiFLIP two-phase
+    //   mode (air as a second fluid, both backends), e.g. with the bubble or
+    //   bottle scene.
+    if (std::getenv("VIZIOR_WATER3D_TWO_PHASE") != nullptr) ui.water3DTwoPhase = true;
+    //   VIZIOR_WATER3D_GEYSER=SECONDS starts the two-phase geyser (the panel's
+    //   button) for that many simulated seconds, for headless checks.
+    if (const char* g = std::getenv("VIZIOR_WATER3D_GEYSER")) {
+        ui.water3DGeyserTimeLeft = std::max(0.0f, (float)std::atof(g));
+    }
 
     int activeWorkspace = std::clamp(ui.activeWorkspace, (int)UI::kWorkspaceSmoke2D, (int)UI::kWorkspaceCoupled);
     activateWorkspace(activeWorkspace);
@@ -1186,10 +1313,29 @@ int main()
         p3.pressureMGOmega = cfg.water3DPressureMGOmega;
         p3.pressureMGVCycles = cfg.water3DPressureMGVCycles;
         p3.pressureMGCoarseIters = cfg.water3DPressureMGCoarseIters;
-        p3.volumePreserveRhsMean = cfg.water3DVolumePreserve;
-        p3.volumePreserveStrength = cfg.water3DVolumePreserveStrength;
+        p3.densityProjection = cfg.water3DDensityProjection;
+        p3.densityRelaxTime = cfg.water3DDensityRelaxTime;
         p3.reseedRelaxIters = cfg.water3DRelaxIters;
+        p3.particlesPerCell = cfg.water3DParticlesPerCell;
+        p3.maxParticles = cfg.water3DMaxParticles;
+        p3.viscosity = cfg.water3DViscosity;
         p3.reseedRelaxStrength = cfg.water3DRelaxStrength;
+        p3.twoPhase = cfg.water3DTwoPhase;
+        p3.airDensity = cfg.water3DAirDensity;
+        p3.surfaceTension = cfg.water3DSurfaceTension;
+        p3.twoPhaseVolumeControl = cfg.water3DVolumeControl;
+        p3.twoPhaseLiquidInterface = cfg.water3DLiquidInterface;
+        p3.twoPhaseLiquidFaces = cfg.water3DLiquidInterface;
+        p3.twoPhasePhaseCoefficients = cfg.water3DPhaseCoefficients;
+        p3.twoPhaseRefillLiquid = cfg.water3DRefillLiquid;
+        p3.twoPhaseAirMaxSpeed = cfg.water3DAirMaxSpeed;
+        if (p3.twoPhase) {
+            // The air fills every non-solid cell at particlesPerCell when the
+            // mode turns on; a smaller cap truncates that fill silently.
+            const long long need = (long long)water3DRef.nx * water3DRef.ny * water3DRef.nz
+                                 * (long long)std::max(1, p3.particlesPerCell) * 5 / 4 + 65536;
+            if ((long long)p3.maxParticles < need) p3.maxParticles = (int)std::min<long long>(need, 50000000LL);
+        }
         water3DRef.setParams(p3);
 
         MACWater3D::BackendPreference requestedWaterBackend = MACWater3D::BackendPreference::Auto;
@@ -1668,7 +1814,7 @@ int main()
         assignFloatW(p3.waterDissipation, ui.waterDissipation);
         assignFloatW(p3.gravity, ui.waterGravity);
         assignFloatW(p3.velDamping, ui.waterVelDamping);
-        assignBoolW(p3.openTop, ui.waterOpenTop);
+        assignBoolW(p3.openTop, ui.water3DOpenTop);
         assignIntW(p3.pressureIters, ui.water3DPressureIters);
         assignIntW(p3.pressureSolverMode, ui.water3DPressureSolverMode);
         assignBoolW(p3.useAPIC, ui.water3DUseAPIC);
@@ -1677,10 +1823,29 @@ int main()
         assignFloatW(p3.pressureMGOmega, ui.water3DPressureMGOmega);
         assignIntW(p3.pressureMGVCycles, ui.water3DPressureMGVCycles);
         assignIntW(p3.pressureMGCoarseIters, ui.water3DPressureMGCoarseIters);
-        assignBoolW(p3.volumePreserveRhsMean, ui.water3DVolumePreserve);
-        assignFloatW(p3.volumePreserveStrength, ui.water3DVolumePreserveStrength);
+        assignBoolW(p3.densityProjection, ui.water3DDensityProjection);
+        assignFloatW(p3.densityRelaxTime, ui.water3DDensityRelaxTime);
         assignIntW(p3.reseedRelaxIters, ui.water3DRelaxIters);
+        assignIntW(p3.particlesPerCell, ui.water3DParticlesPerCell);
+        if (ui.water3DTwoPhase) {
+            // Two-phase air fills every non-solid cell at particlesPerCell;
+            // keep the cap large enough or the fill at the toggle is truncated.
+            const long long need = (long long)water3D.nx * water3D.ny * water3D.nz
+                                 * (long long)std::max(1, ui.water3DParticlesPerCell) * 5 / 4 + 65536;
+            if ((long long)ui.water3DMaxParticles < need) ui.water3DMaxParticles = (int)std::min<long long>(need, 50000000LL);
+        }
+        assignIntW(p3.maxParticles, ui.water3DMaxParticles);
+        assignFloatW(p3.viscosity, ui.water3DViscosity);
         assignFloatW(p3.reseedRelaxStrength, ui.water3DRelaxStrength);
+        assignBoolW(p3.twoPhase, ui.water3DTwoPhase);
+        assignFloatW(p3.airDensity, ui.water3DAirDensity);
+        assignFloatW(p3.surfaceTension, ui.water3DSurfaceTension);
+        assignBoolW(p3.twoPhaseVolumeControl, ui.water3DVolumeControl);
+        assignBoolW(p3.twoPhaseLiquidInterface, ui.water3DLiquidInterface);
+        assignBoolW(p3.twoPhaseLiquidFaces, ui.water3DLiquidInterface);
+        assignBoolW(p3.twoPhasePhaseCoefficients, ui.water3DPhaseCoefficients);
+        assignBoolW(p3.twoPhaseRefillLiquid, ui.water3DRefillLiquid);
+        assignFloatW(p3.twoPhaseAirMaxSpeed, ui.water3DAirMaxSpeed);
 
         MACWater3D::BackendPreference requestedWaterBackend = MACWater3D::BackendPreference::Auto;
         switch (ui.water3DBackendMode) {
@@ -1752,6 +1917,31 @@ int main()
         double frameDt = now - lastTime;
         lastTime = now;
 
+        // VIZIOR_LOG_STATS=1: one line per second with frame rate and the
+        // active 3D water solver statistics (for headless/remote checks).
+        {
+            static const bool logStats = (std::getenv("VIZIOR_LOG_STATS") != nullptr);
+            static double lastLogTime = 0.0;
+            if (logStats && activeWorkspace == UI::kWorkspaceWater3D && (now - lastLogTime) >= 1.0) {
+                lastLogTime = now;
+                const MACWater3D::Stats& st = water3D.stats();
+                std::fprintf(stdout,
+                             "[stats] fps=%.1f grid=%dx%dx%d backend=\"%s\" particles=%d liquid=%d step_ms=%.2f "
+                             "pressure_ms=%.2f iters=%d residual=%.3g post_div=%.3g dens_err=%.3f dens_mean=%.3f left=%d max_speed=%.3f rms_speed=%.4f rms_grid=%.4f dt=%.4f playing=%d "
+                             "p2g=%.2f visc=%.2f extrap=%.2f advect=%.2f reseed=%.2f raster=%.2f gpu_mem=%.0f%% "
+                             "reseeded=%d thinned=%d render_ms=%.2f render_scale=%.2f\n",
+                             (double)ImGui::GetIO().Framerate, water3D.nx, water3D.ny, water3D.nz, st.backendName,
+                             st.particleCount, st.liquidCells, st.lastStepMs, st.pressureMs, st.pressureIters,
+                             st.pressureResidual, st.postProjectionMaxDivergence, st.maxDensityError, st.meanDensityError, st.particlesLeftDomain, st.maxSpeed, st.rmsParticleSpeed, st.rmsGridSpeed, water3D.dt, ui.playing ? 1 : 0,
+                             st.timings.particleToGridMs, st.timings.diffuseVelocityMs, st.timings.extrapolateMs,
+                             st.timings.advectParticlesMs, st.timings.reseedMs, st.timings.rasterizeMs,
+                             100.0 * st.deviceMemoryFraction,
+                             st.particlesReseeded, st.particlesThinned,
+                             water3DRenderCache.smoothedRenderMs, effectiveAdaptiveRenderScale(water3DRenderCache, ui.volumeRenderScale));
+                std::fflush(stdout);
+            }
+        }
+
         // avoid huge jumps (dragging window, breakpoint, etc.)
         if (frameDt > 0.1) frameDt = 0.1;
 
@@ -1762,6 +1952,8 @@ int main()
             switch (activeWorkspace) {
                 case UI::kWorkspaceWater2D: recentStepMs = lastWater2DStepMs; break;
                 case UI::kWorkspaceCoupled: recentStepMs = lastCoupledStepMs; break;
+                case UI::kWorkspaceSmoke3D: recentStepMs = lastSmoke3DStepMs; break;
+                case UI::kWorkspaceWater3D: recentStepMs = lastWater3DStepMs; break;
                 case UI::kWorkspaceSmoke2D:
                 default: recentStepMs = lastSmoke2DStepMs; break;
             }
@@ -1817,6 +2009,28 @@ int main()
                         break;
                     case UI::kWorkspaceWater3D:
                         water3D.setDt(dt);
+                        // The air brush emits a bubble at most every 1/rate seconds while held.
+                        ui.water3DAirBrushTimer = std::max(0.0f, ui.water3DAirBrushTimer - dt);
+                        if (ui.water3DTwoPhase && ui.water3DGeyserTimeLeft > 0.0f) {
+                            // Geyser (panel button): bubbles released at the bottom
+                            // centre of the tank at the set rate (0 = a continuous
+                            // column topped up every step, which erupts).
+                            if (ui.water3DGeyserRate <= 0.0f || ui.water3DGeyserEmitTimer <= 0.0f) {
+                                const float gX = water3D.nx * water3D.dx;
+                                const float gY = water3D.ny * water3D.dx;
+                                const float gZ = water3D.nz * water3D.dx;
+                                const float side = std::min(gX, std::min(gY, gZ));
+                                const float radius = std::max(water3D.dx, ui.water3DGeyserRadius * side);
+                                const float floorY = ((float)std::max(1, water3D.params.borderThickness) + 0.5f) * water3D.dx;
+                                const MACWater3D::Vec3 center{0.5f * gX, floorY + radius, 0.5f * gZ};
+                                water3D.addAirSourceSphere(center, radius, {0.0f, ui.water3DGeyserSpeed, 0.0f});
+                                ui.water3DGeyserEmitTimer = (ui.water3DGeyserRate > 0.0f) ? 1.0f / ui.water3DGeyserRate : 0.0f;
+                            }
+                            ui.water3DGeyserEmitTimer = std::max(0.0f, ui.water3DGeyserEmitTimer - dt);
+                            ui.water3DGeyserTimeLeft = std::max(0.0f, ui.water3DGeyserTimeLeft - dt);
+                        } else {
+                            ui.water3DGeyserEmitTimer = 0.0f;
+                        }
                         water3D.step();
                         ++water3DSimVersion;
                         break;
@@ -1834,6 +2048,8 @@ int main()
                 switch (activeWorkspace) {
                     case UI::kWorkspaceWater2D: lastWater2DStepMs = stepMs; break;
                     case UI::kWorkspaceCoupled: lastCoupledStepMs = stepMs; break;
+                    case UI::kWorkspaceSmoke3D: lastSmoke3DStepMs = stepMs; break;
+                    case UI::kWorkspaceWater3D: lastWater3DStepMs = stepMs; break;
                     case UI::kWorkspaceSmoke2D:
                     default: lastSmoke2DStepMs = stepMs; break;
                 }
@@ -1923,7 +2139,7 @@ int main()
                         !water3DRenderCache.valid || water3DRenderCache.lastSimVersion != water3DSimVersion;
                     if (viewMode == 1) {
                         const int axis = std::clamp(ui.water3DSliceAxis, 0, 2);
-                        const int field = std::clamp(ui.water3DDebugField, 0, 3);
+                        const int field = std::clamp(ui.water3DDebugField, 0, 4);
                         const int maxSlice = (axis == 0)
                             ? std::max(0, water3D.nz - 1)
                             : (axis == 1)
@@ -1997,20 +2213,42 @@ int main()
 
                         if (needUpdate) {
                             const double renderStart = glfwGetTime();
-                            water3D.syncHostVolume();
-                            water3DRenderer.updateWaterFromVolume(
-                                water3D.water,
-                                water3D.solid,
-                                water3D.nx,
-                                water3D.ny,
-                                water3D.nz,
-                                viewMode,
-                                ui.water3DViewYawDeg,
-                                ui.water3DViewPitchDeg,
-                                ui.water3DViewZoom,
-                                ui.water3DVolumeDensity,
-                                ui.water3DSurfaceThreshold,
-                                wr);
+                            // Fast path: the CUDA backend writes the volume into the
+                            // renderer's 3D textures (no host copy); otherwise the
+                            // host copy is synced and uploaded.
+                            bool rendered = false;
+                            if (water3D.isCudaEnabled()) {
+                                unsigned int volumeTex = 0, solidTex = 0;
+                                if (water3DRenderer.prepareWaterVolumeTextures(water3D.nx, water3D.ny, water3D.nz, volumeTex, solidTex)) {
+                                    int bounds[6] = {0, 0, 0, 0, 0, 0};
+                                    if (water3D.blitVolumeToGL(volumeTex, solidTex, bounds)) {
+                                        WaterVolumeExternal ext;
+                                        ext.hasData = bounds[3] >= bounds[0];
+                                        ext.i0 = bounds[0]; ext.j0 = bounds[1]; ext.k0 = bounds[2];
+                                        ext.i1 = bounds[3]; ext.j1 = bounds[4]; ext.k1 = bounds[5];
+                                        rendered = water3DRenderer.updateWaterFromDeviceVolume(
+                                            water3D.nx, water3D.ny, water3D.nz, viewMode,
+                                            ui.water3DViewYawDeg, ui.water3DViewPitchDeg, ui.water3DViewZoom,
+                                            ui.water3DVolumeDensity, ui.water3DSurfaceThreshold, wr, ext);
+                                    }
+                                }
+                            }
+                            if (!rendered) {
+                                water3D.syncHostVolume();
+                                water3DRenderer.updateWaterFromVolume(
+                                    water3D.water,
+                                    water3D.solid,
+                                    water3D.nx,
+                                    water3D.ny,
+                                    water3D.nz,
+                                    viewMode,
+                                    ui.water3DViewYawDeg,
+                                    ui.water3DViewPitchDeg,
+                                    ui.water3DViewZoom,
+                                    ui.water3DVolumeDensity,
+                                    ui.water3DSurfaceThreshold,
+                                    wr);
+                            }
                             const float renderMs = (float)((glfwGetTime() - renderStart) * 1000.0);
                             updateAdaptiveRenderScale(water3DRenderCache,
                                                       renderMs,
@@ -2169,6 +2407,42 @@ int main()
             ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
 
        
+
+        // VIZIOR_SCREENSHOT=path.ppm writes the finished frame (viewport and
+        // panels) VIZIOR_SCREENSHOT_AFTER seconds after start (default 5);
+        // VIZIOR_SCREENSHOT_COUNT frames VIZIOR_SCREENSHOT_EVERY seconds apart
+        // get ".N" before the extension.  For checks without a screen.
+        {
+            static const char* shotPath = std::getenv("VIZIOR_SCREENSHOT");
+            if (shotPath != nullptr) {
+                static const double shotAfter = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_AFTER"); return s ? std::atof(s) : 5.0; }();
+                static const double shotEvery = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_EVERY"); return s ? std::max(0.1, std::atof(s)) : 2.0; }();
+                static const int shotCount = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_COUNT"); return s ? std::max(1, std::atoi(s)) : 1; }();
+                static int shotsTaken = 0;
+                if (shotsTaken < shotCount && glfwGetTime() >= shotAfter + shotEvery * shotsTaken) {
+                    int sw = 0, sh = 0;
+                    glfwGetFramebufferSize(win, &sw, &sh);
+                    if (sw > 0 && sh > 0) {
+                        std::vector<unsigned char> px((size_t)sw * (size_t)sh * 3);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        glReadBuffer(GL_BACK);
+                        glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+                        std::string name(shotPath);
+                        if (shotCount > 1) {
+                            const std::size_t dot = name.find_last_of('.');
+                            const std::string idx = "." + std::to_string(shotsTaken);
+                            if (dot == std::string::npos) name += idx; else name.insert(dot, idx);
+                        }
+                        if (FILE* f = std::fopen(name.c_str(), "wb")) {
+                            std::fprintf(f, "P6\n%d %d\n255\n", sw, sh);
+                            for (int y = sh - 1; y >= 0; --y) std::fwrite(px.data() + (size_t)y * (size_t)sw * 3, 1, (size_t)sw * 3, f);
+                            std::fclose(f);
+                        }
+                    }
+                    ++shotsTaken;
+                }
+            }
+        }
 
         glfwSwapBuffers(win);
     }

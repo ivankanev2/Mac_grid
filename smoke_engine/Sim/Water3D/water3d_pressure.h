@@ -6,6 +6,21 @@
 #include <chrono>
 #include <cmath>
 
+// -----------------------------------------------------------------------------
+// Free-surface pressure projection (CPU path).
+//
+// One solver only: multigrid-preconditioned conjugate gradient
+// (PressureSolver3D::solveMG), run per connected liquid component on its
+// bounding box.  Boundary conditions follow the variational cut-cell
+// formulation [Batty, Bertails, Bridson 2007]:
+//   - solid neighbours: Neumann (no contribution),
+//   - air neighbours and the open top: Dirichlet p = 0,
+//   - every face carries a weight w_f (its open area fraction) that scales both
+//     the divergence  div = sum_f w_f u_f / dx  and the matrix coupling.
+// The velocity update u_f -= dt/dx (p_n - p_c) is applied WITHOUT the face
+// weight; that is what makes the weighted divergence vanish after projection.
+// -----------------------------------------------------------------------------
+
 inline void MACWater3D::projectLiquid() {
     using clock = std::chrono::high_resolution_clock;
 
@@ -33,7 +48,7 @@ inline void MACWater3D::projectLiquid() {
     const float safeDt = std::max(1.0e-8f, dt);
     const float invDx = 1.0f / dx;
     const float invDt = 1.0f / safeDt;
-    const float dx2 = dx * dx;
+    const bool partial = partialFacesPresent;
 
     preProjectionMaxDivergence = 0.0f;
     postProjectionMaxDivergence = 0.0f;
@@ -51,31 +66,27 @@ inline void MACWater3D::projectLiquid() {
         return !solid[(std::size_t)id] && liquid[(std::size_t)id];
     };
 
-    auto clampFaceOpen = [&](const std::vector<float>& faces, int id) -> float {
-        if ((std::size_t)id >= faces.size()) return 1.0f;
-        return water3d_internal::faceOpenCoeff(faces[(std::size_t)id]);
+    // Face weights (open area fraction mapped through faceOpenCoeff, once).
+    auto faceWU = [&](int i, int j, int k) -> float {
+        if (!partial) return 1.0f;
+        return water3d_internal::faceOpenCoeff(uFaceOpen[(std::size_t)idxU(i, j, k)]);
     };
-    auto uFaceOpen = [&](int i, int j, int k) -> float { return clampFaceOpen(this->uFaceOpen, idxU(i, j, k)); };
-    auto vFaceOpen = [&](int i, int j, int k) -> float { return clampFaceOpen(this->vFaceOpen, idxV(i, j, k)); };
-    auto wFaceOpen = [&](int i, int j, int k) -> float { return clampFaceOpen(this->wFaceOpen, idxW(i, j, k)); };
-    auto faceCoeff = [&](float open) -> float {
-        return water3d_internal::faceOpenCoeff(open);
+    auto faceWV = [&](int i, int j, int k) -> float {
+        if (!partial) return 1.0f;
+        return water3d_internal::faceOpenCoeff(vFaceOpen[(std::size_t)idxV(i, j, k)]);
+    };
+    auto faceWW = [&](int i, int j, int k) -> float {
+        if (!partial) return 1.0f;
+        return water3d_internal::faceOpenCoeff(wFaceOpen[(std::size_t)idxW(i, j, k)]);
     };
 
     auto cellDivergence = [&](int i, int j, int k) -> float {
-        const float cuL = faceCoeff(uFaceOpen(i, j, k));
-        const float cuR = faceCoeff(uFaceOpen(i + 1, j, k));
-        const float cvB = faceCoeff(vFaceOpen(i, j, k));
-        const float cvT = faceCoeff(vFaceOpen(i, j + 1, k));
-        const float cwBk = faceCoeff(wFaceOpen(i, j, k));
-        const float cwFr = faceCoeff(wFaceOpen(i, j, k + 1));
-
-        float uL = u[(std::size_t)idxU(i, j, k)] * cuL;
-        float uR = u[(std::size_t)idxU(i + 1, j, k)] * cuR;
-        float vB = v[(std::size_t)idxV(i, j, k)] * cvB;
-        float vT = v[(std::size_t)idxV(i, j + 1, k)] * cvT;
-        float wBk = w[(std::size_t)idxW(i, j, k)] * cwBk;
-        float wFr = w[(std::size_t)idxW(i, j, k + 1)] * cwFr;
+        float uL = u[(std::size_t)idxU(i, j, k)] * faceWU(i, j, k);
+        float uR = u[(std::size_t)idxU(i + 1, j, k)] * faceWU(i + 1, j, k);
+        float vB = v[(std::size_t)idxV(i, j, k)] * faceWV(i, j, k);
+        float vT = v[(std::size_t)idxV(i, j + 1, k)] * faceWV(i, j + 1, k);
+        float wBk = w[(std::size_t)idxW(i, j, k)] * faceWW(i, j, k);
+        float wFr = w[(std::size_t)idxW(i, j, k + 1)] * faceWW(i, j, k + 1);
 
         if (i - 1 >= 0 && solid[(std::size_t)idxCell(i - 1, j, k)]) uL = 0.0f;
         if (i + 1 < nx && solid[(std::size_t)idxCell(i + 1, j, k)]) uR = 0.0f;
@@ -86,42 +97,18 @@ inline void MACWater3D::projectLiquid() {
 
         return (uR - uL + vT - vB + wFr - wBk) * invDx;
     };
-    float rhsAddFace = 0.0f;
-    if (params.volumePreserveRhsMean) {
-        const float k = water3d_internal::clamp01(params.volumePreserveStrength);
-        if (k > 0.0f && desiredMass > 0.0f && targetMass > 0.0f) {
-            float globalMaxAbsDiv = 0.0f;
-            int globalLiquidCount = 0;
-            for (int kz = 0; kz < nz; ++kz) {
-                for (int jy = 0; jy < ny; ++jy) {
-                    for (int ix = 0; ix < nx; ++ix) {
-                        if (!isFluidCellGlobal(ix, jy, kz)) continue;
-                        globalMaxAbsDiv = std::max(globalMaxAbsDiv, std::fabs(cellDivergence(ix, jy, kz)));
-                        ++globalLiquidCount;
-                    }
-                }
-            }
 
-            if (globalLiquidCount > 0) {
-                const float relErr = (desiredMass - targetMass) / std::max(1e-6f, desiredMass);
-
-                // Match the corrected 2D free-surface volume-preservation logic:
-                // build a gentle per-step divergence target first, then convert to
-                // RHS units with a single dt division. The old 3D path divided by
-                // dt twice, which made the correction scale as 1/dt^2 and could
-                // eventually drive very large pressure spikes once the volume error
-                // had grown for a while.
-                float divTarget = relErr * k;
-                const float divClamp = (globalMaxAbsDiv > 0.0f) ? (0.10f * globalMaxAbsDiv) : 0.0f;
-                if (divClamp > 0.0f) {
-                    divTarget = water3d_internal::clampf(divTarget, -divClamp, divClamp);
-                } else {
-                    divTarget = 0.0f;
-                }
-                rhsAddFace = divTarget * invDt;
-            }
-        }
-    }
+    // Density projection source term (zero everywhere when disabled).  The
+    // projected velocity then carries the divergence densityTarget instead of
+    // zero, which moves crowded particles apart over the next advection.
+    buildDensityTarget();
+    // Ghost-fluid free surface: liquid fraction per cell (empty when off).
+    buildGhostFluidDensity();
+    const bool ghost = !ghostRho.empty();
+    auto rhoAt = [&](int i, int j, int k) -> float {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return 0.0f;
+        return ghostRho[(std::size_t)idxCell(i, j, k)];
+    };
 
     for (int kz = 0; kz < nz; ++kz) {
         for (int jy = 0; jy < ny; ++jy) {
@@ -159,8 +146,8 @@ inline void MACWater3D::projectLiquid() {
             minK = std::min(minK, k);
             maxK = std::max(maxK, k);
 
-            auto tryPush = [&](int ni, int nj, int nk, float faceOpen) {
-                if (faceOpen <= 0.0f) return;
+            auto tryPush = [&](int ni, int nj, int nk, float faceW) {
+                if (faceW <= 0.0f) return;
                 if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) return;
                 const int nid = idxCell(ni, nj, nk);
                 if (solid[(std::size_t)nid] || !liquid[(std::size_t)nid]) return;
@@ -169,16 +156,15 @@ inline void MACWater3D::projectLiquid() {
                 pressureComponentQueue.push_back(nid);
             };
 
-            tryPush(i - 1, j, k, uFaceOpen(i, j, k));
-            tryPush(i + 1, j, k, uFaceOpen(i + 1, j, k));
-            tryPush(i, j - 1, k, vFaceOpen(i, j, k));
-            tryPush(i, j + 1, k, vFaceOpen(i, j + 1, k));
-            tryPush(i, j, k - 1, wFaceOpen(i, j, k));
-            tryPush(i, j, k + 1, wFaceOpen(i, j, k + 1));
+            tryPush(i - 1, j, k, faceWU(i, j, k));
+            tryPush(i + 1, j, k, faceWU(i + 1, j, k));
+            tryPush(i, j - 1, k, faceWV(i, j, k));
+            tryPush(i, j + 1, k, faceWV(i, j + 1, k));
+            tryPush(i, j, k - 1, faceWW(i, j, k));
+            tryPush(i, j, k + 1, faceWW(i, j, k + 1));
         }
     };
 
-    const auto solverMode = static_cast<PressureSolverMode>(params.pressureSolverMode);
     float totalPressureMs = 0.0f;
     int totalPressureIterations = 0;
     int componentCount = 0;
@@ -215,6 +201,13 @@ inline void MACWater3D::projectLiquid() {
         const bool subOpenTop = params.openTop && (j1 >= ny);
 
         pressureRegion.ensureSize(subCount);
+        if (ghost) {
+            pressureRegion.rho.assign(subCount, 0.0f);
+            for (int sk = 0; sk < sz; ++sk)
+                for (int sj = 0; sj < sy; ++sj)
+                    for (int si = 0; si < sx; ++si)
+                        pressureRegion.rho[(std::size_t)(si + sx * (sj + sy * sk))] = rhoAt(i0 + si, j0 + sj, k0 + sk);
+        }
         pressureRegion.i0 = i0;
         pressureRegion.i1 = i1;
         pressureRegion.j0 = j0;
@@ -226,14 +219,8 @@ inline void MACWater3D::projectLiquid() {
             return i + sx * (j + sy * k);
         };
 
-        auto isFluidCellComponent = [&](int i, int j, int k) -> bool {
-            if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return false;
-            const int id = idxCell(i, j, k);
-            return !solid[(std::size_t)id] && pressureComponentLabel[(std::size_t)id] == componentId;
-        };
-
-        auto isAirNeighborComponent = [&](int ni, int nj, int nk, float faceOpen) -> bool {
-            if (faceOpen <= 0.0f) return false;
+        auto isAirNeighborComponent = [&](int ni, int nj, int nk, float faceW) -> bool {
+            if (faceW <= 0.0f) return false;
             if (ni < 0 || nk < 0 || ni >= nx || nk >= nz) return false;
             if (nj < 0) return false;
             if (nj >= ny) return params.openTop;
@@ -268,221 +255,85 @@ inline void MACWater3D::projectLiquid() {
                     pressureRegion.pressure[(std::size_t)sid] = warm;
 
                     const float divCell = cellDivergence(gi, gj, gk);
-                    pressureRegion.rhs[(std::size_t)sid] = -divCell * invDt;
+                    pressureRegion.rhs[(std::size_t)sid] = (densityTarget[(std::size_t)gid] - divCell) * invDt;
 
                     if (!hasDirichletReference) {
                         hasDirichletReference =
-                            isAirNeighborComponent(gi - 1, gj, gk, uFaceOpen(gi, gj, gk)) ||
-                            isAirNeighborComponent(gi + 1, gj, gk, uFaceOpen(gi + 1, gj, gk)) ||
-                            isAirNeighborComponent(gi, gj - 1, gk, vFaceOpen(gi, gj, gk)) ||
-                            isAirNeighborComponent(gi, gj + 1, gk, vFaceOpen(gi, gj + 1, gk)) ||
-                            isAirNeighborComponent(gi, gj, gk - 1, wFaceOpen(gi, gj, gk)) ||
-                            isAirNeighborComponent(gi, gj, gk + 1, wFaceOpen(gi, gj, gk + 1));
+                            isAirNeighborComponent(gi - 1, gj, gk, faceWU(gi, gj, gk)) ||
+                            isAirNeighborComponent(gi + 1, gj, gk, faceWU(gi + 1, gj, gk)) ||
+                            isAirNeighborComponent(gi, gj - 1, gk, faceWV(gi, gj, gk)) ||
+                            isAirNeighborComponent(gi, gj + 1, gk, faceWV(gi, gj + 1, gk)) ||
+                            isAirNeighborComponent(gi, gj, gk - 1, faceWW(gi, gj, gk)) ||
+                            isAirNeighborComponent(gi, gj, gk + 1, faceWW(gi, gj, gk + 1));
                     }
                 }
             }
         }
 
-        if (rhsAddFace != 0.0f) {
+        // Sub-box face weights (only built when cut faces exist).
+        const std::vector<float>* subFaceU = nullptr;
+        const std::vector<float>* subFaceV = nullptr;
+        const std::vector<float>* subFaceW = nullptr;
+        if (partial) {
+            pressureRegion.faceOpenU.assign((std::size_t)(sx + 1) * (std::size_t)sy * (std::size_t)sz, 1.0f);
+            pressureRegion.faceOpenV.assign((std::size_t)sx * (std::size_t)(sy + 1) * (std::size_t)sz, 1.0f);
+            pressureRegion.faceOpenW.assign((std::size_t)sx * (std::size_t)sy * (std::size_t)(sz + 1), 1.0f);
             for (int sk = 0; sk < sz; ++sk) {
-                const int gk = k0 + sk;
                 for (int sj = 0; sj < sy; ++sj) {
-                    const int gj = j0 + sj;
-                    for (int si = 0; si < sx; ++si) {
+                    for (int si = 0; si <= sx; ++si) {
                         const int gi = i0 + si;
-                        const int sid = subIdx(si, sj, sk);
-                        if (!pressureRegion.fluid[(std::size_t)sid]) continue;
-
-                        int exposedFaces = 0;
-                        exposedFaces += isAirNeighborComponent(gi - 1, gj, gk, uFaceOpen(gi, gj, gk)) ? 1 : 0;
-                        exposedFaces += isAirNeighborComponent(gi + 1, gj, gk, uFaceOpen(gi + 1, gj, gk)) ? 1 : 0;
-                        exposedFaces += isAirNeighborComponent(gi, gj - 1, gk, vFaceOpen(gi, gj, gk)) ? 1 : 0;
-                        exposedFaces += isAirNeighborComponent(gi, gj + 1, gk, vFaceOpen(gi, gj + 1, gk)) ? 1 : 0;
-                        exposedFaces += isAirNeighborComponent(gi, gj, gk - 1, wFaceOpen(gi, gj, gk)) ? 1 : 0;
-                        exposedFaces += isAirNeighborComponent(gi, gj, gk + 1, wFaceOpen(gi, gj, gk + 1)) ? 1 : 0;
-
-                        if (exposedFaces > 0) {
-                            pressureRegion.rhs[(std::size_t)sid] += rhsAddFace * (float)exposedFaces;
-                        }
+                        if (gi > nx) continue;
+                        pressureRegion.faceOpenU[(std::size_t)si + (std::size_t)(sx + 1) * ((std::size_t)sj + (std::size_t)sy * (std::size_t)sk)] =
+                            faceWU(gi, j0 + sj, k0 + sk);
                     }
                 }
             }
+            for (int sk = 0; sk < sz; ++sk) {
+                for (int sj = 0; sj <= sy; ++sj) {
+                    const int gj = j0 + sj;
+                    if (gj > ny) continue;
+                    for (int si = 0; si < sx; ++si) {
+                        pressureRegion.faceOpenV[(std::size_t)si + (std::size_t)sx * ((std::size_t)sj + (std::size_t)(sy + 1) * (std::size_t)sk)] =
+                            faceWV(i0 + si, gj, k0 + sk);
+                    }
+                }
+            }
+            for (int sk = 0; sk <= sz; ++sk) {
+                const int gk = k0 + sk;
+                if (gk > nz) continue;
+                for (int sj = 0; sj < sy; ++sj) {
+                    for (int si = 0; si < sx; ++si) {
+                        pressureRegion.faceOpenW[(std::size_t)si + (std::size_t)sx * ((std::size_t)sj + (std::size_t)sy * (std::size_t)sk)] =
+                            faceWW(i0 + si, j0 + sj, gk);
+                    }
+                }
+            }
+            subFaceU = &pressureRegion.faceOpenU;
+            subFaceV = &pressureRegion.faceOpenV;
+            subFaceW = &pressureRegion.faceOpenW;
         }
 
         const auto solveStart = clock::now();
-        int componentIters = 0;
 
-        bool useWeightedFaces = false;
-        for (int sidCheck : pressureComponentCells) {
-            const int plane = nx * ny;
-            const int gk2 = sidCheck / plane;
-            const int rem2 = sidCheck - gk2 * plane;
-            const int gj2 = rem2 / nx;
-            const int gi2 = rem2 - gj2 * nx;
-            auto hasFraction = [&](float open) { return open > 0.0f && open < 0.9999f; };
-            if (hasFraction(uFaceOpen(gi2, gj2, gk2)) || hasFraction(uFaceOpen(gi2 + 1, gj2, gk2)) ||
-                hasFraction(vFaceOpen(gi2, gj2, gk2)) || hasFraction(vFaceOpen(gi2, gj2 + 1, gk2)) ||
-                hasFraction(wFaceOpen(gi2, gj2, gk2)) || hasFraction(wFaceOpen(gi2, gj2, gk2 + 1))) {
-                useWeightedFaces = true;
-                break;
-            }
-        }
-
-        if (solverMode == PressureSolverMode::Multigrid && !useWeightedFaces) {
-            pressurePoisson.configure(
-                sx, sy, sz, dx,
-                subOpenTop,
-                pressureRegion.solid,
-                pressureRegion.fluid,
-                /*removeMeanForGauge=*/!hasDirichletReference);
-            pressurePoisson.setMGControls(
-                std::max(1, params.pressureMGCoarseIters),
-                std::max(0.0f, params.pressureMGRelativeTol));
-            pressurePoisson.setMGSmoother(true, water3d_internal::clampf(params.pressureMGOmega, 0.1f, 1.95f));
-            pressurePoisson.solveMG(
-                pressureRegion.pressure,
-                pressureRegion.rhs,
-                std::max(1, params.pressureMGVCycles),
-                std::max(0.0f, params.pressureTol),
-                dt);
-            componentIters = pressurePoisson.lastIterations();
-        } else {
-            pressureRegion.ensureTmpSize(subCount);
-
-            auto isFluidCellSub = [&](int i, int j, int k) -> bool {
-                if (i < 0 || j < 0 || k < 0 || i >= sx || j >= sy || k >= sz) return false;
-                const int sid = subIdx(i, j, k);
-                return !pressureRegion.solid[(std::size_t)sid] && pressureRegion.fluid[(std::size_t)sid];
-            };
-
-            auto neighborContribution = [&](int ni, int nj, int nk, float coeff, bool openTopOutside,
-                                            float& sum, float& diag) {
-                if (coeff <= 0.0f) return;
-                if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) {
-                    if (openTopOutside) {
-                        diag += coeff;
-                    }
-                    return;
-                }
-
-                const int sid = subIdx(ni, nj, nk);
-                if (pressureRegion.solid[(std::size_t)sid]) return;
-                if (pressureRegion.fluid[(std::size_t)sid]) {
-                    sum += coeff * pressureRegion.pressure[(std::size_t)sid];
-                }
-                diag += coeff;
-            };
-
-            auto computeResidual = [&]() -> float {
-                float maxResidual = 0.0f;
-                for (int k3 = 0; k3 < sz; ++k3) {
-                    for (int j3 = 0; j3 < sy; ++j3) {
-                        for (int i3 = 0; i3 < sx; ++i3) {
-                            const int sid = subIdx(i3, j3, k3);
-                            if (pressureRegion.solid[(std::size_t)sid] || !pressureRegion.fluid[(std::size_t)sid]) continue;
-
-                            float sum = 0.0f;
-                            float diag = 0.0f;
-                            neighborContribution(i3 - 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                            neighborContribution(i3 + 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3 + 1, j0 + j3, k0 + k3)), false, sum, diag);
-                            neighborContribution(i3, j3 - 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                            neighborContribution(i3, j3 + 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3 + 1, k0 + k3)), subOpenTop && (j3 + 1 >= sy), sum, diag);
-                            neighborContribution(i3, j3, k3 - 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                            neighborContribution(i3, j3, k3 + 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3 + 1)), false, sum, diag);
-
-                            if (diag <= 1.0e-8f) continue;
-                            const float residual =
-                                std::fabs(diag * pressureRegion.pressure[(std::size_t)sid] - sum - pressureRegion.rhs[(std::size_t)sid] * dx2)
-                                / std::max(1e-8f, dx2);
-                            maxResidual = std::max(maxResidual, residual);
-                        }
-                    }
-                }
-                return maxResidual;
-            };
-
-            const bool useJacobi = (solverMode == PressureSolverMode::Jacobi);
-            const int maxIters = std::max(1, params.pressureIters);
-            const float rbgsOmega = water3d_internal::clampf(params.pressureOmega, 0.0f, 1.95f);
-            const float jacobiOmega = water3d_internal::clampf(params.pressureOmega, 0.0f, 1.0f);
-            int itUsed = 0;
-
-            if (useJacobi) {
-                for (int it = 0; it < maxIters; ++it) {
-                    itUsed = it + 1;
-                    for (int k3 = 0; k3 < sz; ++k3) {
-                        for (int j3 = 0; j3 < sy; ++j3) {
-                            for (int i3 = 0; i3 < sx; ++i3) {
-                                const int sid = subIdx(i3, j3, k3);
-                                if (pressureRegion.solid[(std::size_t)sid] || !pressureRegion.fluid[(std::size_t)sid]) {
-                                    pressureRegion.tmp[(std::size_t)sid] = 0.0f;
-                                    continue;
-                                }
-
-                                float sum = 0.0f;
-                                float diag = 0.0f;
-                                neighborContribution(i3 - 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                neighborContribution(i3 + 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3 + 1, j0 + j3, k0 + k3)), false, sum, diag);
-                                neighborContribution(i3, j3 - 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                neighborContribution(i3, j3 + 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3 + 1, k0 + k3)), subOpenTop && (j3 + 1 >= sy), sum, diag);
-                                neighborContribution(i3, j3, k3 - 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                neighborContribution(i3, j3, k3 + 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3 + 1)), false, sum, diag);
-
-                                if (diag <= 1.0e-8f) {
-                                    pressureRegion.tmp[(std::size_t)sid] = 0.0f;
-                                    continue;
-                                }
-
-                                const float target = (sum + pressureRegion.rhs[(std::size_t)sid] * dx2) / diag;
-                                pressureRegion.tmp[(std::size_t)sid] =
-                                    pressureRegion.pressure[(std::size_t)sid] + jacobiOmega * (target - pressureRegion.pressure[(std::size_t)sid]);
-                            }
-                        }
-                    }
-                    pressureRegion.pressure.swap(pressureRegion.tmp);
-                    if (computeResidual() * dt <= params.pressureTol) break;
-                }
-            } else {
-                for (int it = 0; it < maxIters; ++it) {
-                    itUsed = it + 1;
-                    for (int color = 0; color < 2; ++color) {
-                        for (int k3 = 0; k3 < sz; ++k3) {
-                            for (int j3 = 0; j3 < sy; ++j3) {
-                                for (int i3 = 0; i3 < sx; ++i3) {
-                                    if (((i3 + j3 + k3) & 1) != color) continue;
-                                    const int sid = subIdx(i3, j3, k3);
-                                    if (pressureRegion.solid[(std::size_t)sid] || !pressureRegion.fluid[(std::size_t)sid]) {
-                                        pressureRegion.pressure[(std::size_t)sid] = 0.0f;
-                                        continue;
-                                    }
-
-                                    float sum = 0.0f;
-                                    float diag = 0.0f;
-                                    neighborContribution(i3 - 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                    neighborContribution(i3 + 1, j3, k3, faceCoeff(uFaceOpen(i0 + i3 + 1, j0 + j3, k0 + k3)), false, sum, diag);
-                                    neighborContribution(i3, j3 - 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                    neighborContribution(i3, j3 + 1, k3, faceCoeff(vFaceOpen(i0 + i3, j0 + j3 + 1, k0 + k3)), subOpenTop && (j3 + 1 >= sy), sum, diag);
-                                    neighborContribution(i3, j3, k3 - 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3)), false, sum, diag);
-                                    neighborContribution(i3, j3, k3 + 1, faceCoeff(wFaceOpen(i0 + i3, j0 + j3, k0 + k3 + 1)), false, sum, diag);
-
-                                    if (diag <= 1.0e-8f) {
-                                        pressureRegion.pressure[(std::size_t)sid] = 0.0f;
-                                        continue;
-                                    }
-
-                                    const float target = (sum + pressureRegion.rhs[(std::size_t)sid] * dx2) / diag;
-                                    pressureRegion.pressure[(std::size_t)sid] +=
-                                        rbgsOmega * (target - pressureRegion.pressure[(std::size_t)sid]);
-                                }
-                            }
-                        }
-                    }
-                    if (computeResidual() * dt <= params.pressureTol) break;
-                }
-            }
-
-            componentIters = itUsed;
-        }
+        pressurePoisson.configure(
+            sx, sy, sz, dx,
+            subOpenTop,
+            pressureRegion.solid,
+            pressureRegion.fluid,
+            /*removeMeanForGauge=*/!hasDirichletReference,
+            subFaceU, subFaceV, subFaceW,
+            ghost ? &pressureRegion.rho : nullptr);
+        pressurePoisson.setMGControls(
+            std::max(1, params.pressureMGCoarseIters),
+            std::max(0.0f, params.pressureMGRelativeTol));
+        pressurePoisson.setMGSmoother(true, water3d_internal::clampf(params.pressureMGOmega, 0.1f, 1.95f));
+        pressurePoisson.solveMG(
+            pressureRegion.pressure,
+            pressureRegion.rhs,
+            std::max(1, params.pressureMGVCycles),
+            std::max(0.0f, params.pressureTol),
+            dt);
+        const int componentIters = pressurePoisson.lastIterations();
 
         const auto solveEnd = clock::now();
         totalPressureMs += std::chrono::duration<float, std::milli>(solveEnd - solveStart).count();
@@ -510,12 +361,13 @@ inline void MACWater3D::projectLiquid() {
                 const bool leftFluid = (i - 1 >= 0) ? isFluidCellGlobal(i - 1, j, k) : false;
                 const bool rightFluid = (i < nx) ? isFluidCellGlobal(i, j, k) : false;
                 if (!leftFluid && !rightFluid) continue;
-                const float coeff = faceCoeff(uFaceOpen(i, j, k));
+                const float coeff = faceWU(i, j, k);
                 if (coeff <= 0.0f) ++pressureBlockedFaceCount;
                 else {
                     ++pressureOpenFaceCount;
                     if (coeff < 0.9999f) ++pressureWeightedFaceCount;
                     if (leftFluid && rightFluid) ++pressureNeighborLinks;
+                    else ++pressureDirichletFaces;
                 }
             }
         }
@@ -526,12 +378,13 @@ inline void MACWater3D::projectLiquid() {
                 const bool botFluid = (j - 1 >= 0) ? isFluidCellGlobal(i, j - 1, k) : false;
                 const bool topFluid = (j < ny) ? isFluidCellGlobal(i, j, k) : false;
                 if (!botFluid && !topFluid) continue;
-                const float coeff = faceCoeff(vFaceOpen(i, j, k));
+                const float coeff = faceWV(i, j, k);
                 if (coeff <= 0.0f) ++pressureBlockedFaceCount;
                 else {
                     ++pressureOpenFaceCount;
                     if (coeff < 0.9999f) ++pressureWeightedFaceCount;
                     if (botFluid && topFluid) ++pressureNeighborLinks;
+                    else ++pressureDirichletFaces;
                 }
             }
         }
@@ -542,12 +395,13 @@ inline void MACWater3D::projectLiquid() {
                 const bool backFluid = (k - 1 >= 0) ? isFluidCellGlobal(i, j, k - 1) : false;
                 const bool frontFluid = (k < nz) ? isFluidCellGlobal(i, j, k) : false;
                 if (!backFluid && !frontFluid) continue;
-                const float coeff = faceCoeff(wFaceOpen(i, j, k));
+                const float coeff = faceWW(i, j, k);
                 if (coeff <= 0.0f) ++pressureBlockedFaceCount;
                 else {
                     ++pressureOpenFaceCount;
                     if (coeff < 0.9999f) ++pressureWeightedFaceCount;
                     if (backFluid && frontFluid) ++pressureNeighborLinks;
+                    else ++pressureDirichletFaces;
                 }
             }
         }
@@ -576,10 +430,9 @@ inline void MACWater3D::projectLiquid() {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i <= nx; ++i) {
                 const int id = idxU(i, j, k);
-                const float open = uFaceOpen(i, j, k);
                 const bool leftSolid = (i - 1 >= 0) ? isSolidCell(i - 1, j, k) : true;
                 const bool rightSolid = (i < nx) ? isSolidCell(i, j, k) : true;
-                if (leftSolid || rightSolid || open <= 0.0f) {
+                if (leftSolid || rightSolid || faceWU(i, j, k) <= 0.0f) {
                     u[(std::size_t)id] = 0.0f;
                     continue;
                 }
@@ -590,7 +443,12 @@ inline void MACWater3D::projectLiquid() {
 
                 const float pL = leftFluid ? pressure[(std::size_t)idxCell(i - 1, j, k)] : 0.0f;
                 const float pR = rightFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
-                u[(std::size_t)id] -= scale * open * (pR - pL);
+                float faceScale = scale;
+                if (ghost && leftFluid != rightFluid) {
+                    faceScale /= leftFluid ? water3d_internal::ghostFluidTheta(rhoAt(i - 1, j, k), rhoAt(i, j, k))
+                                           : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i - 1, j, k));
+                }
+                u[(std::size_t)id] -= faceScale * (pR - pL);
             }
         }
     }
@@ -599,10 +457,9 @@ inline void MACWater3D::projectLiquid() {
         for (int j = 0; j <= ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 const int id = idxV(i, j, k);
-                const float open = vFaceOpen(i, j, k);
                 const bool botSolid = (j - 1 >= 0) ? isSolidCell(i, j - 1, k) : true;
                 const bool topSolid = (j < ny) ? isSolidCell(i, j, k) : !params.openTop;
-                if (botSolid || topSolid || open <= 0.0f) {
+                if (botSolid || topSolid || faceWV(i, j, k) <= 0.0f) {
                     v[(std::size_t)id] = 0.0f;
                     continue;
                 }
@@ -613,7 +470,12 @@ inline void MACWater3D::projectLiquid() {
 
                 const float pB = botFluid ? pressure[(std::size_t)idxCell(i, j - 1, k)] : 0.0f;
                 const float pT = topFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
-                v[(std::size_t)id] -= scale * open * (pT - pB);
+                float faceScale = scale;
+                if (ghost && botFluid != topFluid) {
+                    faceScale /= botFluid ? water3d_internal::ghostFluidTheta(rhoAt(i, j - 1, k), rhoAt(i, j, k))
+                                          : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i, j - 1, k));
+                }
+                v[(std::size_t)id] -= faceScale * (pT - pB);
             }
         }
     }
@@ -622,10 +484,9 @@ inline void MACWater3D::projectLiquid() {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 const int id = idxW(i, j, k);
-                const float open = wFaceOpen(i, j, k);
                 const bool backSolid = (k - 1 >= 0) ? isSolidCell(i, j, k - 1) : true;
                 const bool frontSolid = (k < nz) ? isSolidCell(i, j, k) : true;
-                if (backSolid || frontSolid || open <= 0.0f) {
+                if (backSolid || frontSolid || faceWW(i, j, k) <= 0.0f) {
                     w[(std::size_t)id] = 0.0f;
                     continue;
                 }
@@ -636,7 +497,12 @@ inline void MACWater3D::projectLiquid() {
 
                 const float pBk = backFluid ? pressure[(std::size_t)idxCell(i, j, k - 1)] : 0.0f;
                 const float pFr = frontFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
-                w[(std::size_t)id] -= scale * open * (pFr - pBk);
+                float faceScale = scale;
+                if (ghost && backFluid != frontFluid) {
+                    faceScale /= backFluid ? water3d_internal::ghostFluidTheta(rhoAt(i, j, k - 1), rhoAt(i, j, k))
+                                           : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i, j, k - 1));
+                }
+                w[(std::size_t)id] -= faceScale * (pFr - pBk);
             }
         }
     }
@@ -647,7 +513,114 @@ inline void MACWater3D::projectLiquid() {
         for (int jy = 0; jy < ny; ++jy) {
             for (int ix = 0; ix < nx; ++ix) {
                 if (!isFluidCellGlobal(ix, jy, kz)) continue;
-                postProjectionMaxDivergence = std::max(postProjectionMaxDivergence, std::fabs(cellDivergence(ix, jy, kz)));
+                const float target = densityTarget[(std::size_t)idxCell(ix, jy, kz)];
+                postProjectionMaxDivergence = std::max(postProjectionMaxDivergence,
+                                                       std::fabs(cellDivergence(ix, jy, kz) - target));
+            }
+        }
+    }
+    lastPressureResidual = postProjectionMaxDivergence;
+}
+
+// Ghost-fluid liquid fraction per cell from the particle mass splat; empty
+// when the ghost-fluid surface is off.  Mirrors liquidFractionKernel.
+inline void MACWater3D::buildGhostFluidDensity() {
+    if (!params.ghostFluidSurface || params.particlesPerCell <= 0) {
+        ghostRho.clear();
+        return;
+    }
+    splatParticleMass(ghostRho);
+    const float invPpc = 1.0f / (float)std::max(1, params.particlesPerCell);
+    for (float& value : ghostRho) value = water3d_internal::clamp01(value * invPpc);
+}
+
+// Density projection source term (Params::densityProjection): the target
+// divergence per cell in 1/s from the particle number density at the current
+// positions, zero everywhere when the projection is off.  Mirrors the CUDA
+// kernels densityFromCountsKernel / blurDensityAxisKernel / densityTargetKernel.
+inline void MACWater3D::buildDensityTarget() {
+    const int cellCount = nx * ny * nz;
+    if ((int)densityTarget.size() != cellCount) densityTarget.assign((std::size_t)cellCount, 0.0f);
+    else std::fill(densityTarget.begin(), densityTarget.end(), 0.0f);
+    maxDensityError = 0.0f;
+    meanDensityError = 0.0f;
+    if (!params.densityProjection || params.particlesPerCell <= 0 || cellCount <= 0) return;
+
+    buildReseedCounts();   // particle counts at the current positions
+    if ((int)densityNum.size() != cellCount) densityNum.resize((std::size_t)cellCount);
+    if ((int)densityDen.size() != cellCount) densityDen.resize((std::size_t)cellCount);
+    if ((int)densityScratch.size() != cellCount) densityScratch.resize((std::size_t)cellCount);
+
+    // Surface cells (a liquid cell with an air neighbour) are partially
+    // filled by nature; they are left out of the estimate like air, so the
+    // blur never reads their low count as a deficit of the cells below and
+    // the projection only acts from one cell under the surface downwards.
+    const float invPpc = 1.0f / (float)std::max(1, params.particlesPerCell);
+    auto airAt = [&](int i, int j, int k) -> bool {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return false;
+        const int id = idxCell(i, j, k);
+        return solid[(std::size_t)id] == 0 && liquid[(std::size_t)id] == 0;
+    };
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int id = idxCell(i, j, k);
+                bool liq = liquid[(std::size_t)id] != 0 && solid[(std::size_t)id] == 0;
+                if (liq && (airAt(i - 1, j, k) || airAt(i + 1, j, k) || airAt(i, j - 1, k) ||
+                            airAt(i, j + 1, k) || airAt(i, j, k - 1) || airAt(i, j, k + 1))) {
+                    liq = false;
+                }
+                densityNum[(std::size_t)id] = liq ? (float)reseedCounts[(std::size_t)id] * invPpc : 0.0f;
+                densityDen[(std::size_t)id] = liq ? 1.0f : 0.0f;
+            }
+        }
+    }
+    auto blur3 = [&](std::vector<float>& f) {
+        water3d_internal::blurTriangular5Axis(f.data(), densityScratch.data(), solid.data(), nx, ny, nz, 0);
+        water3d_internal::blurTriangular5Axis(densityScratch.data(), f.data(), solid.data(), nx, ny, nz, 1);
+        water3d_internal::blurTriangular5Axis(f.data(), densityScratch.data(), solid.data(), nx, ny, nz, 2);
+        f.swap(densityScratch);
+    };
+    blur3(densityNum);
+    blur3(densityDen);
+
+    const float tau = std::max(params.densityRelaxTime, 4.0f * std::max(1.0e-8f, dt));
+    const float invTau = 1.0f / tau;
+    const float deadBand = std::max(0.0f, params.densityDeadBand);
+    const float maxErr = std::max(0.0f, params.densityMaxError);
+
+    // Mean error over interior cells (mirrors densityMeanKernel).
+    double meanSum = 0.0;
+    int meanCount = 0;
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            const bool surfaceRow = params.openTop && (j == ny - 1);
+            if (surfaceRow) continue;
+            for (int i = 0; i < nx; ++i) {
+                const int id = idxCell(i, j, k);
+                if (solid[(std::size_t)id] || !liquid[(std::size_t)id]) continue;
+                const float frac = densityDen[(std::size_t)id];
+                if (frac <= 0.999f) continue;
+                meanSum += (double)(densityNum[(std::size_t)id] / frac - 1.0f);
+                ++meanCount;
+            }
+        }
+    }
+    const float meanErr = (meanCount > 0) ? (float)(meanSum / (double)meanCount) : 0.0f;
+    meanDensityError = meanErr;
+
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            // The open top is a free surface the blur cannot see (no cells above).
+            const bool surfaceRow = params.openTop && (j == ny - 1);
+            for (int i = 0; i < nx; ++i) {
+                const int id = idxCell(i, j, k);
+                if (solid[(std::size_t)id] || !liquid[(std::size_t)id]) continue;
+                float rawErr = 0.0f;
+                densityTarget[(std::size_t)id] = water3d_internal::densityTargetDivergence(
+                    densityNum[(std::size_t)id], densityDen[(std::size_t)id], surfaceRow,
+                    deadBand, maxErr, invTau, meanErr, rawErr);
+                maxDensityError = std::max(maxDensityError, rawErr);
             }
         }
     }

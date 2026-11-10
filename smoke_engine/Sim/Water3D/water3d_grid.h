@@ -6,12 +6,81 @@
 #include <algorithm>
 #include <cmath>
 
+// -----------------------------------------------------------------------------
+// Grid operations for the CPU 3D water path.
+//
+// Transfers use the quadratic B-spline kernel (27 faces per component) so the
+// APIC inertia tensor is the exact constant D_p = dx^2/4 I.  Advection samples
+// the grid with the cheaper trilinear kernel, which is standard for RK2
+// position updates.  The CUDA backend mirrors every choice made here.
+// -----------------------------------------------------------------------------
+
 inline float water3dGridFaceOpenSample(const std::vector<float>& faceOpen, int idx) {
     if (idx < 0 || (std::size_t)idx >= faceOpen.size()) return 1.0f;
     return water3d_internal::faceOpenCoeff(faceOpen[(std::size_t)idx]);
 }
 
 inline ChunkWorkerPool& water3dWorkerPool() { return sharedChunkWorkerPool(); }
+
+namespace water3d_internal {
+
+// Describes one MAC face lattice: the half-cell offsets of its nodes and the
+// node counts along each axis.  index(i,j,k) matches MACWater3D::idxU/V/W.
+struct FaceLattice {
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float oz = 0.0f;
+    int sx = 0;
+    int sy = 0;
+    int sz = 0;
+
+    inline int index(int i, int j, int k) const { return i + sx * (j + sy * k); }
+};
+
+inline FaceLattice latticeU(int nx, int ny, int nz) { return FaceLattice{0.0f, 0.5f, 0.5f, nx + 1, ny, nz}; }
+inline FaceLattice latticeV(int nx, int ny, int nz) { return FaceLattice{0.5f, 0.0f, 0.5f, nx, ny + 1, nz}; }
+inline FaceLattice latticeW(int nx, int ny, int nz) { return FaceLattice{0.5f, 0.5f, 0.0f, nx, ny, nz + 1}; }
+
+// Quadratic B-spline stencil of a point on one face lattice.
+struct QuadraticStencil {
+    int base[3] = {0, 0, 0};
+    float wx[3] = {0.0f, 0.0f, 0.0f};
+    float wy[3] = {0.0f, 0.0f, 0.0f};
+    float wz[3] = {0.0f, 0.0f, 0.0f};
+};
+
+inline QuadraticStencil quadraticStencil(const FaceLattice& L, float x, float y, float z, float dx) {
+    QuadraticStencil s;
+    quadraticBSpline1D(x / dx - L.ox, s.base[0], s.wx);
+    quadraticBSpline1D(y / dx - L.oy, s.base[1], s.wy);
+    quadraticBSpline1D(z / dx - L.oz, s.base[2], s.wz);
+    return s;
+}
+
+// Sample a face field with the quadratic kernel.  Face-open weights are folded
+// into the sampled values exactly as the trilinear samplers do.
+inline float sampleFaceQuadratic(const std::vector<float>& field,
+                                 const std::vector<float>& faceOpen,
+                                 const FaceLattice& L,
+                                 float x, float y, float z, float dx) {
+    const QuadraticStencil s = quadraticStencil(L, x, y, z, dx);
+    float value = 0.0f;
+    for (int c = 0; c < 3; ++c) {
+        const int kk = clampi(s.base[2] + c, 0, L.sz - 1);
+        for (int b = 0; b < 3; ++b) {
+            const int jj = clampi(s.base[1] + b, 0, L.sy - 1);
+            const float wyz = s.wy[b] * s.wz[c];
+            for (int a = 0; a < 3; ++a) {
+                const int ii = clampi(s.base[0] + a, 0, L.sx - 1);
+                const int id = L.index(ii, jj, kk);
+                value += s.wx[a] * wyz * field[(std::size_t)id] * water3dGridFaceOpenSample(faceOpen, id);
+            }
+        }
+    }
+    return value;
+}
+
+}  // namespace water3d_internal
 
 inline float MACWater3D::sampleCellCentered(
     const std::vector<float>& field, float x, float y, float z) const {
@@ -50,25 +119,30 @@ inline float MACWater3D::sampleCellCentered(
     return value;
 }
 
-inline float MACWater3D::sampleU(
-    const std::vector<float>& field, float x, float y, float z) const {
+namespace water3d_internal {
+
+// Trilinear face sampling shared by sampleU/V/W (used for RK2 advection and
+// debug fields).
+inline float sampleFaceTrilinear(const std::vector<float>& field,
+                                 const std::vector<float>& faceOpen,
+                                 const FaceLattice& L,
+                                 float x, float y, float z, float dx) {
     if (field.empty()) return 0.0f;
 
-    const float fx = x / dx;
-    const float fy = y / dx - 0.5f;
-    const float fz = z / dx - 0.5f;
+    const float fx = x / dx - L.ox;
+    const float fy = y / dx - L.oy;
+    const float fz = z / dx - L.oz;
 
-    int i0 = water3d_internal::clampi((int)std::floor(fx), 0, nx);
-    int j0 = water3d_internal::clampi((int)std::floor(fy), 0, ny - 1);
-    int k0 = water3d_internal::clampi((int)std::floor(fz), 0, nz - 1);
+    const int i0 = clampi((int)std::floor(fx), 0, L.sx - 1);
+    const int j0 = clampi((int)std::floor(fy), 0, L.sy - 1);
+    const int k0 = clampi((int)std::floor(fz), 0, L.sz - 1);
+    const int i1 = std::min(i0 + 1, L.sx - 1);
+    const int j1 = std::min(j0 + 1, L.sy - 1);
+    const int k1 = std::min(k0 + 1, L.sz - 1);
 
-    const int i1 = std::min(i0 + 1, nx);
-    const int j1 = std::min(j0 + 1, ny - 1);
-    const int k1 = std::min(k0 + 1, nz - 1);
-
-    const float tx = water3d_internal::clampf(fx - (float)i0, 0.0f, 1.0f);
-    const float ty = water3d_internal::clampf(fy - (float)j0, 0.0f, 1.0f);
-    const float tz = water3d_internal::clampf(fz - (float)k0, 0.0f, 1.0f);
+    const float tx = clampf(fx - (float)i0, 0.0f, 1.0f);
+    const float ty = clampf(fy - (float)j0, 0.0f, 1.0f);
+    const float tz = clampf(fz - (float)k0, 0.0f, 1.0f);
 
     float value = 0.0f;
     for (int dk = 0; dk < 2; ++dk) {
@@ -80,91 +154,26 @@ inline float MACWater3D::sampleU(
             for (int di = 0; di < 2; ++di) {
                 const int ii = (di == 0) ? i0 : i1;
                 const float wx = (di == 0) ? (1.0f - tx) : tx;
-                const int faceId = idxU(ii, jj, kk);
-                const float open = water3dGridFaceOpenSample(uFaceOpen, faceId);
-                value += wx * wy * wz * (field[(std::size_t)faceId] * open);
+                const int id = L.index(ii, jj, kk);
+                value += wx * wy * wz * field[(std::size_t)id] * water3dGridFaceOpenSample(faceOpen, id);
             }
         }
     }
     return value;
 }
 
-inline float MACWater3D::sampleV(
-    const std::vector<float>& field, float x, float y, float z) const {
-    if (field.empty()) return 0.0f;
+}  // namespace water3d_internal
 
-    const float fx = x / dx - 0.5f;
-    const float fy = y / dx;
-    const float fz = z / dx - 0.5f;
-
-    int i0 = water3d_internal::clampi((int)std::floor(fx), 0, nx - 1);
-    int j0 = water3d_internal::clampi((int)std::floor(fy), 0, ny);
-    int k0 = water3d_internal::clampi((int)std::floor(fz), 0, nz - 1);
-
-    const int i1 = std::min(i0 + 1, nx - 1);
-    const int j1 = std::min(j0 + 1, ny);
-    const int k1 = std::min(k0 + 1, nz - 1);
-
-    const float tx = water3d_internal::clampf(fx - (float)i0, 0.0f, 1.0f);
-    const float ty = water3d_internal::clampf(fy - (float)j0, 0.0f, 1.0f);
-    const float tz = water3d_internal::clampf(fz - (float)k0, 0.0f, 1.0f);
-
-    float value = 0.0f;
-    for (int dk = 0; dk < 2; ++dk) {
-        const int kk = (dk == 0) ? k0 : k1;
-        const float wz = (dk == 0) ? (1.0f - tz) : tz;
-        for (int dj = 0; dj < 2; ++dj) {
-            const int jj = (dj == 0) ? j0 : j1;
-            const float wy = (dj == 0) ? (1.0f - ty) : ty;
-            for (int di = 0; di < 2; ++di) {
-                const int ii = (di == 0) ? i0 : i1;
-                const float wx = (di == 0) ? (1.0f - tx) : tx;
-                const int faceId = idxV(ii, jj, kk);
-                const float open = water3dGridFaceOpenSample(vFaceOpen, faceId);
-                value += wx * wy * wz * (field[(std::size_t)faceId] * open);
-            }
-        }
-    }
-    return value;
+inline float MACWater3D::sampleU(const std::vector<float>& field, float x, float y, float z) const {
+    return water3d_internal::sampleFaceTrilinear(field, uFaceOpen, water3d_internal::latticeU(nx, ny, nz), x, y, z, dx);
 }
 
-inline float MACWater3D::sampleW(
-    const std::vector<float>& field, float x, float y, float z) const {
-    if (field.empty()) return 0.0f;
+inline float MACWater3D::sampleV(const std::vector<float>& field, float x, float y, float z) const {
+    return water3d_internal::sampleFaceTrilinear(field, vFaceOpen, water3d_internal::latticeV(nx, ny, nz), x, y, z, dx);
+}
 
-    const float fx = x / dx - 0.5f;
-    const float fy = y / dx - 0.5f;
-    const float fz = z / dx;
-
-    int i0 = water3d_internal::clampi((int)std::floor(fx), 0, nx - 1);
-    int j0 = water3d_internal::clampi((int)std::floor(fy), 0, ny - 1);
-    int k0 = water3d_internal::clampi((int)std::floor(fz), 0, nz);
-
-    const int i1 = std::min(i0 + 1, nx - 1);
-    const int j1 = std::min(j0 + 1, ny - 1);
-    const int k1 = std::min(k0 + 1, nz);
-
-    const float tx = water3d_internal::clampf(fx - (float)i0, 0.0f, 1.0f);
-    const float ty = water3d_internal::clampf(fy - (float)j0, 0.0f, 1.0f);
-    const float tz = water3d_internal::clampf(fz - (float)k0, 0.0f, 1.0f);
-
-    float value = 0.0f;
-    for (int dk = 0; dk < 2; ++dk) {
-        const int kk = (dk == 0) ? k0 : k1;
-        const float wz = (dk == 0) ? (1.0f - tz) : tz;
-        for (int dj = 0; dj < 2; ++dj) {
-            const int jj = (dj == 0) ? j0 : j1;
-            const float wy = (dj == 0) ? (1.0f - ty) : ty;
-            for (int di = 0; di < 2; ++di) {
-                const int ii = (di == 0) ? i0 : i1;
-                const float wx = (di == 0) ? (1.0f - tx) : tx;
-                const int faceId = idxW(ii, jj, kk);
-                const float open = water3dGridFaceOpenSample(wFaceOpen, faceId);
-                value += wx * wy * wz * (field[(std::size_t)faceId] * open);
-            }
-        }
-    }
-    return value;
+inline float MACWater3D::sampleW(const std::vector<float>& field, float x, float y, float z) const {
+    return water3d_internal::sampleFaceTrilinear(field, wFaceOpen, water3d_internal::latticeW(nx, ny, nz), x, y, z, dx);
 }
 
 inline void MACWater3D::velAt(
@@ -179,49 +188,31 @@ inline void MACWater3D::velAt(
 }
 
 inline void MACWater3D::particleToGrid() {
+    using water3d_internal::FaceLattice;
+    using water3d_internal::QuadraticStencil;
+
     const bool apic = params.useAPIC;
 
+    // Scatter one velocity component of one particle onto its 27-face stencil.
     auto scatterFace = [&](const Particle& p,
-                           float ox, float oy, float oz,
-                           int sx, int sy, int sz,
-                           auto idxFn,
+                           const FaceLattice& L,
                            const std::vector<float>& faceOpen,
                            std::vector<float>& dst,
                            std::vector<float>& weight,
                            float base,
-                           float c0,
-                           float c1,
-                           float c2) {
-        const float fx = p.x / dx - ox;
-        const float fy = p.y / dx - oy;
-        const float fz = p.z / dx - oz;
-
-        int i0 = water3d_internal::clampi((int)std::floor(fx), 0, sx - 1);
-        int j0 = water3d_internal::clampi((int)std::floor(fy), 0, sy - 1);
-        int k0 = water3d_internal::clampi((int)std::floor(fz), 0, sz - 1);
-
-        const int i1 = std::min(i0 + 1, sx - 1);
-        const int j1 = std::min(j0 + 1, sy - 1);
-        const int k1 = std::min(k0 + 1, sz - 1);
-
-        const float tx = water3d_internal::clampf(fx - (float)i0, 0.0f, 1.0f);
-        const float ty = water3d_internal::clampf(fy - (float)j0, 0.0f, 1.0f);
-        const float tz = water3d_internal::clampf(fz - (float)k0, 0.0f, 1.0f);
-
-        for (int dk = 0; dk < 2; ++dk) {
-            const int kk = (dk == 0) ? k0 : k1;
-            const float wz = (dk == 0) ? (1.0f - tz) : tz;
-            const float pzFace = (kk + oz) * dx;
-            for (int dj = 0; dj < 2; ++dj) {
-                const int jj = (dj == 0) ? j0 : j1;
-                const float wy = (dj == 0) ? (1.0f - ty) : ty;
-                const float pyFace = (jj + oy) * dx;
-                for (int di = 0; di < 2; ++di) {
-                    const int ii = (di == 0) ? i0 : i1;
-                    const float wx = (di == 0) ? (1.0f - tx) : tx;
-                    const float pxFace = (ii + ox) * dx;
-                    const float wght = wx * wy * wz;
-                    const int id = idxFn(ii, jj, kk);
+                           float c0, float c1, float c2) {
+        const QuadraticStencil s = water3d_internal::quadraticStencil(L, p.x, p.y, p.z, dx);
+        for (int c = 0; c < 3; ++c) {
+            const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
+            const float pzFace = ((float)kk + L.oz) * dx;
+            for (int b = 0; b < 3; ++b) {
+                const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
+                const float pyFace = ((float)jj + L.oy) * dx;
+                const float wyz = s.wy[b] * s.wz[c];
+                for (int a = 0; a < 3; ++a) {
+                    const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
+                    const float pxFace = ((float)ii + L.ox) * dx;
+                    const int id = L.index(ii, jj, kk);
                     const float open = water3dGridFaceOpenSample(faceOpen, id);
                     if (open <= 0.0f) continue;
 
@@ -229,8 +220,7 @@ inline void MACWater3D::particleToGrid() {
                     if (apic) {
                         value += c0 * (pxFace - p.x) + c1 * (pyFace - p.y) + c2 * (pzFace - p.z);
                     }
-
-                    const float effW = wght * open;
+                    const float effW = s.wx[a] * wyz * open;
                     dst[(std::size_t)id] += effW * value;
                     weight[(std::size_t)id] += effW;
                 }
@@ -238,44 +228,44 @@ inline void MACWater3D::particleToGrid() {
         }
     };
 
-    auto processU = [&]() {
-        std::fill(u.begin(), u.end(), 0.0f);
-        std::fill(uWeight.begin(), uWeight.end(), 0.0f);
+    // Two-phase: liquid particles go to u/v/w, air particles to uA/vA/wA.
+    const bool twoPhaseFields = params.twoPhase && uA.size() == u.size();
+
+    auto processComponent = [&](const FaceLattice& L,
+                                const std::vector<float>& faceOpen,
+                                std::vector<float>& dst,
+                                std::vector<float>& weight,
+                                int component,
+                                uint8_t phase) {
+        std::fill(dst.begin(), dst.end(), 0.0f);
+        std::fill(weight.begin(), weight.end(), 0.0f);
         for (const Particle& p : particles) {
-            scatterFace(p, 0.0f, 0.5f, 0.5f, nx + 1, ny, nz,
-                        [&](int i, int j, int k) { return idxU(i, j, k); },
-                        uFaceOpen, u, uWeight, p.u, p.c00, p.c01, p.c02);
+            if (twoPhaseFields && p.phase != phase) continue;
+            switch (component) {
+                case 0: scatterFace(p, L, faceOpen, dst, weight, p.u, p.c00, p.c01, p.c02); break;
+                case 1: scatterFace(p, L, faceOpen, dst, weight, p.v, p.c10, p.c11, p.c12); break;
+                default: scatterFace(p, L, faceOpen, dst, weight, p.w, p.c20, p.c21, p.c22); break;
+            }
         }
-        for (std::size_t i = 0; i < u.size(); ++i) {
-            u[i] = (uWeight[i] > 1e-6f) ? (u[i] / uWeight[i]) : 0.0f;
+        for (std::size_t i = 0; i < dst.size(); ++i) {
+            dst[i] = (weight[i] > 1e-6f) ? (dst[i] / weight[i]) : 0.0f;
         }
     };
 
-    auto processV = [&]() {
-        std::fill(v.begin(), v.end(), 0.0f);
-        std::fill(vWeight.begin(), vWeight.end(), 0.0f);
-        for (const Particle& p : particles) {
-            scatterFace(p, 0.5f, 0.0f, 0.5f, nx, ny + 1, nz,
-                        [&](int i, int j, int k) { return idxV(i, j, k); },
-                        vFaceOpen, v, vWeight, p.v, p.c10, p.c11, p.c12);
-        }
-        for (std::size_t i = 0; i < v.size(); ++i) {
-            v[i] = (vWeight[i] > 1e-6f) ? (v[i] / vWeight[i]) : 0.0f;
-        }
-    };
+    const FaceLattice LU = water3d_internal::latticeU(nx, ny, nz);
+    const FaceLattice LV = water3d_internal::latticeV(nx, ny, nz);
+    const FaceLattice LW = water3d_internal::latticeW(nx, ny, nz);
 
-    auto processW = [&]() {
-        std::fill(w.begin(), w.end(), 0.0f);
-        std::fill(wWeight.begin(), wWeight.end(), 0.0f);
-        for (const Particle& p : particles) {
-            scatterFace(p, 0.5f, 0.5f, 0.0f, nx, ny, nz + 1,
-                        [&](int i, int j, int k) { return idxW(i, j, k); },
-                        wFaceOpen, w, wWeight, p.w, p.c20, p.c21, p.c22);
-        }
-        for (std::size_t i = 0; i < w.size(); ++i) {
-            w[i] = (wWeight[i] > 1e-6f) ? (w[i] / wWeight[i]) : 0.0f;
+    auto runTask = [&](int task) {
+        const bool air = (task >= 3);
+        const uint8_t phase = air ? kPhaseAir : kPhaseLiquid;
+        switch (task % 3) {
+            case 0: processComponent(LU, uFaceOpen, air ? uA : u, air ? uWeightA : uWeight, 0, phase); break;
+            case 1: processComponent(LV, vFaceOpen, air ? vA : v, air ? vWeightA : vWeight, 1, phase); break;
+            default: processComponent(LW, wFaceOpen, air ? wA : w, air ? wWeightA : wWeight, 2, phase); break;
         }
     };
+    const int tasks = twoPhaseFields ? 6 : 3;
 
     const std::size_t totalFaces = u.size() + v.size() + w.size();
     const bool parallelComponents = (water3dWorkerPool().maxWorkers() > 1) &&
@@ -283,23 +273,15 @@ inline void MACWater3D::particleToGrid() {
                                     (totalFaces >= 65536u);
 
     if (parallelComponents) {
-        water3dWorkerPool().parallelFor(3, 1, [&](int begin, int end) {
-            for (int component = begin; component < end; ++component) {
-                switch (component) {
-                    case 0: processU(); break;
-                    case 1: processV(); break;
-                    case 2: processW(); break;
-                    default: break;
-                }
-            }
+        water3dWorkerPool().parallelFor(tasks, 1, [&](int begin, int end) {
+            for (int task = begin; task < end; ++task) runTask(task);
         });
     } else {
-        processU();
-        processV();
-        processW();
+        for (int task = 0; task < tasks; ++task) runTask(task);
     }
 
     applyBoundary();
+    if (twoPhaseFields) applyBoundaryTo(uA, vA, wA);
 }
 
 inline void MACWater3D::buildLiquidMask(bool applyDilations) {
@@ -319,22 +301,26 @@ inline void MACWater3D::buildLiquidMask(bool applyDilations) {
     if (!applyDilations) return;
 
     const int dilations = std::max(0, params.maskDilations);
+    if (dilations <= 0) return;
+
+    std::vector<uint8_t>& next = reseedOccupied;  // scratch: rebuilt by reseeding
+    if ((int)next.size() != cellCount) next.assign((std::size_t)cellCount, (uint8_t)0);
     for (int it = 0; it < dilations; ++it) {
-        std::vector<uint8_t> next = liquid;
+        std::copy(liquid.begin(), liquid.end(), next.begin());
         for (int k = 0; k < nz; ++k) {
             for (int j = 0; j < ny; ++j) {
                 for (int i = 0; i < nx; ++i) {
                     const int id = idxCell(i, j, k);
                     if (solid[(std::size_t)id] || liquid[(std::size_t)id]) continue;
 
-                    const bool Isnear =
+                    const bool isNear =
                         (i > 0 && liquid[(std::size_t)idxCell(i - 1, j, k)]) ||
                         (i + 1 < nx && liquid[(std::size_t)idxCell(i + 1, j, k)]) ||
                         (j > 0 && liquid[(std::size_t)idxCell(i, j - 1, k)]) ||
                         (j + 1 < ny && liquid[(std::size_t)idxCell(i, j + 1, k)]) ||
                         (k > 0 && liquid[(std::size_t)idxCell(i, j, k - 1)]) ||
                         (k + 1 < nz && liquid[(std::size_t)idxCell(i, j, k + 1)]);
-                    if (Isnear) next[(std::size_t)id] = (uint8_t)1;
+                    if (isNear) next[(std::size_t)id] = (uint8_t)1;
                 }
             }
         }
@@ -369,6 +355,9 @@ inline void MACWater3D::rebuildDiffusionStencils() {
         set.neighborCount.push_back(neighborCount);
     };
 
+    // A face is fixed (Dirichlet, velocity 0) when it touches a solid cell or
+    // a closed domain wall.  Fixed faces still count towards the Laplacian
+    // diagonal of their neighbours, which is the no-slip condition.
     auto isFixedU = [&](int i, int j, int k) {
         if (i == 0 || i == nx) return true;
         return isSolidCell(i - 1, j, k) || isSolidCell(i, j, k);
@@ -466,6 +455,46 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     diffusionStencilDirty = false;
 }
 
+// Faces that carry liquid: at least one adjacent cell is liquid (and not
+// solid).  The viscous solve is restricted to these faces; air faces act as a
+// zero-stress (Neumann) boundary instead of a no-slip wall.
+inline void MACWater3D::buildViscosityActiveFaces() {
+    if (viscosityActiveU.size() != u.size()) viscosityActiveU.assign(u.size(), (uint8_t)0);
+    if (viscosityActiveV.size() != v.size()) viscosityActiveV.assign(v.size(), (uint8_t)0);
+    if (viscosityActiveW.size() != w.size()) viscosityActiveW.assign(w.size(), (uint8_t)0);
+
+    auto isLiquidCell = [&](int i, int j, int k) -> bool {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return false;
+        const int id = idxCell(i, j, k);
+        return liquid[(std::size_t)id] != 0 && solid[(std::size_t)id] == 0;
+    };
+
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i <= nx; ++i) {
+                viscosityActiveU[(std::size_t)idxU(i, j, k)] =
+                    (isLiquidCell(i - 1, j, k) || isLiquidCell(i, j, k)) ? (uint8_t)1 : (uint8_t)0;
+            }
+        }
+    }
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j <= ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                viscosityActiveV[(std::size_t)idxV(i, j, k)] =
+                    (isLiquidCell(i, j - 1, k) || isLiquidCell(i, j, k)) ? (uint8_t)1 : (uint8_t)0;
+            }
+        }
+    }
+    for (int k = 0; k <= nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                viscosityActiveW[(std::size_t)idxW(i, j, k)] =
+                    (isLiquidCell(i, j, k - 1) || isLiquidCell(i, j, k)) ? (uint8_t)1 : (uint8_t)0;
+            }
+        }
+    }
+}
+
 inline void MACWater3D::diffuseVelocityImplicit() {
     if (params.viscosity <= 0.0f || params.diffuseIters <= 0) return;
 
@@ -475,6 +504,7 @@ inline void MACWater3D::diffuseVelocityImplicit() {
     if (diffusionStencilDirty) {
         rebuildDiffusionStencils();
     }
+    buildViscosityActiveFaces();
 
     auto enforceUBoundary = [&]() {
         for (int k = 0; k < nz; ++k) {
@@ -537,13 +567,16 @@ inline void MACWater3D::diffuseVelocityImplicit() {
     enforceVBoundary();
     enforceWBoundary();
 
-    uPrev = u;
-    vPrev = v;
-    wPrev = w;
+    // Right-hand side of (I - alpha L) u_new = u_old.
+    uTmp = u;
+    vTmp = v;
+    wTmp = w;
 
+    // Jacobi-preconditioned CG on the active (liquid) faces of one component.
     auto solveComponent = [&](std::vector<float>& x,
                               const std::vector<float>& b,
                               const DiffusionStencilSet& stencilSet,
+                              const std::vector<uint8_t>& active,
                               DiffusionScratchSet& scratch) {
         if (stencilSet.size() == 0u) return;
 
@@ -553,24 +586,43 @@ inline void MACWater3D::diffuseVelocityImplicit() {
         std::vector<float>& p = scratch.p;
         std::vector<float>& q = scratch.q;
 
+        auto isActiveRow = [&](std::size_t idx) -> bool {
+            return active[(std::size_t)stencilSet.face[idx]] != 0;
+        };
+
+        // Diagonal of the operator for one stencil row.  Fixed (solid / wall)
+        // neighbours keep their Dirichlet contribution; non-fixed neighbours
+        // that are not liquid faces are dropped (zero-gradient free surface).
+        auto rowDiag = [&](std::size_t idx) -> float {
+            int count = (int)stencilSet.neighborCount[idx];
+            int n = stencilSet.xm[idx]; if (n >= 0 && !active[(std::size_t)n]) --count;
+            n = stencilSet.xp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            n = stencilSet.ym[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            n = stencilSet.yp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            n = stencilSet.zm[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            n = stencilSet.zp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            return 1.0f + alphaInvDx2 * (float)std::max(0, count);
+        };
+
         auto applyA = [&](const std::vector<float>& in, std::vector<float>& out) {
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 float sumN = 0.0f;
-                int n = stencilSet.xm[idx]; if (n >= 0) sumN += in[(std::size_t)n];
-                n = stencilSet.xp[idx];     if (n >= 0) sumN += in[(std::size_t)n];
-                n = stencilSet.ym[idx];     if (n >= 0) sumN += in[(std::size_t)n];
-                n = stencilSet.yp[idx];     if (n >= 0) sumN += in[(std::size_t)n];
-                n = stencilSet.zm[idx];     if (n >= 0) sumN += in[(std::size_t)n];
-                n = stencilSet.zp[idx];     if (n >= 0) sumN += in[(std::size_t)n];
+                int n = stencilSet.xm[idx]; if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
+                n = stencilSet.xp[idx];     if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
+                n = stencilSet.ym[idx];     if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
+                n = stencilSet.yp[idx];     if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
+                n = stencilSet.zm[idx];     if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
+                n = stencilSet.zp[idx];     if (n >= 0 && active[(std::size_t)n]) sumN += in[(std::size_t)n];
                 const int face = stencilSet.face[idx];
-                const float diag = 1.0f + alphaInvDx2 * (float)stencilSet.neighborCount[idx];
-                out[(std::size_t)face] = diag * in[(std::size_t)face] - alphaInvDx2 * sumN;
+                out[(std::size_t)face] = rowDiag(idx) * in[(std::size_t)face] - alphaInvDx2 * sumN;
             }
         };
 
         auto dotActive = [&](const std::vector<float>& a, const std::vector<float>& bvec) {
             double sum = 0.0;
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 const int face = stencilSet.face[idx];
                 sum += (double)a[(std::size_t)face] * (double)bvec[(std::size_t)face];
             }
@@ -580,6 +632,7 @@ inline void MACWater3D::diffuseVelocityImplicit() {
         auto maxAbsActive = [&](const std::vector<float>& a) {
             float m = 0.0f;
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 const int face = stencilSet.face[idx];
                 m = std::max(m, std::fabs(a[(std::size_t)face]));
             }
@@ -590,15 +643,19 @@ inline void MACWater3D::diffuseVelocityImplicit() {
 
         float bInf = 0.0f;
         float rInf = 0.0f;
+        bool anyActive = false;
         for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+            if (!isActiveRow(idx)) continue;
+            anyActive = true;
             const int face = stencilSet.face[idx];
-            const float diag = 1.0f + alphaInvDx2 * (float)stencilSet.neighborCount[idx];
+            const float diag = rowDiag(idx);
             r[(std::size_t)face] = b[(std::size_t)face] - q[(std::size_t)face];
             z[(std::size_t)face] = r[(std::size_t)face] / diag;
             p[(std::size_t)face] = z[(std::size_t)face];
             bInf = std::max(bInf, std::fabs(b[(std::size_t)face]));
             rInf = std::max(rInf, std::fabs(r[(std::size_t)face]));
         }
+        if (!anyActive) return;
 
         const float absTol = std::max(1.0e-6f, 1.0e-6f * std::max(1.0f, bInf));
         const float relTol = std::max(1.0e-6f, 1.0e-4f * std::max(rInf, 1.0e-6f));
@@ -621,6 +678,7 @@ inline void MACWater3D::diffuseVelocityImplicit() {
 
             const float alpha = deltaNew / denom;
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 const int face = stencilSet.face[idx];
                 x[(std::size_t)face] += alpha * p[(std::size_t)face];
                 r[(std::size_t)face] -= alpha * q[(std::size_t)face];
@@ -632,9 +690,9 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             }
 
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 const int face = stencilSet.face[idx];
-                const float diag = 1.0f + alphaInvDx2 * (float)stencilSet.neighborCount[idx];
-                z[(std::size_t)face] = r[(std::size_t)face] / diag;
+                z[(std::size_t)face] = r[(std::size_t)face] / rowDiag(idx);
             }
 
             const float deltaOld = deltaNew;
@@ -645,6 +703,7 @@ inline void MACWater3D::diffuseVelocityImplicit() {
 
             const float beta = deltaNew / (deltaOld + 1.0e-20f);
             for (std::size_t idx = 0; idx < stencilSet.size(); ++idx) {
+                if (!isActiveRow(idx)) continue;
                 const int face = stencilSet.face[idx];
                 p[(std::size_t)face] = z[(std::size_t)face] + beta * p[(std::size_t)face];
             }
@@ -666,15 +725,15 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             for (int component = begin; component < end; ++component) {
                 switch (component) {
                     case 0:
-                        solveComponent(u, uPrev, uDiffusionStencil, uDiffusionScratch);
+                        solveComponent(u, uTmp, uDiffusionStencil, viscosityActiveU, uDiffusionScratch);
                         enforceUBoundary();
                         break;
                     case 1:
-                        solveComponent(v, vPrev, vDiffusionStencil, vDiffusionScratch);
+                        solveComponent(v, vTmp, vDiffusionStencil, viscosityActiveV, vDiffusionScratch);
                         enforceVBoundary();
                         break;
                     case 2:
-                        solveComponent(w, wPrev, wDiffusionStencil, wDiffusionScratch);
+                        solveComponent(w, wTmp, wDiffusionStencil, viscosityActiveW, wDiffusionScratch);
                         enforceWBoundary();
                         break;
                     default:
@@ -683,365 +742,266 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             }
         });
     } else {
-        solveComponent(u, uPrev, uDiffusionStencil, uDiffusionScratch);
+        solveComponent(u, uTmp, uDiffusionStencil, viscosityActiveU, uDiffusionScratch);
         enforceUBoundary();
 
-        solveComponent(v, vPrev, vDiffusionStencil, vDiffusionScratch);
+        solveComponent(v, vTmp, vDiffusionStencil, viscosityActiveV, vDiffusionScratch);
         enforceVBoundary();
 
-        solveComponent(w, wPrev, wDiffusionStencil, wDiffusionScratch);
+        solveComponent(w, wTmp, wDiffusionStencil, viscosityActiveW, wDiffusionScratch);
         enforceWBoundary();
     }
 }
 
-inline void MACWater3D::extrapolateVelocity() {
-    if (validU.size() != u.size()) validU.assign(u.size(), (uint8_t)0);
-    if (validV.size() != v.size()) validV.assign(v.size(), (uint8_t)0);
-    if (validW.size() != w.size()) validW.assign(w.size(), (uint8_t)0);
-    if (validUNext.size() != u.size()) validUNext.assign(u.size(), (uint8_t)0);
-    if (validVNext.size() != v.size()) validVNext.assign(v.size(), (uint8_t)0);
-    if (validWNext.size() != w.size()) validWNext.assign(w.size(), (uint8_t)0);
-
+// -----------------------------------------------------------------------------
+// Generic MAC-face extrapolation: layer by layer, each unknown face takes the
+// average of its valid 6-neighbours (same lattice).  `seedValid(axis, i, j,
+// k, faceId)` says which faces start valid.  Faces held at zero by the solid
+// classification are zeroed and never written.  Used by the single-phase
+// extrapolation (valid = faces touching a liquid cell) and by every two-phase
+// extrapolation.
+// -----------------------------------------------------------------------------
+template <typename SeedValid>
+inline void MACWater3D::extrapolateMacField(std::vector<float>& fu, std::vector<float>& fv, std::vector<float>& fw,
+                                            std::vector<uint8_t>& validU, std::vector<uint8_t>& validV, std::vector<uint8_t>& validW,
+                                            std::vector<uint8_t>& nextU, std::vector<uint8_t>& nextV, std::vector<uint8_t>& nextW,
+                                            std::vector<int>& frontierU, std::vector<int>& frontierV, std::vector<int>& frontierW,
+                                            std::vector<int>& nextFrontierU, std::vector<int>& nextFrontierV, std::vector<int>& nextFrontierW,
+                                            int iters, SeedValid seedValid) {
+    if (validU.size() != fu.size()) validU.assign(fu.size(), (uint8_t)0);
+    if (validV.size() != fv.size()) validV.assign(fv.size(), (uint8_t)0);
+    if (validW.size() != fw.size()) validW.assign(fw.size(), (uint8_t)0);
+    if (nextU.size() != fu.size()) nextU.assign(fu.size(), (uint8_t)0);
+    if (nextV.size() != fv.size()) nextV.assign(fv.size(), (uint8_t)0);
+    if (nextW.size() != fw.size()) nextW.assign(fw.size(), (uint8_t)0);
     std::fill(validU.begin(), validU.end(), (uint8_t)0);
     std::fill(validV.begin(), validV.end(), (uint8_t)0);
     std::fill(validW.begin(), validW.end(), (uint8_t)0);
-    std::fill(validUNext.begin(), validUNext.end(), (uint8_t)0);
-    std::fill(validVNext.begin(), validVNext.end(), (uint8_t)0);
-    std::fill(validWNext.begin(), validWNext.end(), (uint8_t)0);
+    std::fill(nextU.begin(), nextU.end(), (uint8_t)0);
+    std::fill(nextV.begin(), nextV.end(), (uint8_t)0);
+    std::fill(nextW.begin(), nextW.end(), (uint8_t)0);
+    frontierU.clear(); frontierV.clear(); frontierW.clear();
+    nextFrontierU.clear(); nextFrontierV.clear(); nextFrontierW.clear();
 
-    extrapFrontierU.clear();
-    extrapFrontierV.clear();
-    extrapFrontierW.clear();
-    extrapNextFrontierU.clear();
-    extrapNextFrontierV.clear();
-    extrapNextFrontierW.clear();
-    extrapFrontierU.reserve(u.size() / 8u + 1u);
-    extrapFrontierV.reserve(v.size() / 8u + 1u);
-    extrapFrontierW.reserve(w.size() / 8u + 1u);
-    extrapNextFrontierU.reserve(u.size() / 8u + 1u);
-    extrapNextFrontierV.reserve(v.size() / 8u + 1u);
-    extrapNextFrontierW.reserve(w.size() / 8u + 1u);
-
-    auto isOpenU = [&](int i, int j, int k) {
-        if (i <= 0 || i >= nx) return false;
-        return !isSolidCell(i - 1, j, k) && !isSolidCell(i, j, k);
-    };
-    auto isOpenV = [&](int i, int j, int k) {
-        if (j <= 0) return false;
-        if (j >= ny) return params.openTop && !isSolidCell(i, j - 1, k);
-        return !isSolidCell(i, j - 1, k) && !isSolidCell(i, j, k);
-    };
-    auto isOpenW = [&](int i, int j, int k) {
-        if (k <= 0 || k >= nz) return false;
-        return !isSolidCell(i, j, k - 1) && !isSolidCell(i, j, k);
+    auto solidAt = [&](int i, int j, int k) { return isSolidCell(i, j, k); };
+    const bool openTop = params.openTop;
+    const bool freeSlip = params.freeSlipWalls;
+    auto isOpen = [&](int axis, int i, int j, int k) {
+        return !water3d_internal::faceHeldAtZero(water3d_internal::classifyFace(axis, i, j, k, nx, ny, nz, openTop, solidAt), freeSlip);
     };
 
-    auto decodeU = [&](int id, int& i, int& j, int& k) {
-        i = id % (nx + 1);
-        const int t = id / (nx + 1);
-        j = t % ny;
-        k = t / ny;
-    };
-    auto decodeV = [&](int id, int& i, int& j, int& k) {
-        i = id % nx;
-        const int t = id / nx;
-        j = t % (ny + 1);
-        k = t / (ny + 1);
-    };
-    auto decodeW = [&](int id, int& i, int& j, int& k) {
-        i = id % nx;
-        const int t = id / nx;
-        j = t % ny;
-        k = t / ny;
-    };
-
-    for (int k = 0; k < nz; ++k) {
-        for (int j = 0; j < ny; ++j) {
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
             for (int i = 0; i <= nx; ++i) {
                 const int id = idxU(i, j, k);
-                if (!isOpenU(i, j, k)) {
-                    u[(std::size_t)id] = 0.0f;
-                    continue;
-                }
-                if (uWeight[(std::size_t)id] > 1.0e-6f) {
-                    validU[(std::size_t)id] = (uint8_t)1;
-                    extrapFrontierU.push_back(id);
-                }
+                if (!isOpen(0, i, j, k)) { fu[(std::size_t)id] = 0.0f; continue; }
+                if (seedValid(0, i, j, k, id)) { validU[(std::size_t)id] = 1; frontierU.push_back(id); }
             }
-        }
-    }
-
-    for (int k = 0; k < nz; ++k) {
-        for (int j = 0; j <= ny; ++j) {
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j <= ny; ++j)
             for (int i = 0; i < nx; ++i) {
                 const int id = idxV(i, j, k);
-                if (!isOpenV(i, j, k)) {
-                    v[(std::size_t)id] = 0.0f;
-                    continue;
-                }
-                if (vWeight[(std::size_t)id] > 1.0e-6f) {
-                    validV[(std::size_t)id] = (uint8_t)1;
-                    extrapFrontierV.push_back(id);
-                }
+                if (!isOpen(1, i, j, k)) { fv[(std::size_t)id] = 0.0f; continue; }
+                if (seedValid(1, i, j, k, id)) { validV[(std::size_t)id] = 1; frontierV.push_back(id); }
             }
-        }
-    }
-
-    for (int k = 0; k <= nz; ++k) {
-        for (int j = 0; j < ny; ++j) {
+    for (int k = 0; k <= nz; ++k)
+        for (int j = 0; j < ny; ++j)
             for (int i = 0; i < nx; ++i) {
                 const int id = idxW(i, j, k);
-                if (!isOpenW(i, j, k)) {
-                    w[(std::size_t)id] = 0.0f;
-                    continue;
-                }
-                if (wWeight[(std::size_t)id] > 1.0e-6f) {
-                    validW[(std::size_t)id] = (uint8_t)1;
-                    extrapFrontierW.push_back(id);
-                }
+                if (!isOpen(2, i, j, k)) { fw[(std::size_t)id] = 0.0f; continue; }
+                if (seedValid(2, i, j, k, id)) { validW[(std::size_t)id] = 1; frontierW.push_back(id); }
             }
-        }
-    }
 
-    auto propagateU = [&]() {
-        if (extrapFrontierU.empty()) return false;
-        extrapNextFrontierU.clear();
-        for (int id : extrapFrontierU) {
-            int i, j, k;
-            decodeU(id, i, j, k);
-            const int neighbors[6][3] = {
-                {i - 1, j, k}, {i + 1, j, k}, {i, j - 1, k},
-                {i, j + 1, k}, {i, j, k - 1}, {i, j, k + 1}
-            };
-            for (const auto& n : neighbors) {
+    // One lattice: sx, sy, sz node counts; decode / encode by stride.
+    auto propagate = [&](int axis, std::vector<float>& f, std::vector<uint8_t>& valid, std::vector<uint8_t>& next,
+                         std::vector<int>& frontier, std::vector<int>& nextFrontier) -> bool {
+        if (frontier.empty()) return false;
+        const int sx = (axis == 0) ? nx + 1 : nx;
+        const int sy = (axis == 1) ? ny + 1 : ny;
+        const int sz = (axis == 2) ? nz + 1 : nz;
+        auto index = [&](int i, int j, int k) { return i + sx * (j + sy * k); };
+        nextFrontier.clear();
+        for (int id : frontier) {
+            const int i = id % sx;
+            const int t = id / sx;
+            const int j = t % sy;
+            const int k = t / sy;
+            const int nb[6][3] = {{i - 1, j, k}, {i + 1, j, k}, {i, j - 1, k}, {i, j + 1, k}, {i, j, k - 1}, {i, j, k + 1}};
+            for (const auto& n : nb) {
                 const int ni = n[0], nj = n[1], nk = n[2];
-                if (ni < 0 || ni > nx || nj < 0 || nj >= ny || nk < 0 || nk >= nz) continue;
-                const int nid = idxU(ni, nj, nk);
-                if (validU[(std::size_t)nid] || validUNext[(std::size_t)nid]) continue;
-                if (!isOpenU(ni, nj, nk)) continue;
-                validUNext[(std::size_t)nid] = (uint8_t)1;
-                extrapNextFrontierU.push_back(nid);
+                if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+                const int nid = index(ni, nj, nk);
+                if (valid[(std::size_t)nid] || next[(std::size_t)nid]) continue;
+                if (!isOpen(axis, ni, nj, nk)) continue;
+                next[(std::size_t)nid] = 1;
+                nextFrontier.push_back(nid);
             }
         }
-        if (extrapNextFrontierU.empty()) return false;
+        if (nextFrontier.empty()) return false;
         std::size_t write = 0;
-        for (int nid : extrapNextFrontierU) {
-            int i, j, k;
-            decodeU(nid, i, j, k);
+        for (int nid : nextFrontier) {
+            const int i = nid % sx;
+            const int t = nid / sx;
+            const int j = t % sy;
+            const int k = t / sy;
             float sum = 0.0f;
             int count = 0;
-            if (i > 0)      { const int n = idxU(i - 1, j, k); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            if (i < nx)     { const int n = idxU(i + 1, j, k); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            if (j > 0)      { const int n = idxU(i, j - 1, k); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            if (j + 1 < ny) { const int n = idxU(i, j + 1, k); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            if (k > 0)      { const int n = idxU(i, j, k - 1); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            if (k + 1 < nz) { const int n = idxU(i, j, k + 1); if (validU[(std::size_t)n]) { sum += u[(std::size_t)n]; ++count; } }
-            validUNext[(std::size_t)nid] = (uint8_t)0;
-            if (count <= 0) continue;
-            u[(std::size_t)nid] = sum / (float)count;
-            extrapNextFrontierU[write++] = nid;
-        }
-        extrapNextFrontierU.resize(write);
-        for (int nextId : extrapNextFrontierU) validU[(std::size_t)nextId] = (uint8_t)1;
-        extrapFrontierU.swap(extrapNextFrontierU);
-        return !extrapFrontierU.empty();
-    };
-
-    auto propagateV = [&]() {
-        if (extrapFrontierV.empty()) return false;
-        extrapNextFrontierV.clear();
-        for (int id : extrapFrontierV) {
-            int i, j, k;
-            decodeV(id, i, j, k);
-            const int neighbors[6][3] = {
-                {i - 1, j, k}, {i + 1, j, k}, {i, j - 1, k},
-                {i, j + 1, k}, {i, j, k - 1}, {i, j, k + 1}
+            auto take = [&](int ii, int jj, int kk) {
+                if (ii < 0 || jj < 0 || kk < 0 || ii >= sx || jj >= sy || kk >= sz) return;
+                const int n = index(ii, jj, kk);
+                if (valid[(std::size_t)n]) { sum += f[(std::size_t)n]; ++count; }
             };
-            for (const auto& n : neighbors) {
-                const int ni = n[0], nj = n[1], nk = n[2];
-                if (ni < 0 || ni >= nx || nj < 0 || nj > ny || nk < 0 || nk >= nz) continue;
-                const int nid = idxV(ni, nj, nk);
-                if (validV[(std::size_t)nid] || validVNext[(std::size_t)nid]) continue;
-                if (!isOpenV(ni, nj, nk)) continue;
-                validVNext[(std::size_t)nid] = (uint8_t)1;
-                extrapNextFrontierV.push_back(nid);
-            }
-        }
-        if (extrapNextFrontierV.empty()) return false;
-        std::size_t write = 0;
-        for (int nid : extrapNextFrontierV) {
-            int i, j, k;
-            decodeV(nid, i, j, k);
-            float sum = 0.0f;
-            int count = 0;
-            if (i > 0)      { const int n = idxV(i - 1, j, k); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            if (i + 1 < nx) { const int n = idxV(i + 1, j, k); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            if (j > 0)      { const int n = idxV(i, j - 1, k); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            if (j < ny)     { const int n = idxV(i, j + 1, k); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            if (k > 0)      { const int n = idxV(i, j, k - 1); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            if (k + 1 < nz) { const int n = idxV(i, j, k + 1); if (validV[(std::size_t)n]) { sum += v[(std::size_t)n]; ++count; } }
-            validVNext[(std::size_t)nid] = (uint8_t)0;
+            take(i - 1, j, k); take(i + 1, j, k);
+            take(i, j - 1, k); take(i, j + 1, k);
+            take(i, j, k - 1); take(i, j, k + 1);
+            next[(std::size_t)nid] = 0;
             if (count <= 0) continue;
-            v[(std::size_t)nid] = sum / (float)count;
-            extrapNextFrontierV[write++] = nid;
+            f[(std::size_t)nid] = sum / (float)count;
+            nextFrontier[write++] = nid;
         }
-        extrapNextFrontierV.resize(write);
-        for (int nextId : extrapNextFrontierV) validV[(std::size_t)nextId] = (uint8_t)1;
-        extrapFrontierV.swap(extrapNextFrontierV);
-        return !extrapFrontierV.empty();
+        nextFrontier.resize(write);
+        for (int nid : nextFrontier) valid[(std::size_t)nid] = 1;
+        frontier.swap(nextFrontier);
+        return !frontier.empty();
     };
 
-    auto propagateW = [&]() {
-        if (extrapFrontierW.empty()) return false;
-        extrapNextFrontierW.clear();
-        for (int id : extrapFrontierW) {
-            int i, j, k;
-            decodeW(id, i, j, k);
-            const int neighbors[6][3] = {
-                {i - 1, j, k}, {i + 1, j, k}, {i, j - 1, k},
-                {i, j + 1, k}, {i, j, k - 1}, {i, j, k + 1}
-            };
-            for (const auto& n : neighbors) {
-                const int ni = n[0], nj = n[1], nk = n[2];
-                if (ni < 0 || ni >= nx || nj < 0 || nj >= ny || nk < 0 || nk > nz) continue;
-                const int nid = idxW(ni, nj, nk);
-                if (validW[(std::size_t)nid] || validWNext[(std::size_t)nid]) continue;
-                if (!isOpenW(ni, nj, nk)) continue;
-                validWNext[(std::size_t)nid] = (uint8_t)1;
-                extrapNextFrontierW.push_back(nid);
-            }
-        }
-        if (extrapNextFrontierW.empty()) return false;
-        std::size_t write = 0;
-        for (int nid : extrapNextFrontierW) {
-            int i, j, k;
-            decodeW(nid, i, j, k);
-            float sum = 0.0f;
-            int count = 0;
-            if (i > 0)      { const int n = idxW(i - 1, j, k); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            if (i + 1 < nx) { const int n = idxW(i + 1, j, k); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            if (j > 0)      { const int n = idxW(i, j - 1, k); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            if (j + 1 < ny) { const int n = idxW(i, j + 1, k); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            if (k > 0)      { const int n = idxW(i, j, k - 1); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            if (k < nz)     { const int n = idxW(i, j, k + 1); if (validW[(std::size_t)n]) { sum += w[(std::size_t)n]; ++count; } }
-            validWNext[(std::size_t)nid] = (uint8_t)0;
-            if (count <= 0) continue;
-            w[(std::size_t)nid] = sum / (float)count;
-            extrapNextFrontierW[write++] = nid;
-        }
-        extrapNextFrontierW.resize(write);
-        for (int nextId : extrapNextFrontierW) validW[(std::size_t)nextId] = (uint8_t)1;
-        extrapFrontierW.swap(extrapNextFrontierW);
-        return !extrapFrontierW.empty();
-    };
-
-    for (int it = 0; it < std::max(0, params.extrapolationIters); ++it) {
+    for (int it = 0; it < std::max(0, iters); ++it) {
         bool any = false;
-        any = propagateU() || any;
-        any = propagateV() || any;
-        any = propagateW() || any;
+        any = propagate(0, fu, validU, nextU, frontierU, nextFrontierU) || any;
+        any = propagate(1, fv, validV, nextV, frontierV, nextFrontierV) || any;
+        any = propagate(2, fw, validW, nextW, frontierW, nextFrontierW) || any;
         if (!any) break;
     }
+}
+
+inline void MACWater3D::extrapolateVelocity() {
+    // A face is valid when the projection defined it: at least one adjacent
+    // cell is liquid.  Faces further out only hold raw particle-to-grid data
+    // (never projected) and are replaced by extrapolation, which stops the
+    // APIC affine term from feeding on unprojected values.
+    auto liquidCellAt = [&](int i, int j, int k) -> bool {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return false;
+        const int id = idxCell(i, j, k);
+        return liquid[(std::size_t)id] != 0 && solid[(std::size_t)id] == 0;
+    };
+    extrapolateMacField(
+        u, v, w, validU, validV, validW, validUNext, validVNext, validWNext,
+        extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW,
+        params.extrapolationIters,
+        [&](int axis, int i, int j, int k, int) {
+            int ai = i, aj = j, ak = k;
+            if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+            return liquidCellAt(ai, aj, ak) || liquidCellAt(i, j, k);
+        });
 
     applyBoundary();
 }
 
 inline void MACWater3D::gridToParticles() {
+    using water3d_internal::FaceLattice;
+    using water3d_internal::QuadraticStencil;
+
     const bool apic = params.useAPIC;
     const float blend = apic ? 0.0f : water3d_internal::clamp01(params.flipBlend);
     const float picWeight = 1.0f - blend;
-    const float invDx2 = (dx > 0.0f) ? (1.0f / (dx * dx)) : 0.0f;
-    const float apicScale = 3.0f * invDx2;
+    const float invD = water3d_internal::apicInverseInertia(dx);
 
-    auto accumulateAffine = [&](const Particle& p,
-                                float ox, float oy, float oz,
-                                int sx, int sy, int sz,
-                                auto idxFn,
-                                const std::vector<float>& field,
-                                float& outC0,
-                                float& outC1,
-                                float& outC2) {
-        const float fx = p.x / dx - ox;
-        const float fy = p.y / dx - oy;
-        const float fz = p.z / dx - oz;
+    const FaceLattice LU = water3d_internal::latticeU(nx, ny, nz);
+    const FaceLattice LV = water3d_internal::latticeV(nx, ny, nz);
+    const FaceLattice LW = water3d_internal::latticeW(nx, ny, nz);
 
-        int i0 = water3d_internal::clampi((int)std::floor(fx), 0, sx - 1);
-        int j0 = water3d_internal::clampi((int)std::floor(fy), 0, sy - 1);
-        int k0 = water3d_internal::clampi((int)std::floor(fz), 0, sz - 1);
-
-        const int i1 = std::min(i0 + 1, sx - 1);
-        const int j1 = std::min(j0 + 1, sy - 1);
-        const int k1 = std::min(k0 + 1, sz - 1);
-
-        const float tx = water3d_internal::clampf(fx - (float)i0, 0.0f, 1.0f);
-        const float ty = water3d_internal::clampf(fy - (float)j0, 0.0f, 1.0f);
-        const float tz = water3d_internal::clampf(fz - (float)k0, 0.0f, 1.0f);
-
+    // One pass over the 27-face stencil of a component: returns the PIC
+    // velocity sample, the FLIP delta sample, and the APIC affine row.
+    auto gather = [&](const Particle& p,
+                      const FaceLattice& L,
+                      const std::vector<float>& field,
+                      const std::vector<float>& delta,
+                      const std::vector<float>& faceOpen,
+                      float& outPic,
+                      float& outDelta,
+                      float& outC0,
+                      float& outC1,
+                      float& outC2) {
+        const QuadraticStencil s = water3d_internal::quadraticStencil(L, p.x, p.y, p.z, dx);
+        float pic = 0.0f;
+        float del = 0.0f;
         float sumDx = 0.0f;
         float sumDy = 0.0f;
         float sumDz = 0.0f;
-
-        for (int dk = 0; dk < 2; ++dk) {
-            const int kk = (dk == 0) ? k0 : k1;
-            const float wz = (dk == 0) ? (1.0f - tz) : tz;
-            const float pzFace = (kk + oz) * dx;
-            for (int dj = 0; dj < 2; ++dj) {
-                const int jj = (dj == 0) ? j0 : j1;
-                const float wy = (dj == 0) ? (1.0f - ty) : ty;
-                const float pyFace = (jj + oy) * dx;
-                for (int di = 0; di < 2; ++di) {
-                    const int ii = (di == 0) ? i0 : i1;
-                    const float wx = (di == 0) ? (1.0f - tx) : tx;
-                    const float pxFace = (ii + ox) * dx;
-                    const float wght = wx * wy * wz;
-                    const float faceVal = field[(std::size_t)idxFn(ii, jj, kk)];
-                    sumDx += wght * faceVal * (pxFace - p.x);
-                    sumDy += wght * faceVal * (pyFace - p.y);
-                    sumDz += wght * faceVal * (pzFace - p.z);
+        for (int c = 0; c < 3; ++c) {
+            const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
+            const float pzFace = ((float)kk + L.oz) * dx;
+            for (int b = 0; b < 3; ++b) {
+                const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
+                const float pyFace = ((float)jj + L.oy) * dx;
+                const float wyz = s.wy[b] * s.wz[c];
+                for (int a = 0; a < 3; ++a) {
+                    const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
+                    const float pxFace = ((float)ii + L.ox) * dx;
+                    const int id = L.index(ii, jj, kk);
+                    const float open = water3dGridFaceOpenSample(faceOpen, id);
+                    const float wght = s.wx[a] * wyz;
+                    const float faceVal = field[(std::size_t)id] * open;
+                    pic += wght * faceVal;
+                    if (blend > 0.0f) del += wght * delta[(std::size_t)id] * open;
+                    if (apic) {
+                        sumDx += wght * faceVal * (pxFace - p.x);
+                        sumDy += wght * faceVal * (pyFace - p.y);
+                        sumDz += wght * faceVal * (pzFace - p.z);
+                    }
                 }
             }
         }
-
-        outC0 = apicScale * sumDx;
-        outC1 = apicScale * sumDy;
-        outC2 = apicScale * sumDz;
+        outPic = pic;
+        outDelta = del;
+        outC0 = invD * sumDx;
+        outC1 = invD * sumDy;
+        outC2 = invD * sumDz;
     };
+
+    // Two-phase: each particle reads its own phase's field.
+    const bool twoPhaseFields = params.twoPhase && uA.size() == u.size();
+    const float airCap = twoPhaseFields ? params.twoPhaseAirMaxSpeed : 0.0f;
 
     auto processParticles = [&](int begin, int end) {
         for (int pi = begin; pi < end; ++pi) {
             Particle& p = particles[(std::size_t)pi];
+            const bool air = twoPhaseFields && p.phase == kPhaseAir;
             float picU, picV, picW;
-            velAt(p.x, p.y, p.z, u, v, w, picU, picV, picW);
+            float dU, dV, dW;
+            float c00, c01, c02, c10, c11, c12, c20, c21, c22;
+            gather(p, LU, air ? uA : u, air ? uDeltaA : uDelta, uFaceOpen, picU, dU, c00, c01, c02);
+            gather(p, LV, air ? vA : v, air ? vDeltaA : vDelta, vFaceOpen, picV, dV, c10, c11, c12);
+            gather(p, LW, air ? wA : w, air ? wDeltaA : wDelta, wFaceOpen, picW, dW, c20, c21, c22);
 
             if (!apic && blend > 0.0f) {
-                const float du = sampleU(uDelta, p.x, p.y, p.z);
-                const float dv = sampleV(vDelta, p.x, p.y, p.z);
-                const float dw = sampleW(wDelta, p.x, p.y, p.z);
-                p.u = picWeight * picU + blend * (p.u + du);
-                p.v = picWeight * picV + blend * (p.v + dv);
-                p.w = picWeight * picW + blend * (p.w + dw);
+                p.u = picWeight * picU + blend * (p.u + dU);
+                p.v = picWeight * picV + blend * (p.v + dV);
+                p.w = picWeight * picW + blend * (p.w + dW);
             } else {
                 p.u = picU;
                 p.v = picV;
                 p.w = picW;
             }
 
-            if (!apic) {
+            if (apic) {
+                p.c00 = c00; p.c01 = c01; p.c02 = c02;
+                p.c10 = c10; p.c11 = c11; p.c12 = c12;
+                p.c20 = c20; p.c21 = c21; p.c22 = c22;
+            } else {
                 p.c00 = p.c01 = p.c02 = 0.0f;
                 p.c10 = p.c11 = p.c12 = 0.0f;
                 p.c20 = p.c21 = p.c22 = 0.0f;
-                continue;
             }
 
-            accumulateAffine(p, 0.0f, 0.5f, 0.5f, nx + 1, ny, nz,
-                             [&](int i, int j, int k) { return idxU(i, j, k); },
-                             u, p.c00, p.c01, p.c02);
-            accumulateAffine(p, 0.5f, 0.0f, 0.5f, nx, ny + 1, nz,
-                             [&](int i, int j, int k) { return idxV(i, j, k); },
-                             v, p.c10, p.c11, p.c12);
-            accumulateAffine(p, 0.5f, 0.5f, 0.0f, nx, ny, nz + 1,
-                             [&](int i, int j, int k) { return idxW(i, j, k); },
-                             w, p.c20, p.c21, p.c22);
+            // Air speed cap (Params::twoPhaseAirMaxSpeed), see projectTwoPhase.
+            if (air && airCap > 0.0f) {
+                const float s2 = p.u * p.u + p.v * p.v + p.w * p.w;
+                if (s2 > airCap * airCap) {
+                    const float s = airCap / std::sqrt(s2);
+                    p.u *= s; p.v *= s; p.w *= s;
+                }
+            }
         }
     };
 

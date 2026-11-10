@@ -197,6 +197,7 @@ if(SMOKE_BUILD_GUI)
   add_executable(SmokeEngine
     ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/smoke_renderer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/water_volume_gpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/panels.cpp
   )
 

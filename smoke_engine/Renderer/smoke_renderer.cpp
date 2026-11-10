@@ -395,6 +395,7 @@ SmokeRenderer::SmokeRenderer(int w, int h) : m_w(w), m_h(h) {
     m_waterTex = makeTexture(w, h);
 }
 SmokeRenderer::~SmokeRenderer() {
+    destroyGpuWaterRenderer();
     if (m_smokeTex) glDeleteTextures(1, (GLuint*)&m_smokeTex);
     if (m_divTex)   glDeleteTextures(1, (GLuint*)&m_divTex);
     if (m_vortTex)  glDeleteTextures(1, (GLuint*)&m_vortTex);
@@ -996,6 +997,12 @@ void SmokeRenderer::updateWaterFromVolume(const std::vector<float>& values,
     const std::size_t cellCount = (std::size_t)nx * (std::size_t)ny * (std::size_t)nz;
     if (values.size() != cellCount || solid.size() != cellCount) return;
     if (m_w <= 0 || m_h <= 0) return;
+
+    // GPU ray-marcher first; the CPU loop below is the fallback.
+    if (renderWaterVolumeGpu(values, solid, nx, ny, nz, viewMode, yawDeg, pitchDeg, zoom,
+                             densityScale, surfaceThreshold, water, nullptr)) {
+        return;
+    }
 
     const int mode = std::clamp(viewMode, 0, 2);
     const bool surfaceMode = (mode == 2);
