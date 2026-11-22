@@ -113,6 +113,28 @@ if(SMOKE_BUILD_TOOLS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/water3d_backend_compare.cpp
   )
   target_link_libraries(Water3DBackendCompare PRIVATE smoke_sim)
+
+  # Scorecard of the 3D water solver against published references
+  # (dam break, sloshing, bubble rise): build/Water3DBenchmark --help.
+  add_executable(Water3DBenchmark
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/water3d_benchmark.cpp
+  )
+  target_link_libraries(Water3DBenchmark PRIVATE smoke_sim)
+
+  # A run from the command line with no window (plan step 7): the workspace as set up, frames at exact
+  # simulated times, particle state files and check pictures: build/Water3DRun --help.  It shares the
+  # viewer's set-up code (src/water3d_setup.cpp) and settings helpers (UI/water3d_settings.cpp, no ImGui).
+  add_executable(Water3DRun
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/water3d_run.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/water3d_setup.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/water3d_settings.cpp
+  )
+  target_link_libraries(Water3DRun PRIVATE smoke_sim)
+  find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)   # compressed check pictures; without zlib they are written uncompressed
+    target_link_libraries(Water3DRun PRIVATE ZLIB::ZLIB)
+    target_compile_definitions(Water3DRun PRIVATE W3DRUN_ZLIB=1)
+  endif()
 endif()
 
 if(SMOKE_BUILD_GUI)
@@ -196,9 +218,17 @@ if(SMOKE_BUILD_GUI)
 
   add_executable(SmokeEngine
     ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/water3d_setup.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/water3d_settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/smoke_renderer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/water_volume_gpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/panels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_widgets.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_inspector.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_bake.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_telemetry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_viewports.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_selftest.cpp
   )
 
   target_link_libraries(SmokeEngine PRIVATE smoke_sim imgui_lib glfw OpenGL::GL)

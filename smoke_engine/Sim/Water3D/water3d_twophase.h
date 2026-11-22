@@ -202,13 +202,15 @@ inline int MACWater3D::countParticlesOfPhase(uint8_t phase) const {
 // Velocity boundary conditions on an arbitrary MAC field (the body of
 // applyBoundary, which handles the liquid field).
 inline void MACWater3D::applyBoundaryTo(std::vector<float>& fu, std::vector<float>& fv, std::vector<float>& fw) {
-    const bool partial = partialFacesPresent;
+    // as applyBoundary: faces the SDF solids close carry the constrained velocity
+    const bool partial = partialFacesPresent && !sdfSolidsPresent;
     auto solidAt = [&](int i, int j, int k) { return isSolidCell(i, j, k); };
     for (int k = 0; k < nz; ++k)
         for (int j = 0; j < ny; ++j)
             for (int i = 0; i <= nx; ++i) {
                 const int faceId = idxU(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(uFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(uFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(0, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     fu[(std::size_t)faceId] = 0.0f;
@@ -219,6 +221,7 @@ inline void MACWater3D::applyBoundaryTo(std::vector<float>& fu, std::vector<floa
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxV(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(vFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(vFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(1, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     fv[(std::size_t)faceId] = 0.0f;
@@ -229,11 +232,14 @@ inline void MACWater3D::applyBoundaryTo(std::vector<float>& fu, std::vector<floa
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxW(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(wFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(wFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(2, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     fw[(std::size_t)faceId] = 0.0f;
                 }
             }
+    // Inflow faces of the emitters carry their prescribed velocity (both fields).
+    if (!emitterBC.faceIndex.empty()) applyEmitterFaces(fu, fv, fw);
 }
 
 // Counting sort of the particles by cell (all phases) plus per-phase counts.
@@ -523,6 +529,12 @@ inline void MACWater3D::buildLevelSet() {
         }
     }
     for (int id = 0; id < cellCount; ++id) if (phi[(std::size_t)id] >= kFar) phi[(std::size_t)id] = cap;
+    // 6b. SDF solids: a mostly covered cut cell takes the level set of the
+    //     cells it is open to (no interface along the wall, as in 6).
+    extendLevelSetIntoCutCells();
+    // 6c. ... and a cut cell without particles under the liquid is liquid
+    //     (the single-phase rule for empty cut cells, on the level set).
+    extendLevelSetByLiquidRule();
 
     // 7. Gradient and curvature (Osher & Fedkiw), |kappa| <= 1/dx.
     const float invDx = 1.0f / dx;
@@ -596,6 +608,7 @@ inline void MACWater3D::bumpParticles() {
     const float minY = (bt + 0.5f) * dx, maxY = params.openTop ? ((float)ny - 0.001f) * dx : (ny - bt - 0.5f) * dx;
     const float minZ = (bt + 0.5f) * dx, maxZ = (nz - bt - 0.5f) * dx;
 
+    const bool sdfGuard = sdfSolidsPresent && !solidPhiNode.empty() && !solidTest.bumpThroughWalls;
     std::atomic<int> bumped{0};
     auto range = [&](int begin, int end) {
         int local = 0;
@@ -625,15 +638,34 @@ inline void MACWater3D::bumpParticles() {
             if (gl < 1.0e-6f) continue;
             float move = s * target - d;
             move = water3d_internal::clampf(move, -maxMove, maxMove);
-            const float x = water3d_internal::clampf(p.x + move * gx / gl, minX, maxX);
-            const float y = water3d_internal::clampf(p.y + move * gy / gl, minY, maxY);
-            const float z = water3d_internal::clampf(p.z + move * gz / gl, minZ, maxZ);
-            const int ci = water3d_internal::clampi((int)std::floor(x / dx), 0, nx - 1);
-            const int cj = water3d_internal::clampi((int)std::floor(y / dx), 0, ny - 1);
-            const int ck = water3d_internal::clampi((int)std::floor(z / dx), 0, nz - 1);
-            if (solid[(std::size_t)idxCell(ci, cj, ck)]) continue;
-            p.x = x; p.y = y; p.z = z;
-            ++local;
+            // SDF solids: the level set continues through a wall (no interface
+            // at walls), so its gradient can point through one: a film on the
+            // outside of a glass was bumped into the wall and came out inside
+            // (2026-11-19: up to 50 particles in an overflow, moved 2.8-2.9
+            // cells in a step).  The bumped point and the straight way to it
+            // stay outside the solid; else half and a quarter of the move are
+            // tried, else the particle stays.
+            for (int attempt = 0; attempt < (sdfGuard ? 3 : 1); ++attempt) {
+                const float part = move * (attempt == 0 ? 1.0f : (attempt == 1 ? 0.5f : 0.25f));
+                const float x = water3d_internal::clampf(p.x + part * gx / gl, minX, maxX);
+                const float y = water3d_internal::clampf(p.y + part * gy / gl, minY, maxY);
+                const float z = water3d_internal::clampf(p.z + part * gz / gl, minZ, maxZ);
+                const int ci = water3d_internal::clampi((int)std::floor(x / dx), 0, nx - 1);
+                const int cj = water3d_internal::clampi((int)std::floor(y / dx), 0, ny - 1);
+                const int ck = water3d_internal::clampi((int)std::floor(z / dx), 0, nz - 1);
+                if (solid[(std::size_t)idxCell(ci, cj, ck)]) continue;
+                if (sdfGuard) {
+                    bool clear = solidPhiAt(x, y, z, nullptr, nullptr, nullptr) >= 0.01f * dx;   // water3d_solid::kSolidParticleGap
+                    for (int q = 1; q <= 3 && clear; ++q) {
+                        const float t = 0.25f * (float)q;
+                        clear = solidPhiAt(p.x + t * (x - p.x), p.y + t * (y - p.y), p.z + t * (z - p.z), nullptr, nullptr, nullptr) >= 0.0f;
+                    }
+                    if (!clear) continue;
+                }
+                p.x = x; p.y = y; p.z = z;
+                ++local;
+                break;
+            }
         }
         bumped.fetch_add(local, std::memory_order_relaxed);
     };
@@ -776,6 +808,128 @@ inline float MACWater3D::liquidVolumeFromPhi(double* momentY) const {
     return (float)(sum * cellVolume);
 }
 
+// Closed air pockets (Params::twoPhasePocketVolume, water3d_pockets.h): the
+// air regions of phiProj (6-connected through faces that are not closed;
+// numbered in the scan order of their first cell), their volumes, their links
+// to the last step's pockets through the cells they share and the air
+// injected since the last step, then water3d_pockets::advance.  Writes
+// airPockets (targets, sources) and airPocketCell (the code of every cell),
+// which the projection reads and the next labelling links from.
+inline void MACWater3D::labelAirPocketsCpu() {
+    using water3d_pockets::Region;
+    const int cellCount = nx * ny * nz;
+    if (cellCount <= 0 || (int)phiProj.size() != cellCount || (int)solid.size() != cellCount) { resetAirPockets(); return; }
+    const bool partial = partialFacesPresent;
+    const int bt = effectiveBorderThickness();
+    // The tank's top row: the atmosphere of a sealed box, the open boundary otherwise.
+    const int jOpen = params.openTop ? ny - 1 : ny - 1 - bt;
+    const float invDx = 1.0f / dx;
+    auto isAir = [&](int id) { return solid[(std::size_t)id] == 0 && phiProj[(std::size_t)id] > 0.0f; };
+    auto faceOk = [&](const std::vector<float>& open, int fid) {
+        return !partial || water3d_internal::faceOpenCoeff(open[(std::size_t)fid]) > 0.0f;
+    };
+
+    std::vector<int>& label = airPocketLabel;
+    label.assign((std::size_t)cellCount, -1);
+    std::vector<int>& stack = airPocketStack;
+    stack.clear();
+    std::vector<Region> regions;
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int seed = idxCell(i, j, k);
+                if (label[(std::size_t)seed] >= 0 || !isAir(seed)) continue;
+                const int r = (int)regions.size();
+                Region reg;
+                label[(std::size_t)seed] = r;
+                stack.push_back(seed);
+                while (!stack.empty()) {
+                    const int id = stack.back();
+                    stack.pop_back();
+                    const int ci = id % nx, cj = (id / nx) % ny, ck = id / (nx * ny);
+                    reg.volume += (double)water3d_internal::clamp01(0.5f + phiProj[(std::size_t)id] * invDx);
+                    ++reg.cells;
+                    if (cj == jOpen) reg.open = true;
+                    auto visit = [&](int ni, int nj, int nk, bool through) {
+                        if (!through || ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) return;
+                        const int nid = idxCell(ni, nj, nk);
+                        if (label[(std::size_t)nid] >= 0 || !isAir(nid)) return;
+                        label[(std::size_t)nid] = r;
+                        stack.push_back(nid);
+                    };
+                    visit(ci - 1, cj, ck, faceOk(uFaceOpen, idxU(ci, cj, ck)));
+                    visit(ci + 1, cj, ck, faceOk(uFaceOpen, idxU(ci + 1, cj, ck)));
+                    visit(ci, cj - 1, ck, faceOk(vFaceOpen, idxV(ci, cj, ck)));
+                    visit(ci, cj + 1, ck, faceOk(vFaceOpen, idxV(ci, cj + 1, ck)));
+                    visit(ci, cj, ck - 1, faceOk(wFaceOpen, idxW(ci, cj, ck)));
+                    visit(ci, cj, ck + 1, faceOk(wFaceOpen, idxW(ci, cj, ck + 1)));
+                }
+                regions.push_back(reg);
+            }
+        }
+    }
+    // Liquid cells that still hold air (-dx/2 < phiProj <= 0) give their air
+    // fraction to the first closed region next to them (the benchmark probe's rule).
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int id = idxCell(i, j, k);
+                if (label[(std::size_t)id] >= 0 || solid[(std::size_t)id] != 0) continue;
+                const float f = 0.5f + phiProj[(std::size_t)id] * invDx;
+                if (!(f > 0.0f)) continue;
+                const int nb[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+                for (const auto& o : nb) {
+                    const int ni = i + o[0], nj = j + o[1], nk = k + o[2];
+                    if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) continue;
+                    const int m = label[(std::size_t)idxCell(ni, nj, nk)];
+                    if (m >= 0 && !regions[(std::size_t)m].open) {
+                        regions[(std::size_t)m].volume += (double)water3d_internal::clamp01(f);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Links to the last step's pockets and the injected air.
+    std::vector<std::pair<int, int>> links;
+    const bool havePrev = !airPocketsFresh && (int)airPocketCell.size() == cellCount;
+    if (havePrev && !airPockets.empty()) {
+        for (int id = 0; id < cellCount; ++id) {
+            const int r = label[(std::size_t)id];
+            if (r < 0) continue;
+            const int o = water3d_pockets::pocketOfCode(airPocketCell[(std::size_t)id]);
+            if (o >= 0) links.emplace_back(r, o);
+        }
+        std::sort(links.begin(), links.end());
+        links.erase(std::unique(links.begin(), links.end()), links.end());
+    }
+    std::vector<std::pair<int, double>> injected;
+    for (const AirInjection& a : airPocketInjections) {
+        if (a.cell < 0 || a.cell >= cellCount) continue;
+        const int r = label[(std::size_t)a.cell];
+        if (r >= 0) injected.emplace_back(r, a.volume);
+    }
+    airPocketInjections.clear();
+
+    water3d_pockets::Settings settings;
+    settings.minCells = (double)std::max(0.0f, params.twoPhasePocketMinCells);
+    settings.tau = (double)pocketRelaxTimeForStep(dt);
+    settings.dt = (double)dt;
+    std::vector<int> pocketOf;
+    std::vector<water3d_pockets::Pocket> next;
+    const std::vector<water3d_pockets::Pocket> none;
+    water3d_pockets::advance(havePrev ? airPockets : none, regions, links, injected, settings, pocketOf, next);
+    airPockets.swap(next);
+    airPocketCell.assign((std::size_t)cellCount, -1);
+    for (int id = 0; id < cellCount; ++id) {
+        const int r = label[(std::size_t)id];
+        if (r < 0) continue;
+        const int p = pocketOf[(std::size_t)r];
+        if (p >= 0) airPocketCell[(std::size_t)id] = water3d_pockets::cellCode(airPockets[(std::size_t)p], p);
+    }
+    airPocketsFresh = false;
+}
+
 // Both fields extrapolated.  Before the projection a face is valid when a
 // particle of the phase touched it (transfer weight > 0); after it, when the
 // phase has a nonzero fraction of the face (paper 3.2.2 / 3.4).  Inside the
@@ -797,19 +951,27 @@ inline void MACWater3D::extrapolateTwoPhaseFields(bool afterProjection) {
         if (bothLiquid(2, i, j, k)) { const int id = idxW(i, j, k); wA[(std::size_t)id] = w[(std::size_t)id]; }
 
     const int iters = std::max(0, params.extrapolationIters);
+    // SDF solids: faces they close are filled by the extrapolation after the
+    // projection, then lose their normal component (constrainSolidFaces).
+    const bool sdf = sdfSolidsPresent;
+    auto sdfClosed = [&](int axis, int id) {
+        return sdf && water3d_internal::faceOpenCoeff((axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen)[(std::size_t)id]) <= 0.0f;
+    };
     if (afterProjection) {
         extrapolateMacField(u, v, w, validU, validV, validW, validUNext, validVNext, validWNext,
             extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW, iters,
             [&](int axis, int, int, int, int id) {
                 const float f = (axis == 0) ? faceFracU[(std::size_t)id] : (axis == 1) ? faceFracV[(std::size_t)id] : faceFracW[(std::size_t)id];
-                return f > 0.0f;
+                return f > 0.0f && !sdfClosed(axis, id);
             });
         extrapolateMacField(uA, vA, wA, validUA, validVA, validWA, validUNext, validVNext, validWNext,
             extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW, iters,
             [&](int axis, int i, int j, int k, int id) {
                 const float f = (axis == 0) ? faceFracU[(std::size_t)id] : (axis == 1) ? faceFracV[(std::size_t)id] : faceFracW[(std::size_t)id];
-                return f < 1.0f || bothLiquid(axis, i, j, k);
+                return (f < 1.0f || bothLiquid(axis, i, j, k)) && !sdfClosed(axis, id);
             });
+        constrainSolidFaces(u, v, w);
+        constrainSolidFaces(uA, vA, wA);
     } else {
         extrapolateMacField(u, v, w, validU, validV, validW, validUNext, validVNext, validWNext,
             extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW, iters,
@@ -1339,6 +1501,25 @@ inline void MACWater3D::projectTwoPhase() {
     // volume controller (paper 3.5): all-liquid cells share the correction,
     // all-air cells take the opposite so a sealed box stays consistent.
     buildDensityTarget();
+    // Emitter inflow (Water3D/water3d_emitter.h): the volume the opening's
+    // faces bring into the cells in front of them, liquid or air.
+    const bool emitterSources = !emitterBC.sourceCell.empty();
+    if (emitterSources) addEmitterSources(densityTarget);
+    // Closed air pockets (Params::twoPhasePocketVolume, water3d_pockets.h),
+    // labelled on the level set this projection uses: the air cells of a
+    // held pocket take its source instead of the free air's, and nAir below
+    // counts the free all-air cells only (all of them when no pocket is held).
+    const bool pocketsOn = params.twoPhasePocketVolume;
+    lastStats.airPocketMs = 0.0f;
+    if (pocketsOn) {
+        const auto pocketStart = clock::now();
+        labelAirPocketsCpu();
+        lastStats.airPocketMs = std::chrono::duration<float, std::milli>(clock::now() - pocketStart).count();
+    } else if (!airPockets.empty() || !airPocketCell.empty()) {
+        resetAirPockets();
+    }
+    const bool pocketCodes = pocketsOn && (int)airPocketCell.size() == cellCount;
+    auto pocketCode = [&](int id) -> int { return pocketCodes ? airPocketCell[(std::size_t)id] : -1; };
     std::vector<uint8_t>& cellClass = phiState;   // 0 mixed, 1 all-liquid, 2 all-air
     if ((int)cellClass.size() != cellCount) cellClass.assign((std::size_t)cellCount, (uint8_t)0);
     int nLiq = 0, nAir = 0;
@@ -1361,7 +1542,7 @@ inline void MACWater3D::projectTwoPhase() {
                 check(i, j, k - 1); check(i, j, k + 1);
                 if (!uniform) continue;
                 cellClass[(std::size_t)id] = liq ? (uint8_t)1 : (uint8_t)2;
-                if (liq) ++nLiq; else ++nAir;
+                if (liq) ++nLiq; else if (pocketCode(id) < 0) ++nAir;
             }
         }
     }
@@ -1384,7 +1565,7 @@ inline void MACWater3D::projectTwoPhase() {
     if (params.twoPhaseVolumeControl && nLiq > 0 && volumeReferenceMass >= 0.0f) {
         // Gain and clamp per the reference time (Params::twoPhaseVolumeRefDt),
         // so a CFL-shrunk step does not demand the whole correction at once.
-        const float invDtRef = 1.0f / std::max(safeDt, params.twoPhaseVolumeRefDt);
+        const float invDtRef = 1.0f / std::max(safeDt, effectiveVolumeRefDt());
         const float dV = (std::max(0.0f, params.twoPhaseVolumeGain) * invDtRef) * (liquidVolumeTargetLast - liquidVolumeLast);
         float src = dV / ((float)nLiq * dx * dx * dx);
         const float srcMax = 0.1f * invDtRef;   // at most 10 % of a cell per reference step
@@ -1395,10 +1576,20 @@ inline void MACWater3D::projectTwoPhase() {
     const float airSrcVolume = airSrc;
     if (!params.openTop && nAir > 0) {
         double sum = 0.0;
-        for (int id = 0; id < cellCount; ++id) if (liquid[(std::size_t)id] && !solid[(std::size_t)id]) sum += (double)densityTarget[(std::size_t)id];
+        // With emitters the inflow of every cell counts (an air nozzle's front
+        // cell need not be liquid): the free air balances it, i.e. the box
+        // vents the displaced air.
+        for (int id = 0; id < cellCount; ++id) {
+            if ((liquid[(std::size_t)id] || emitterSources) && !solid[(std::size_t)id]) sum += (double)densityTarget[(std::size_t)id];
+        }
         airSrcDensity = -(float)(sum / (double)nAir);
         airSrc += airSrcDensity;
     }
+    // A sealed box balances the held pockets' sources in the free air
+    // (water3d_pockets::balanceSealedBox).
+    float airSrcPocket = 0.0f;
+    if (pocketCodes && !params.openTop) airSrcPocket = water3d_pockets::balanceSealedBox(airPockets, nAir);
+    airSrc += airSrcPocket;
 
     // Solver inputs on the full grid.
     pressureRegion.ensureSize((std::size_t)cellCount);
@@ -1457,7 +1648,9 @@ inline void MACWater3D::projectTwoPhase() {
                 if (!std::isfinite(warm)) warm = 0.0f;
                 pressureRegion.pressure[(std::size_t)id] = warm;
                 float target = densityTarget[(std::size_t)id];
-                if (cellClass[(std::size_t)id] == 1) target += liquidSrc;
+                const int code = pocketCode(id);
+                if (code >= 0) target += airPockets[(std::size_t)code].source;
+                else if (cellClass[(std::size_t)id] == 1) target += liquidSrc;
                 else if (cellClass[(std::size_t)id] == 2) target += airSrc;
                 float rhs = (target - cellDivergence(i, j, k)) * invDt;
                 if (tension) {
@@ -1484,7 +1677,7 @@ inline void MACWater3D::projectTwoPhase() {
     const auto solveStart = clock::now();
     const bool hasDirichlet = params.openTop;
     {
-        const float tolRhs = std::max(0.0f, params.pressureTol) / safeDt;
+        const float tolRhs = effectivePressureTol() / safeDt;   // scaled with the box (Params::referenceBoxSize)
         const int maxIters = std::max(1, params.twoPhasePCGIters);
         if (params.twoPhaseUseMultigrid) {
             lastPressureIterations = solveTwoPhasePressureMG(pressureRegion.pressure, pressureRegion.rhs,
@@ -1504,18 +1697,30 @@ inline void MACWater3D::projectTwoPhase() {
         // gains volume at the rate s against the pressure p receives p s dx^3
         // per second.  The sources of each device sum to zero over a sealed
         // box, so the gauge of p drops out.
-        double workVolume = 0.0, workDensity = 0.0;
+        double workVolume = 0.0, workDensity = 0.0, workPocket = 0.0;
         for (int id = 0; id < cellCount; ++id) {
             if (solid[(std::size_t)id]) continue;
             const double p = (double)pressure[(std::size_t)id];
             const uint8_t cls = cellClass[(std::size_t)id];
-            if (cls == 1) workVolume += p * (double)liquidSrc;
-            else if (cls == 2) { workVolume += p * (double)airSrcVolume; workDensity += p * (double)airSrcDensity; }
+            const int code = pocketCode(id);
+            if (code >= 0) workPocket += p * (double)airPockets[(std::size_t)code].source;
+            else if (cls == 1) workVolume += p * (double)liquidSrc;
+            else if (cls == 2) {
+                workVolume += p * (double)airSrcVolume;
+                workDensity += p * (double)airSrcDensity;
+                workPocket += p * (double)airSrcPocket;
+            }
             workDensity += p * (double)densityTarget[(std::size_t)id];
         }
         const double scale = (double)rhoL * (double)dx * (double)dx * (double)dx * (double)dt;
+        if (emitterSources) {
+            const double workEmitter = emitterSourceWork(pressure);
+            workDensity -= workEmitter;
+            energyAudit.sourceEmitter += workEmitter * scale;
+        }
         energyAudit.sourceVolume += workVolume * scale;
         energyAudit.sourceDensity += workDensity * scale;
+        energyAudit.sourcePocket += workPocket * scale;
     }
     int nonSolid = 0;
     for (int id = 0; id < cellCount; ++id) if (!solid[(std::size_t)id]) ++nonSolid;
@@ -1621,7 +1826,9 @@ inline void MACWater3D::projectTwoPhase() {
         const int id = idxCell(i, j, k);
         if (solid[(std::size_t)id]) continue;
         float target = densityTarget[(std::size_t)id];
-        if (cellClass[(std::size_t)id] == 1) target += liquidSrc;
+        const int code = pocketCode(id);
+        if (code >= 0) target += airPockets[(std::size_t)code].source;
+        else if (cellClass[(std::size_t)id] == 1) target += liquidSrc;
         else if (cellClass[(std::size_t)id] == 2) target += airSrc;
         postProjectionMaxDivergence = std::max(postProjectionMaxDivergence, std::fabs(cellDivergence(i, j, k) - target));
     }
@@ -1644,6 +1851,7 @@ inline void MACWater3D::seedAirPhase() {
                 const int id = idxCell(i, j, k);
                 if (solid[(std::size_t)id] || reseedCounts[(std::size_t)id] > 0) continue;
                 if ((int)reseedCountsAir.size() == cellCount && reseedCountsAir[(std::size_t)id] > 0) continue;
+                if (cutCellNextToLiquid(i, j, k)) continue;   // SDF solids: liquid by extrapolation
                 if (params.maxParticles > 0 && (int)(particles.size() + fresh.size()) >= params.maxParticles) { truncated = true; break; }
                 int made = 0;
                 for (int c = 0; c < n1 && made < ppc; ++c)
@@ -1655,8 +1863,10 @@ inline void MACWater3D::seedAirPhase() {
                             p.y = (j + (b + 0.5f + 0.3f * (water3d_internal::rand01(seed) - 0.5f)) / n1) * dx;
                             p.z = (k + (c + 0.5f + 0.3f * (water3d_internal::rand01(seed) - 0.5f)) / n1) * dx;
                             p.phase = kPhaseAir;
-                            fresh.push_back(p);
                             ++made;
+                            // SDF solids: not inside the solid (as the CUDA seed's dead slots)
+                            if (!solidPhiNode.empty() && solidPhiAt(p.x, p.y, p.z, nullptr, nullptr, nullptr) < 0.01f * dx) continue;
+                            fresh.push_back(p);
                         }
             }
         }
@@ -1709,6 +1919,16 @@ inline void MACWater3D::addAirSourceSphereCpu(const Vec3& center, float radius, 
     const std::size_t removed = particles.size() - write;
     particles.resize(write);
     if (desiredMass >= 0.0f) desiredMass = std::max(0.0f, desiredMass - (float)removed);
+    // The liquid volume replaced by air joins the target of the pocket the
+    // sphere lies in at the next step (Params::twoPhasePocketVolume).
+    if (params.twoPhasePocketVolume && removed > 0) {
+        AirInjection a;
+        a.cell = idxCell(water3d_internal::clampi((int)std::floor(center.x / dx), 0, nx - 1),
+                         water3d_internal::clampi((int)std::floor(center.y / dx), 0, ny - 1),
+                         water3d_internal::clampi((int)std::floor(center.z / dx), 0, nz - 1));
+        a.volume = (double)removed / (double)std::max(1, params.particlesPerCell);
+        airPocketInjections.push_back(a);
+    }
 
     // 2. Air up to particlesPerCell in the sphere's cells.
     buildReseedCounts();
@@ -1772,6 +1992,7 @@ inline void MACWater3D::removeAirInLiquidCells() {
             const int j = water3d_internal::clampi((int)std::floor(p.y / dx), 0, ny - 1);
             const int k = water3d_internal::clampi((int)std::floor(p.z / dx), 0, nz - 1);
             if (reseedCounts[(std::size_t)idxCell(i, j, k)] > 0) continue;
+            if (cutCellNextToLiquid(i, j, k)) continue;   // SDF solids: liquid by extrapolation
         }
         particles[write++] = p;
     }
@@ -1832,6 +2053,7 @@ inline void MACWater3D::reseedAirParticles() {
                 const int id = idxCell(i, j, k);
                 if (solid[(std::size_t)id]) continue;
                 if (reseedCounts[(std::size_t)id] > 0) continue;        // liquid cells: liquid policy
+                if (cutCellNextToLiquid(i, j, k)) continue;             // SDF solids: liquid by extrapolation
                 const int haveAir = reseedCountsAir[(std::size_t)id];
                 if (haveAir >= lowBand) continue;
                 if (params.maxParticles > 0 && (int)(particles.size() + fresh.size()) >= params.maxParticles) break;
@@ -1844,6 +2066,8 @@ inline void MACWater3D::reseedAirParticles() {
                         p.x = (i + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                         p.y = (j + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                         p.z = (k + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
+                        // SDF solids: never inside the solid
+                        if (!solidPhiNode.empty() && solidPhiAt(p.x, p.y, p.z, nullptr, nullptr, nullptr) < 0.01f * dx) continue;
                         const float ph = sampleCellCentered(phi, p.x, p.y, p.z);
                         if (std::fabs(ph) < rs) continue;   // inside the interface band
                         if (ph < 0.0f) {

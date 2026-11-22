@@ -3,6 +3,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <sstream>
 
 #include "Water3D/water3d_common.h"
 #include "Water3D/water3d_solids.h"
@@ -35,6 +38,15 @@ public:
                                     const std::vector<MACWater3D::Vec3>& velocities) = 0;
     virtual void setVoxelSolids(MACWater3D& sim,
                                 const std::vector<uint8_t>& mask) = 0;
+    // Emitters (Water3D/water3d_emitter.h): ready particles (with phase and
+    // APIC matrix) appended as they are; the nozzle bodies changed.
+    virtual void addParticlesRaw(MACWater3D& sim,
+                                 const std::vector<MACWater3D::Particle>& added,
+                                 bool liquid) = 0;
+    virtual void solidsChanged(MACWater3D& sim) = 0;
+    // The host particle set was edited (MACWater3D::relocateForSolidChange,
+    // after syncHostParticles): the backend takes it as a whole.
+    virtual void particlesEdited(MACWater3D& sim) = 0;
     virtual void faceOpenFractionsChanged(MACWater3D& sim) = 0;
     virtual void syncHostAll(MACWater3D& sim) = 0;
     virtual void syncHostVolume(MACWater3D& sim) = 0;
@@ -42,6 +54,8 @@ public:
     virtual void syncHostDebugField(MACWater3D& sim,
                                     MACWater3D::DebugField field) = 0;
     virtual bool blitVolumeToGL(MACWater3D&, unsigned int, unsigned int, int*) { return false; }
+    // -1: not answered here (the caller works on the host arrays)
+    virtual int sparseDisplayParticles(MACWater3D&, float, const float*, int, std::vector<float>&) { return -1; }
 };
 
 static inline void clearTransientStats(MACWater3D& sim, float stepMs = 0.0f) {
@@ -95,6 +109,18 @@ public:
                         const std::vector<uint8_t>& mask) override {
         sim.setVoxelSolidsCpu(mask);
     }
+
+    void addParticlesRaw(MACWater3D& sim,
+                         const std::vector<MACWater3D::Particle>& added,
+                         bool liquid) override {
+        sim.addParticlesRawCpu(added, liquid);
+    }
+
+    void solidsChanged(MACWater3D& sim) override {
+        sim.solidsChangedCpu();
+    }
+
+    void particlesEdited(MACWater3D& sim) override { (void)sim; }   // the host set is the state
 
     void faceOpenFractionsChanged(MACWater3D& sim) override {
         sim.applyBoundary();
@@ -242,6 +268,38 @@ public:
         sim.derivedFieldsDirty = false;
     }
 
+    void addParticlesRaw(MACWater3D& sim,
+                         const std::vector<MACWater3D::Particle>& added,
+                         bool liquid) override {
+        if (!available()) {
+            sim.addParticlesRawCpu(added, liquid);
+            return;
+        }
+        water3dCudaAddParticlesRaw(backend_, sim, added, liquid);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
+    void particlesEdited(MACWater3D& sim) override {
+        if (!available()) return;
+        water3dCudaReplaceParticles(backend_, sim);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
+    void solidsChanged(MACWater3D& sim) override {
+        if (!available()) {
+            sim.solidsChangedCpu();
+            return;
+        }
+        // The host mask too (the emitters test it); the device combines the
+        // user's solids and the bodies (MACWater3D::deviceSolidMask).
+        sim.rebuildBorderSolids();
+        water3dCudaSetVoxelSolids(backend_, sim);
+        sim.markCudaHostStateDirtyAll();
+        sim.derivedFieldsDirty = false;
+    }
+
     void faceOpenFractionsChanged(MACWater3D& sim) override {
         if (!available()) {
             sim.applyBoundary();
@@ -304,10 +362,19 @@ public:
         return water3dCudaBlitVolumeToGL(backend_, sim, volumeTex, solidTex, bounds);
     }
 
+    int sparseDisplayParticles(MACWater3D& sim, float iso, const float* eye, int cap, std::vector<float>& out) override {
+        if (!available()) return -1;
+        return water3dCudaSparseParticles(backend_, sim, iso, eye, cap, out);
+    }
+
 private:
     MACWater3DCudaBackend* backend_ = nullptr;
 };
 
+
+// Emitter members (defined after the backend classes: they call them).
+#include "Water3D/water3d_emitter.h"
+#include "Water3D/water3d_solid_sdf.h"
 
 MACWater3D::MACWater3D(int NX, int NY, int NZ, float DX, float DT)
     : nx(NX), ny(NY), nz(NZ), dx(DX), dt(DT),
@@ -449,6 +516,9 @@ void MACWater3D::reset() {
     liquidVolumeTargetLast = 0.0f;
     volumeReference = 0.0f;
     volumeReferenceMass = -1.0f;
+    resetAirPockets();
+    airPocketLabel.clear();
+    airPocketStack.clear();
 
     validU.assign((std::size_t)uCount, (uint8_t)0);
     validV.assign((std::size_t)vCount, (uint8_t)0);
@@ -493,6 +563,25 @@ void MACWater3D::reset() {
     stepCounter = 0;
     targetMass = 0.0f;
     desiredMass = -1.0f;
+    // Emitters stay configured; their clock and bookkeeping start over and
+    // their bodies are rebuilt for this grid at the next step (refreshEmitters).
+    emitterClock = 0.0;
+    resetEmitterBookkeeping();
+    solidEmitter.clear();
+    solidCombined.clear();
+    // SDF solids are kept and rebuilt for this grid at the next step (or
+    // refreshSolids(), before seeding a scene around them).
+    solidSdf.clear();
+    solidPhiNode.clear();
+    cellOpenFrac.clear();
+    sdfSolidsPresent = false;
+    sdfSolidsDirty = !solidsRt.empty();
+    if (emitterBC.any() || !emitterBC.viscFace.empty()) {
+        const unsigned version = emitterBC.version + 1u;
+        emitterBC = EmitterBoundary{};
+        emitterBC.version = version;
+    }
+    emitterGeometryDirty = true;
     particlesLeftDomain = 0;
     reseededLastStep = 0;
     thinnedLastStep = 0;
@@ -523,11 +612,287 @@ void MACWater3D::reset(int NX, int NY, int NZ, float DX, float DT) {
     reset();
 }
 
+float MACWater3D::boxLengthScale() const {
+    if (!(params.referenceBoxSize > 0.0f)) return 1.0f;
+    double L = (double)dx * (double)std::max({nx, ny, nz, 1}) / (double)params.referenceBoxSize;
+    if (!(L > 0.0) || !std::isfinite(L)) return 1.0f;
+    // Five significant digits: dx carries the float rounding of box / cells
+    // (6e-8 relative), which must not make a 1 m box differ from the
+    // reference box, nor a 0.25 m box from a quarter of it.
+    const double digits = std::pow(10.0, 4.0 - std::floor(std::log10(L)));
+    L = std::round(L * digits) / digits;
+    return (float)L;
+}
+
+MACWater3D::TimeStepLimits MACWater3D::timeStepLimits(float dtCap, float cfl, float maxSpeed, float dtFloor) const {
+    TimeStepLimits out;
+    const float inf = std::numeric_limits<float>::infinity();
+    out.cap = dtCap;
+    out.cellCrossing = (cfl > 0.0f) ? cfl * dx / std::max(maxSpeed, 1.0e-6f) : inf;
+    // Nozzle streams (EmitterStatus): every stream on within the next cap
+    // leaves its opening at most min(cfl, kEmitterMaxCfl) cells per step.
+    out.emitter = emitters.empty() ? inf : emitterStreamStepLimit(cfl, dtCap);
+    const bool streamBinds = out.emitter < out.cellCrossing;
+    if (streamBinds) out.cellCrossing = out.emitter;
+    out.gravity = gravityTimeStep(dx, params.gravity, params.gravityStepLimit);
+    out.dt = std::min(dtCap, out.cellCrossing);
+    out.binding = (out.cellCrossing < dtCap) ? (streamBinds ? StepLimit::Emitter : StepLimit::CellCrossing) : StepLimit::Cap;
+    if (out.gravity < out.dt) {
+        out.dt = out.gravity;
+        out.binding = StepLimit::Gravity;
+    }
+    if (dtFloor > out.dt) {
+        out.dt = dtFloor;
+        out.binding = StepLimit::Floor;
+    }
+    return out;
+}
+
+float MACWater3D::gravityTimeStep(float cellSize, float gravity, float gravityStepLimit) {
+    const float g = std::fabs(gravity);
+    if (!(gravityStepLimit > 0.0f) || !(g > 0.0f)) return std::numeric_limits<float>::infinity();
+    return std::sqrt(gravityStepLimit * cellSize / g);
+}
+
+const char* MACWater3D::stepLimitName(StepLimit limit) {
+    switch (limit) {
+        case StepLimit::CellCrossing: return "cell crossing";
+        case StepLimit::Gravity:      return "gravity";
+        case StepLimit::Floor:        return "floor";
+        case StepLimit::Emitter:      return "nozzle stream";
+        case StepLimit::Cap:
+        default:                      return "cap";
+    }
+}
+
+float MACWater3D::flipBlendForStep(float stepDt) const {
+    const float blend = water3d_internal::clamp01(params.flipBlend);
+    const float refTime = effectiveFlipBlendRefTime();
+    if (!(refTime > 0.0f) || !(stepDt > 0.0f) || blend <= 0.0f || blend >= 1.0f) return blend;
+    const float exponent = stepDt / refTime;
+    // A step of exactly the reference time uses flipBlend as written.
+    return (exponent == 1.0f) ? blend : std::pow(blend, exponent);
+}
+
+float MACWater3D::dissipationRate() const {
+    const float keep = water3d_internal::clamp01(params.waterDissipation);
+    if (keep >= 0.999999f) return 0.0f;
+    if (keep <= 0.0f) return std::numeric_limits<float>::infinity();
+    return -std::log(keep) / std::max(1.0e-6f, effectiveDissipationRefTime());
+}
+
+int MACWater3D::effectiveBorderThickness() const {
+    const int maxBt = std::max(1, (std::min({nx, ny, nz}) / 2) - 1);
+    return water3d_internal::clampi(params.borderThickness, 1, maxBt);   // as rebuildBorderSolids
+}
+
+MACWater3D::Vec3 MACWater3D::tankOrigin() const {
+    const float o = (float)effectiveBorderThickness() * dx;
+    return Vec3{o, o, o};
+}
+
+MACWater3D::Vec3 MACWater3D::tankInterior() const {
+    const int bt = effectiveBorderThickness();
+    return Vec3{(float)std::max(0, nx - 2 * bt) * dx,
+                (float)std::max(0, ny - (params.openTop ? bt : 2 * bt)) * dx,
+                (float)std::max(0, nz - 2 * bt) * dx};
+}
+
+MACWater3D::TankGrid MACWater3D::gridForTank(float width, float height, float depth, float cellSize,
+                                             int borderThickness, bool openTop) {
+    TankGrid g;
+    if (!(cellSize > 0.0f)) return g;
+    const int bt = std::max(1, borderThickness);
+    auto cells = [&](float size) { return std::max(1, (int)std::lround((double)size / (double)cellSize)); };
+    const int ix = cells(width), iy = cells(height), iz = cells(depth);
+    g.nx = ix + 2 * bt;
+    g.ny = iy + (openTop ? bt : 2 * bt);
+    g.nz = iz + 2 * bt;
+    g.dx = cellSize;
+    g.interior = Vec3{(float)ix * cellSize, (float)iy * cellSize, (float)iz * cellSize};
+    return g;
+}
+
+int MACWater3D::viscositySweepCount(const Params& p, float alpha) {
+    // The rule before 2026-11-11: up to diffuseIters sweeps, fewer when the
+    // factor 6a / (1 + 6a) (which leaves out the weight omega) reaches 1e-6.
+    int sweeps = p.diffuseIters;
+    const float contraction = (6.0f * alpha) / (1.0f + 6.0f * alpha);
+    if (contraction > 0.0f && contraction < 1.0f) {
+        sweeps = std::min(sweeps, std::max(1, (int)std::ceil(-13.8f / std::log(contraction))));
+    }
+    if (!p.viscosityConverge || !(alpha > 0.0f)) return sweeps;
+    const int cap = std::max(p.diffuseIters, p.viscosityMaxIters);
+    const double a = (double)alpha;
+    const double omega = (double)std::clamp(p.diffuseOmega, 0.1f, 1.0f);   // as the kernels clamp it
+    const double relTol = std::max(1.0e-9, (double)p.viscosityRelTol);
+    const double absTol = std::max(1.0e-12, (double)p.viscosityAbsTol);
+    // Cheap upper bound first (no scan): every mode's initial error is at
+    // most 12a / (1 + 12a), every Jacobi factor at most gMax and every
+    // target at least absTol, so kUpper sweeps always suffice.  Water takes
+    // this exit (its old count is already enough), which keeps the scan's
+    // few hundred exp/log calls off every step.
+    {
+        const double e0Max = 12.0 * a / (1.0 + 12.0 * a);
+        if (e0Max <= absTol) return sweeps;
+        const double gMax = std::max(std::fabs(1.0 - omega / (1.0 + 6.0 * a)),
+                                     std::fabs(1.0 - omega * (1.0 + 12.0 * a) / (1.0 + 6.0 * a)));
+        if (gMax <= 0.0) return std::max(sweeps, 1);
+        if (gMax < 1.0) {
+            const double kUpper = std::ceil(std::log(absTol / e0Max) / std::log(gMax));
+            if (kUpper <= (double)sweeps) return std::min(cap, sweeps);
+        }
+    }
+    // Modes from the one whose viscous change is just absTol (smoother ones
+    // need no sweep) to the grid scale mu = 12, log-spaced.
+    const double muLow = std::max(1.0e-12, 0.5 * absTol / a);
+    int need = 0;
+    if (muLow < 12.0) {
+        const int samples = 256;
+        const double ratio = std::log(12.0 / muLow);
+        for (int s = 0; s <= samples; ++s) {
+            const double mu = muLow * std::exp(ratio * (double)s / (double)samples);
+            const double e0 = a * mu / (1.0 + a * mu);
+            const double target = std::max(relTol * e0, absTol);
+            if (e0 <= target) continue;
+            const double g = std::fabs(1.0 - omega * (1.0 + a * mu) / (1.0 + 6.0 * a));
+            if (!(g < 1.0)) return cap;
+            if (g <= 0.0) { need = std::max(need, 1); continue; }
+            const double k = std::ceil(std::log(target / e0) / std::log(g));
+            if (!(k < (double)cap)) return cap;
+            need = std::max(need, (int)k);
+        }
+    }
+    return std::min(cap, std::max(sweeps, need));
+}
+
+std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
+    std::ostringstream os;
+    os << std::setprecision(7);
+    const Params& p = params;
+    const int bt = effectiveBorderThickness();
+    const Vec3 tank = tankInterior();
+    const Vec3 origin = tankOrigin();
+    const double L = boxLengthScale();
+    const int liquidCount = liquidParticleCountNow();
+    const double liquidVolume = (double)liquidCount * particleVolume();
+    auto onOff = [](bool b) { return b ? "on" : "off"; };
+    os << "# Water 3D units record (MACWater3D::unitsRecord, 2026-11-11). SI units.\n"
+       << "# key = value unit  # note.  physics = a physical quantity; device = numerical device, not physics.\n";
+    if (ctx.caller && ctx.caller[0]) os << "caller = " << ctx.caller << "\n";
+    os << "backend = " << lastStats.backendName << "\n"
+       << "grid_cells = " << nx << " x " << ny << " x " << nz << "  # nx x ny x nz, solid borders included\n"
+       << "border_cells = " << bt << "  # solid cells on every side" << (p.openTop ? ", none on top (open top)" : "") << "\n"
+       << "cell_size = " << dx << " m  # " << 1000.0 * (double)dx << " mm\n"
+       << "box_size = " << boxSize() << " m  # longest grid side incl. borders\n"
+       << "grid_size = " << nx * dx << " x " << ny * dx << " x " << nz * dx << " m\n"
+       << "tank_interior = " << tank.x << " x " << tank.y << " x " << tank.z
+       << " m  # width x height x depth inside the walls; tank coordinates = grid coordinates - "
+       << origin.x << " m on every axis\n"
+       << "gravity = " << p.gravity << " m/s^2  # physics, along y\n"
+       << "viscosity = " << p.viscosity << " m^2/s  # physics, kinematic (water 1e-6)\n"
+       << "liquid_density = " << p.liquidDensity << " kg/m^3  # physics\n"
+       << "two_phase = " << onOff(p.twoPhase) << "\n"
+       << "air_density = " << p.airDensity << " kg/m^3  # physics" << (p.twoPhase ? "" : " (unused: single phase)") << "\n"
+       << "surface_tension = " << p.surfaceTension << " N/m  # physics" << (p.twoPhase ? "" : " (unused: single phase)") << "\n"
+       << "open_top = " << onOff(p.openTop) << "  # boundary: free surface + outflow on top when on\n"
+       << "free_slip_walls = " << onOff(p.freeSlipWalls) << "  # boundary of the advection/projection\n"
+       << "viscosity_wall_on_face = " << onOff(p.viscosityWallOnFace) << "  # no-slip wall of the viscosity solve on the cell face\n"
+       << "particles_per_cell = " << p.particlesPerCell << "  # device\n"
+       << "particle_volume = " << particleVolume() << " m^3  # dx^3 / particles_per_cell\n"
+       << "particle_mass = " << particleMass() << " kg\n"
+       << "liquid_particles = " << liquidCount << "\n"
+       << "liquid_volume = " << liquidVolume * 1000.0 << " L  # liquid particles x particle volume\n"
+       << "liquid_mass = " << liquidVolume * (double)p.liquidDensity << " kg\n"
+       << "pressure_field = p / liquid_density in m^2/s^2  # pressure in Pa = " << pressureToPascal()
+       << " x field" << (p.twoPhase ? "; sealed two-phase box: differences only (gauge)" : "") << "\n";
+    // Time step.
+    const float g = std::fabs(p.gravity);
+    const float gravityLimit = gravityTimeStep(dx, p.gravity, p.gravityStepLimit);
+    os << "time_step_rule = dt = min(cap, cfl dx / max speed, sqrt(gravity_step_limit dx / |g|)), not below the floor\n"
+       << "gravity_step_limit = " << p.gravityStepLimit << "  # device, cells (dt <= sqrt(C dx / g))\n";
+    if (std::isfinite(gravityLimit)) os << "dt_gravity_limit = " << gravityLimit << " s\n";
+    else os << "dt_gravity_limit = off\n";
+    if (ctx.dtCap > 0.0f) os << "dt_cap = " << ctx.dtCap << " s\n";
+    if (ctx.cfl > 0.0f) os << "cfl = " << ctx.cfl << " cells per step\n";
+    if (ctx.dtFloor > 0.0f) os << "dt_floor = " << ctx.dtFloor << " s  # device of the caller\n";
+    if (ctx.fixedDt > 0.0f) {
+        os << "dt_fixed = " << ctx.fixedDt << " s  # the caller steps with this fixed dt";
+        if (std::isfinite(gravityLimit) && ctx.fixedDt > gravityLimit) os << " (ABOVE the gravity limit)";
+        os << "\n";
+    }
+    os << "dt_last = " << dt << " s\n";
+    (void)g;
+    // Scaled constants.
+    os << "reference_box = " << p.referenceBoxSize << " m  # numerical constants with units are written for this box\n"
+       << "length_scale = " << L << "  # box / reference box (5 digits); times x sqrt, rates / sqrt\n"
+       << "density_projection = " << onOff(p.densityProjection) << "  # device (holds the particle density)\n"
+       << "density_relax_time = " << effectiveDensityRelaxTime() << " s  # device; as written " << p.densityRelaxTime << " s\n"
+       << "density_dead_band = " << p.densityDeadBand << "  # device, relative\n"
+       << "pressure_tol = " << effectivePressureTol() << " 1/s  # device, max divergence; as written " << p.pressureTol << "\n"
+       << "pressure_rel_tol = " << p.pressureMGRelativeTol << "  # device, relative residual\n"
+       << "pressure_max_iters = " << p.pressureMGVCycles << "  # device\n"
+       << "pressure_mg_keep_surface = " << onOff(p.pressureMGKeepSurface) << "  # device (CPU single-phase solve)\n"
+       << "pressure_flexible_cg = " << onOff(p.pressureFlexibleCG) << "  # device (CPU single-phase solve)\n"
+       << "viscosity_cg_abs_tol = " << effectiveViscosityTolerance() << " m/s  # device (CPU viscosity solve)\n";
+    {
+        const float alpha = (p.viscosity > 0.0f && dx > 0.0f) ? p.viscosity * dt / (dx * dx) : 0.0f;
+        os << "viscosity_alpha = " << alpha << "  # nu dt_last / dx^2\n"
+           << "viscosity_converge = " << onOff(p.viscosityConverge) << "  # device; rel_tol " << p.viscosityRelTol
+           << " of the viscous change per mode, abs_tol " << p.viscosityAbsTol << " of the velocity, cap "
+           << std::max(p.diffuseIters, p.viscosityMaxIters) << "\n"
+           << "viscosity_gpu_sweeps = " << (alpha > 1.0e-7f ? viscositySweepCount(p, alpha) : 0)
+           << "  # device, weighted Jacobi sweeps at dt_last (omega " << p.diffuseOmega << ")\n";
+    }
+    os << "use_apic = " << onOff(p.useAPIC) << "  # transfer scheme\n"
+       << "flip_blend = " << p.flipBlend << " kept per " << effectiveFlipBlendRefTime()
+       << " s  # device (PIC damping), used only without APIC; per step at dt_last " << flipBlendForStep(dt)
+       << (p.flipBlendRefTime > 0.0f ? "" : " (reference time 0: per step)") << "\n"
+       << "water_dissipation = " << p.waterDissipation << " kept per " << effectiveDissipationRefTime()
+       << " s  # device, deletes liquid; removal rate " << dissipationRate() << " 1/s\n"
+       << "vel_damping = " << p.velDamping << " 1/s  # device\n"
+       << "ghost_fluid_surface = " << onOff(p.ghostFluidSurface) << "  # sub-cell free surface in the pressure solve\n"
+       << "reseed_interval = " << p.reseedInterval << " steps  # device\n"
+       << "coincidence_guard = " << std::sqrt(effectiveCoincidenceDistSq()) << " m  # device (push-apart)\n"
+       << "diagnostic_speed = " << effectiveDiagnosticSpeed() << " m/s  # statistics only\n";
+    if (p.twoPhase) {
+        os << "two_phase_particle_radius = " << p.twoPhaseParticleRadius << " cells  # device (" << p.twoPhaseParticleRadius * dx << " m)\n"
+           << "two_phase_escape_radius = " << p.twoPhaseEscapeRadius << " cells  # device\n"
+           << "two_phase_carve_radius = " << p.twoPhaseCarveRadius << " cells  # device\n"
+           << "two_phase_volume_control = " << onOff(p.twoPhaseVolumeControl) << "  # device; ref dt "
+           << effectiveVolumeRefDt() << " s, gain " << p.twoPhaseVolumeGain << "\n"
+           << "two_phase_refill_clearance = " << p.twoPhaseRefillClearance << " cells  # device\n"
+           << "two_phase_air_max_speed = " << p.twoPhaseAirMaxSpeed << " m/s  # device (0 = off)\n"
+           << "two_phase_liquid_interface = " << onOff(p.twoPhaseLiquidInterface) << "\n"
+           << "two_phase_liquid_faces = " << onOff(p.twoPhaseLiquidFaces) << "\n"
+           << "two_phase_phase_coefficients = " << onOff(p.twoPhasePhaseCoefficients) << "\n"
+           << "two_phase_refill_liquid = " << onOff(p.twoPhaseRefillLiquid) << "\n"
+           << "two_phase_pocket_volume = " << onOff(p.twoPhasePocketVolume)
+           << "  # device: closed air pockets keep their volume (divergence source per pocket)\n"
+           << "two_phase_pocket_relax_time = " << effectivePocketRelaxTime() << " s  # device; as written "
+           << p.twoPhasePocketRelaxTime << " s, at least 2 dt (" << pocketRelaxTimeForStep(dt) << " s at dt_last)\n"
+           << "emitter_covered_inflow = " << onOff(p.emitterCoveredInflow)
+           << "  # numerical: a nozzle face's divergence source counts the part the opening covers (plan row 5)\n"
+           << "two_phase_pocket_min_cells = " << p.twoPhasePocketMinCells << " cells  # device, smallest pocket held ("
+           << (double)p.twoPhasePocketMinCells * (double)dx * (double)dx * (double)dx * 1.0e6 << " cm^3)\n";
+    }
+    os << emitterUnitsRecord();
+    os << solidUnitsRecord();
+    return os.str();
+}
+
 void MACWater3D::setParams(const Params& newParams) {
     MACWater3DBackend* oldBackend = activeBackend();
     const bool wasTwoPhase = params.twoPhase;
+    const bool wasPockets = params.twoPhasePocketVolume;
     params = newParams;
     diffusionStencilDirty = true;
+    emitterGeometryDirty = true;   // borders, open top, particles per cell
+    // The followed air pockets start over when the mode, the switch or the
+    // backend changes (Params::twoPhasePocketVolume).
+    if (wasTwoPhase != params.twoPhase || wasPockets != params.twoPhasePocketVolume || activeBackend() != oldBackend) {
+        resetAirPockets();
+    }
 
     // A backend change brings the device state home first; the air phase is
     // seeded or dropped with the two-phase toggle (the CUDA backend handles
@@ -610,10 +975,67 @@ void MACWater3D::syncHostParticles() {
     }
 }
 
+void MACWater3D::hostParticlesEdited() {
+    if (!isCudaEnabled()) return;
+    if (MACWater3DBackend* backend = activeBackend()) backend->particlesEdited(*this);
+}
+
 bool MACWater3D::blitVolumeToGL(unsigned int volumeTex, unsigned int solidTex, int bounds[6]) {
     if (!isCudaEnabled()) return false;
     MACWater3DBackend* backend = activeBackend();
     return backend != nullptr && backend->blitVolumeToGL(*this, volumeTex, solidTex, bounds);
+}
+
+float MACWater3D::particleDropRadius() const {
+    return dx * std::cbrt(3.0f / (4.0f * 3.14159265358979f * (float)std::max(1, params.particlesPerCell)));
+}
+
+int MACWater3D::sparseDisplayParticles(float iso, const float* eye, int cap, std::vector<float>& out) {
+    out.clear();
+    if (cap <= 0) return 0;
+    if (isCudaEnabled()) {
+        if (MACWater3DBackend* backend = activeBackend()) {
+            const int found = backend->sparseDisplayParticles(*this, iso, eye, cap, out);
+            if (found >= 0) return found;
+        }
+        syncHostAll();
+    }
+    if ((long long)water.size() != (long long)nx * ny * nz || nx < 2 || ny < 2 || nz < 2) return 0;
+    // the display raster at a point given in cells (cell centres at i + 0.5), trilinear
+    auto raster = [&](float cx, float cy, float cz) {
+        const float x = std::clamp(cx - 0.5f, 0.0f, (float)(nx - 1)), y = std::clamp(cy - 0.5f, 0.0f, (float)(ny - 1)), z = std::clamp(cz - 0.5f, 0.0f, (float)(nz - 1));
+        const int i0 = std::min((int)x, nx - 2), j0 = std::min((int)y, ny - 2), k0 = std::min((int)z, nz - 2);
+        const float tx = x - (float)i0, ty = y - (float)j0, tz = z - (float)k0;
+        auto at = [&](int i, int j, int k) { return water[(std::size_t)idxCell(i, j, k)]; };
+        const float a = at(i0, j0, k0) * (1.0f - tx) + at(i0 + 1, j0, k0) * tx, b = at(i0, j0 + 1, k0) * (1.0f - tx) + at(i0 + 1, j0 + 1, k0) * tx;
+        const float c = at(i0, j0, k0 + 1) * (1.0f - tx) + at(i0 + 1, j0, k0 + 1) * tx, d = at(i0, j0 + 1, k0 + 1) * (1.0f - tx) + at(i0 + 1, j0 + 1, k0 + 1) * tx;
+        return (a * (1.0f - ty) + b * ty) * (1.0f - tz) + (c * (1.0f - ty) + d * ty) * tz;
+    };
+    const float invDx = 1.0f / dx;
+    int found = 0;
+    for (const Particle& p : particles) {
+        if (p.age < 0.0f || p.phase == kPhaseAir) continue;
+        const float cx = p.x * invDx, cy = p.y * invDx, cz = p.z * invDx;
+        if (raster(cx, cy, cz) >= iso) continue;
+        bool hidden = false;
+        if (eye != nullptr) {
+            float ux = eye[0] * invDx - cx, uy = eye[1] * invDx - cy, uz = eye[2] * invDx - cz;
+            const float len = std::sqrt(ux * ux + uy * uy + uz * uz);
+            if (len > 1.0e-6f) {
+                ux /= len; uy /= len; uz /= len;
+                const int steps = (int)std::min(len, (float)(nx + ny + nz));
+                for (int s = 1; s <= steps && !hidden; ++s) {
+                    const float x = cx + ux * (float)s, y = cy + uy * (float)s, z = cz + uz * (float)s;
+                    if (x < 0.0f || y < 0.0f || z < 0.0f || x > (float)nx || y > (float)ny || z > (float)nz) break;
+                    hidden = raster(x, y, z) >= iso;
+                }
+            }
+        }
+        if (hidden) continue;
+        if (found < cap) { out.push_back(p.x); out.push_back(p.y); out.push_back(p.z); }
+        ++found;
+    }
+    return found;
 }
 
 void MACWater3D::syncHostDebugField(DebugField field) {
@@ -640,6 +1062,7 @@ void MACWater3D::setBackendPreference(BackendPreference newPreference) {
     MACWater3DBackend* oldBackend = activeBackend();
     backendPreference = newPreference;
     MACWater3DBackend* newBackend = activeBackend();
+    if (newBackend != oldBackend) resetAirPockets();   // the per-cell pocket codes live with the backend
     if (oldBackend != newBackend && oldBackend == cudaBackendImpl.get()) {
         oldBackend->syncHostAll(*this);
         clearCudaHostStateDirtyAll();
@@ -650,11 +1073,132 @@ void MACWater3D::setBackendPreference(BackendPreference newPreference) {
 }
 
 void MACWater3D::step() {
+    // Emitters (plan row 4): this step's boundary before the step, the
+    // particles of the step after it (Water3D/water3d_emitter.h).
+    const double t0 = emitterClock, t1 = emitterClock + (double)dt;
+    // SDF solids (plan row 5) first: the nozzle bodies are built around them.
+    if (sdfSolidsDirty) rebuildSdfSolids();
+    const bool emitting = !emitters.empty() || emitterGeometryDirty;
+    if (emitting) prepareEmittersForStep(t0, t1);
     if (MACWater3DBackend* backend = activeBackend()) {
         backend->step(*this);
     } else {
         stepCpu();
     }
+    if (!emitters.empty()) emitAfterStep(t0, t1);
+    emitterClock = t1;
+}
+
+// ---- Emitter API (plan row 4) ----
+int MACWater3D::addEmitter(const EmitterSpec& spec) {
+    EmitterRuntime e;
+    e.spec = spec;
+    e.specPeakSpeed = water3d_emitter::peakSpeedOf(spec);   // timeStepLimits before the geometry is built
+    emitters.push_back(e);
+    emitterGeometryDirty = true;
+    return (int)emitters.size() - 1;
+}
+
+bool MACWater3D::setEmitter(int index, const EmitterSpec& spec) {
+    if (index < 0 || index >= (int)emitters.size()) return false;
+    emitters[(std::size_t)index].spec = spec;
+    emitters[(std::size_t)index].specPeakSpeed = water3d_emitter::peakSpeedOf(spec);
+    emitterGeometryDirty = true;
+    return true;
+}
+
+void MACWater3D::removeEmitter(int index) {
+    if (index < 0 || index >= (int)emitters.size()) return;
+    emitters.erase(emitters.begin() + index);
+    emitterGeometryDirty = true;
+}
+
+void MACWater3D::clearEmitters() {
+    emitters.clear();
+    emitterGeometryDirty = true;
+}
+
+void MACWater3D::refreshEmitters() {
+    if (emitterGeometryDirty) rebuildEmitterGeometry();
+}
+
+double MACWater3D::emitterArea(const EmitterSpec& spec) { return water3d_emitter::area(spec); }
+double MACWater3D::emitterFlowRate(const EmitterSpec& spec) { return water3d_emitter::flowRate(spec); }
+
+double MACWater3D::emitterProfileValue(const EmitterSpec& spec, double a, double b) {
+    // The profile's mean is a 400 x 400 quadrature for the laminar rectangle:
+    // kept for the last opening asked about, so a caller sampling one
+    // profile in a loop pays it once.
+    thread_local water3d_emitter::Opening lastOpening;
+    thread_local double lastMean = -1.0;
+    const water3d_emitter::Opening o = water3d_emitter::openingOf(spec);
+    if (!(lastMean >= 0.0) || o.shape != lastOpening.shape || o.profile != lastOpening.profile ||
+        o.radius != lastOpening.radius || o.hw != lastOpening.hw || o.hh != lastOpening.hh) {
+        lastMean = water3d_emitter::profileMoments(o).mean;
+        lastOpening = o;
+    }
+    return (lastMean > 0.0) ? water3d_emitter::shapeValue(o, a, b) / lastMean : 0.0;
+}
+
+MACWater3D::EmitterReport MACWater3D::emitterReport(int index) const {
+    EmitterReport r;
+    if (index < 0 || index >= (int)emitters.size()) return r;
+    const EmitterRuntime& e = emitters[(std::size_t)index];
+    const water3d_emitter::Moments m = water3d_emitter::profileMoments(water3d_emitter::openingOf(e.spec));
+    r.valid = e.valid;
+    r.area = water3d_emitter::area(e.spec);
+    r.flowRate = water3d_emitter::flowRate(e.spec);
+    r.meanSpeed = (r.area > 0.0) ? r.flowRate / r.area : 0.0;
+    r.centreToMean = (m.mean > 0.0) ? 1.0 / m.mean : 1.0;
+    r.momentumFactor = (m.mean > 0.0) ? m.meanSq / (m.mean * m.mean) : 1.0;
+    r.hydraulicDiameter = water3d_emitter::hydraulicDiameter(e.spec);
+    r.faceFluxTotal = e.fluxTotal;
+    r.gridInflow = e.gridInflow;
+    r.gridInflowWholeFaces = e.gridInflowWholeFaces;
+    r.gridScale = e.gridScale;
+    r.openingOffset = e.openingOffset;
+    r.faces = (int)e.faces.size();
+    r.bodyCellCount = (int)e.bodyCells.size();
+    r.activeLastStep = e.activeLastStep;
+    r.particlesLastStep = e.particlesLastStep;
+    r.particlesTotal = e.particlesTotal;
+    r.requested = e.requested;
+    r.delivered = e.delivered;
+    r.blocked = e.blocked;
+    r.carry = e.owed * particleVolume();
+    r.momentumFluxLastStep = e.momentumFluxLastStep;
+    r.status = emitterStatusNow((std::size_t)index);
+    r.cellsAcross = (dx > 0.0f) ? water3d_emitter::narrowestSide(e.spec) / (double)dx : 0.0;
+    r.peakSpeed = r.meanSpeed * r.centreToMean;
+    r.speedLimit = e.speedLimit;
+    r.appliedMeanSpeed = e.appliedMeanSpeed;
+    r.appliedFlowRate = e.appliedFlowRate;
+    r.refused = e.refused;
+    r.bodyDisplaced = e.bodyDisplaced;
+    r.bodyRemoved = e.bodyRemoved;
+    return r;
+}
+
+const char* MACWater3D::emitterStatusName(EmitterStatus status) {
+    switch (status) {
+        case EmitterStatus::Ok:           return "ok";
+        case EmitterStatus::Off:          return "off";
+        case EmitterStatus::Inactive:     return "inactive";
+        case EmitterStatus::TooSmall:     return "too_small";
+        case EmitterStatus::NoFaces:      return "no_faces";
+        case EmitterStatus::SpeedLimited: return "speed_limited";
+    }
+    return "unknown";
+}
+
+const std::vector<uint8_t>& MACWater3D::deviceSolidMask() const {
+    const bool bodies = !solidEmitter.empty() && solidEmitter.size() == solidUser.size();
+    const bool sdf = !solidSdf.empty() && solidSdf.size() == solidUser.size();
+    if (!bodies && !sdf) return solidUser;
+    solidCombined.resize(solidUser.size());
+    for (std::size_t i = 0; i < solidUser.size(); ++i)
+        solidCombined[i] = (uint8_t)((solidUser[i] | (bodies ? solidEmitter[i] : 0) | (sdf ? solidSdf[i] : 0)) ? 1 : 0);
+    return solidCombined;
 }
 
 void MACWater3D::stepCpu() {
@@ -711,7 +1255,7 @@ void MACWater3D::stepCpu() {
     // Push-apart of the particles seeded last step (reseeding or the brush)
     // and of their neighbours; same placement as the CUDA backend.
     relaxParticles(params.reseedRelaxIters, params.reseedRelaxStrength);
-    if (audit) { energyAudit.relax += auditMark(); ++energyAudit.steps; }
+    if (audit) { const double d = auditMark(); energyAudit.relax += d; energyAudit.relaxLiquid += d; ++energyAudit.steps; }
     markStage(timings.setupMs);
 
     if (particles.empty()) {
@@ -792,12 +1336,13 @@ void MACWater3D::stepCpu() {
     markStage(timings.boundaryMs);
 
     gridToParticles();
+    if (audit) { const double d = auditMark(); energyAudit.dynamics += d; energyAudit.g2pLiquid += d; }
     markStage(timings.gridToParticlesMs);
 
-    advectParticles();
+    advectParticles();   // pushes particles out of SDF solids along their paths (as the CUDA pass)
     enforceParticleBounds();
     removeParticlesInSolids();
-    if (audit) energyAudit.dynamics += auditMark();
+    if (audit) { const double d = auditMark(); energyAudit.dynamics += d; energyAudit.advectLiquid += d; }
     markStage(timings.advectParticlesMs);
 
     // Interior reseeding every reseedInterval steps (same schedule as the
@@ -807,7 +1352,7 @@ void MACWater3D::stepCpu() {
     thinnedLastStep = 0;
     if (params.reseedInterval <= 1 || (stepCounter % std::max(1, params.reseedInterval)) == 0) {
         reseedParticles();
-        if (audit) energyAudit.reseedLiquid += auditMark();
+        if (audit) { const double d = auditMark(); energyAudit.reseedLiquid += d; energyAudit.reseedLiquidLiquid += d; }
     }
     applyDissipation();
     if (audit) energyAudit.dissipation += auditMark();
@@ -910,7 +1455,7 @@ void MACWater3D::stepCpuTwoPhase() {
         return delta;
     };
     relaxParticles(params.reseedRelaxIters, params.reseedRelaxStrength);
-    if (audit) { energyAudit.relax += auditMark(); ++energyAudit.steps; }
+    if (audit) { double l = 0.0; energyAudit.relax += auditMark(&l); energyAudit.relaxLiquid += l; ++energyAudit.steps; }
     // The air fills every cell without liquid the first time a scene runs
     // two-phase (scenes are usually seeded after setParams).
     buildParticleBins();
@@ -968,7 +1513,7 @@ void MACWater3D::stepCpuTwoPhase() {
 
     // 3. Bumping and escaped particles; the projection sees the carved level set.
     bumpParticles();
-    if (audit) energyAudit.bump += auditMark();
+    if (audit) { double l = 0.0; energyAudit.bump += auditMark(&l); energyAudit.bumpLiquid += l; }
     carveEscapedParticles();
     buildFaceFractions();
     markStage(timings.liquidMaskMs);
@@ -1010,11 +1555,12 @@ void MACWater3D::stepCpuTwoPhase() {
 
     // 7. Grid -> particle and advection through the own phase's field.
     gridToParticles();
+    if (audit) { double l = 0.0; energyAudit.dynamics += auditMark(&l); energyAudit.g2pLiquid += l; }
     markStage(timings.gridToParticlesMs);
-    advectParticles();
+    advectParticles();   // pushes particles out of SDF solids along their paths (as the CUDA pass)
     enforceParticleBounds();
     removeParticlesInSolids();
-    if (audit) energyAudit.dynamics += auditMark();
+    if (audit) { double l = 0.0; energyAudit.dynamics += auditMark(&l); energyAudit.advectLiquid += l; }
     markStage(timings.advectParticlesMs);
 
     // 8. Reseeding: liquid interior on the usual schedule, air every step.
@@ -1022,7 +1568,7 @@ void MACWater3D::stepCpuTwoPhase() {
     thinnedLastStep = 0;
     if (params.reseedInterval <= 1 || (stepCounter % std::max(1, params.reseedInterval)) == 0) {
         reseedParticles();
-        if (audit) energyAudit.reseedLiquid += auditMark();
+        if (audit) { double l = 0.0; energyAudit.reseedLiquid += auditMark(&l); energyAudit.reseedLiquidLiquid += l; }
     } else {
         buildReseedCounts();
     }
@@ -1097,6 +1643,9 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
     const int spawnPerCell = std::max(1, params.particlesPerCell);
     const int cellCount = nx * ny * nz;
     if ((int)relaxMask.size() != cellCount) relaxMask.assign((std::size_t)cellCount, (uint8_t)0);
+    // SDF solids: only the open space the centre sees, and a cut cell up to its open volume's share
+    const bool sdfBrush = sdfSolidsPresent && !solidPhiNode.empty() && !solidTest.brushThroughWalls;
+    const Vec3 brushRef = sdfBrush ? brushReference(center) : center;
 
     for (int k = minK; k <= maxK; ++k) {
         for (int j = minJ; j <= maxJ; ++j) {
@@ -1116,12 +1665,14 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
                 liquid[(std::size_t)id] = 1;
 
                 const int have = reseedCounts[(std::size_t)id];
-                if (have >= spawnPerCell) continue;
+                const int cellTarget = (sdfBrush && !cellOpenFrac.empty() && cellOpenFrac[(std::size_t)id] < 1.0f)
+                    ? (int)std::lround((float)spawnPerCell * cellOpenFrac[(std::size_t)id]) : spawnPerCell;
+                if (have >= cellTarget) continue;
 
                 const int canSpawn = (params.maxParticles > 0)
                     ? std::max(0, params.maxParticles - (int)particles.size())
                     : spawnPerCell;
-                const int spawnCount = std::min(spawnPerCell - have, canSpawn);
+                const int spawnCount = std::min(cellTarget - have, canSpawn);
 
                 for (int n = 0; n < spawnCount; ++n) {
                     uint32_t seed =
@@ -1130,6 +1681,7 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
                     p.x = (i + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                     p.y = (j + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                     p.z = (k + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
+                    if (sdfBrush && !brushSees(brushRef, p.x, p.y, p.z)) continue;
                     p.u = velocity.x;
                     p.v = velocity.y;
                     p.w = velocity.z;
@@ -1211,6 +1763,19 @@ void MACWater3D::addParticlesDirectCpu(const std::vector<Vec3>& positions,
 }
 
 void MACWater3D::setVoxelSolids(const std::vector<uint8_t>& mask) {
+    emitterGeometryDirty = true;   // the nozzle bodies and faces depend on the solids
+    {
+        // The liquid in cells that become solid moves out and cells left
+        // below the liquid are refilled (relocateForSolidChange) before the
+        // backend's own pass, which drops what has no free cell within two
+        // cells and piles the rest on cell centres at rest.
+        rebuildBorderSolids();
+        const std::vector<uint8_t> before = solid;
+        const int cellCount = std::max(1, nx * ny * nz);
+        solidUser.assign((std::size_t)cellCount, (uint8_t)0);
+        if ((int)mask.size() == cellCount) solidUser = mask;
+        liquidForSolidChange(before, std::vector<int>());
+    }
     if (MACWater3DBackend* backend = activeBackend()) {
         backend->setVoxelSolids(*this, mask);
     } else {

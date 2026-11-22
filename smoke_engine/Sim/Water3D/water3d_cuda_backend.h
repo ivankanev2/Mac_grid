@@ -29,6 +29,11 @@ void water3dCudaAddAirSourceSphere(MACWater3DCudaBackend* backend, MACWater3D& s
 void water3dCudaAddParticlesDirect(MACWater3DCudaBackend* backend, MACWater3D& sim,
                                    const std::vector<MACWater3D::Vec3>& positions,
                                    const std::vector<MACWater3D::Vec3>& velocities);
+// Emitter particles: ready records (phase, APIC matrix) appended as they are.
+void water3dCudaAddParticlesRaw(MACWater3DCudaBackend* backend, MACWater3D& sim,
+                                const std::vector<MACWater3D::Particle>& added, bool liquid);
+// Solid changes: the host particle set (edited after a download) replaces the device's.
+void water3dCudaReplaceParticles(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaStep(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostAll(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostVolume(MACWater3DCudaBackend* backend, MACWater3D& sim);
@@ -43,6 +48,10 @@ void water3dCudaDownloadHostDebugField(MACWater3DCudaBackend* backend, MACWater3
 // unavailable; the caller then uploads the host copy.
 bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend* backend, MACWater3D& sim,
                                unsigned int volumeTex, unsigned int solidTex, int bounds[6]);
+// Display only: MACWater3D::sparseDisplayParticles on the device (the liquid
+// particles the display raster does not show).  -1 when it cannot answer.
+int water3dCudaSparseParticles(MACWater3DCudaBackend* backend, MACWater3D& sim, float iso, const float* eye,
+                               int cap, std::vector<float>& out);
 #else
 inline MACWater3DCudaBackend* water3dCreateCudaBackend() { return nullptr; }
 inline void water3dDestroyCudaBackend(MACWater3DCudaBackend*) {}
@@ -60,6 +69,9 @@ inline void water3dCudaAddAirSourceSphere(MACWater3DCudaBackend*, MACWater3D&,
 inline void water3dCudaAddParticlesDirect(MACWater3DCudaBackend*, MACWater3D&,
                                           const std::vector<MACWater3D::Vec3>&,
                                           const std::vector<MACWater3D::Vec3>&) {}
+inline void water3dCudaAddParticlesRaw(MACWater3DCudaBackend*, MACWater3D&,
+                                       const std::vector<MACWater3D::Particle>&, bool) {}
+inline void water3dCudaReplaceParticles(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaStep(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostAll(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostVolume(MACWater3DCudaBackend*, MACWater3D&) {}
@@ -67,4 +79,5 @@ inline void water3dCudaDownloadHostParticles(MACWater3DCudaBackend*, MACWater3D&
 inline void water3dCudaDownloadHostDebugField(MACWater3DCudaBackend*, MACWater3D&,
                                               MACWater3D::DebugField) {}
 inline bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend*, MACWater3D&, unsigned int, unsigned int, int*) { return false; }
+inline int water3dCudaSparseParticles(MACWater3DCudaBackend*, MACWater3D&, float, const float*, int, std::vector<float>&) { return -1; }
 #endif

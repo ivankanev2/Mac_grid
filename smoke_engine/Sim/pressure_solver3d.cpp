@@ -405,13 +405,13 @@ void PressureSolver3D::rebuildOperator()
                             wNbr = wFace;
                             diagW += wFace;
                         } else if (!m_rho.empty()) {
-                            diagW += wFace / water3d_internal::ghostFluidTheta(m_rho[(std::size_t)id], m_rho[(std::size_t)nid]);
+                            diagW += wFace / water3d_internal::ghostFluidThetaFace(m_rho[(std::size_t)id], m_rho[(std::size_t)nid], wFace);
                         } else {
                             diagW += wFace;
                         }
                     } else if (outsideIsDirichlet) {
                         diagW += m_rho.empty() ? wFace
-                               : wFace / water3d_internal::ghostFluidTheta(m_rho[(std::size_t)id], 0.0f);
+                               : wFace / water3d_internal::ghostFluidThetaFace(m_rho[(std::size_t)id], 0.0f, wFace);
                     }
                 };
 
@@ -927,13 +927,13 @@ void PressureSolver3D::buildLevelStencil(MGLevel& L) const
                     }
                     diagW += wFace;
                 } else if (!L.rho.empty()) {
-                    diagW += wFace / water3d_internal::ghostFluidTheta(L.rho[(std::size_t)id], L.rho[(std::size_t)nid]);
+                    diagW += wFace / water3d_internal::ghostFluidThetaFace(L.rho[(std::size_t)id], L.rho[(std::size_t)nid], wFace);
                 } else {
                     diagW += wFace;
                 }
             } else if (outsideIsDirichlet) {
                 diagW += L.rho.empty() ? wFace
-                       : wFace / water3d_internal::ghostFluidTheta(L.rho[(std::size_t)id], 0.0f);
+                       : wFace / water3d_internal::ghostFluidThetaFace(L.rho[(std::size_t)id], 0.0f, wFace);
             }
         };
 
@@ -1301,6 +1301,7 @@ void PressureSolver3D::ensureMultigrid()
                 for (int I = 0; I < cnx; ++I) {
                     bool allSolid = true;
                     bool anyFluid = false;
+                    bool anyAir = false;      // a child that is neither solid nor fluid: free surface
                     bool anyInside = false;
 
                     for (int dk = 0; dk < 2; ++dk) {
@@ -1314,13 +1315,16 @@ void PressureSolver3D::ensureMultigrid()
                                 const int fid = idx(fi, fj, fk, F.nx, F.ny);
                                 if (!F.solid[(std::size_t)fid]) allSolid = false;
                                 if (F.fluid[(std::size_t)fid]) anyFluid = true;
+                                else if (!F.solid[(std::size_t)fid]) anyAir = true;
                             }
                         }
                     }
 
                     const int cid = idx(I, J, K, cnx, cny);
                     C.solid[(std::size_t)cid] = (anyInside && allSolid) ? (uint8_t)1 : (uint8_t)0;
-                    C.fluid[(std::size_t)cid] = (!C.solid[(std::size_t)cid] && anyFluid) ? (uint8_t)1 : (uint8_t)0;
+                    // setMGKeepSurface: a coarse cell with an air child stays air.
+                    const bool coarseFluid = anyFluid && !(mgKeepSurface && anyAir);
+                    C.fluid[(std::size_t)cid] = (!C.solid[(std::size_t)cid] && coarseFluid) ? (uint8_t)1 : (uint8_t)0;
                 }
             }
         }
@@ -1386,6 +1390,9 @@ void PressureSolver3D::ensureMultigrid()
         }
 
         buildLevelStencil(C);
+        // (setMGKeepSurface) A level without fluid cells ends the hierarchy:
+        // a thin layer of liquid is left to the smoother of the level above.
+        if (mgKeepSurface && C.fluidCells.empty()) break;
         mgLevels.push_back(std::move(C));
     }
 
@@ -1966,13 +1973,19 @@ void PressureSolver3D::solveMG(std::vector<float>& p,
         if (relTol > 0.0f && rInf <= relTol * rInf0) break;
 
         const float deltaOld = deltaNew;
+        if (mgFlexibleCG) m_zOld = m_z;
         deltaNew = applyPrecond(m_r, m_z, nullptr);
         if (!std::isfinite(deltaNew) || deltaNew <= 1.0e-30f) {
             fallbackPCG = true;
             break;
         }
 
-        const float beta = deltaNew / (deltaOld + 1.0e-30f);
+        float beta = deltaNew / (deltaOld + 1.0e-30f);
+        if (mgFlexibleCG) {
+            // beta = r1.(z1 - z0) / (r0.z0) (setFlexibleCG).
+            const float crossTerm = dotCompact(m_r, m_zOld);
+            beta = std::isfinite(crossTerm) ? std::max(0.0f, (deltaNew - crossTerm) / (deltaOld + 1.0e-30f)) : 0.0f;
+        }
         parallelForPressure3D(fluidCount, [&](int begin, int end) {
             for (int idxFluid = begin; idxFluid < end; ++idxFluid) {
                 dData[(std::size_t)idxFluid] = zData[(std::size_t)idxFluid] + beta * dData[(std::size_t)idxFluid];

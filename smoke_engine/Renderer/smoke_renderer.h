@@ -116,6 +116,13 @@ public:
                                      const WaterRenderSettings& water,
                                      const WaterVolumeExternal& external);
 
+    // SDF solids of the 3D water view (plan row 5, MACWater3D::solidNodePhi): the solids' signed
+    // distance in metres at the grid nodes ((nx+1)(ny+1)(nz+1), negative inside), drawn as a translucent
+    // surface; water inside it is hidden.  Uploaded when `version` or the grid changes; empty: none.
+    // border > 0: the tank's solid border in cells (and whether the top is open); the solid is drawn inside the tank only
+    void setWaterSolidSdf(const std::vector<float>& nodePhi, int nx, int ny, int nz, float dx, unsigned version,
+                          int border = 0, bool openTop = false);
+
     unsigned int smokeTex() const { return m_smokeTex; }
     unsigned int divTex()   const { return m_divTex; }
     unsigned int vortTex()  const { return m_vortTex; }
@@ -150,6 +157,16 @@ private:
         int locActiveMin = -1, locActiveMax = -1, locStep = -1, locIso = -1;
         int locSigmaScale = -1, locAlpha = -1, locMode = -1, locBgA = -1, locBgB = -1;
         int locVolume = -1, locSolid = -1;
+        // SDF solids (setWaterSolidSdf): node distances in cells, R16F, linear.
+        unsigned int sdfTex = 0;
+        bool hasSdf = false;
+        unsigned sdfVersion = 0;
+        int sdfNx = 0, sdfNy = 0, sdfNz = 0;
+        int sdfI0 = 0, sdfJ0 = 0, sdfK0 = 0, sdfI1 = -1, sdfJ1 = -1, sdfK1 = -1;   // cells the solids touch
+        int locSdf = -1, locHasSdf = -1;
+        int sdfBorder = 0;            // the tank's solid border in cells: SDF solids are drawn inside it only
+        bool sdfOpenTop = false;
+        int locSolidClipMin = -1, locSolidClipMax = -1;
     };
     GpuWaterState m_gpuWater;
 

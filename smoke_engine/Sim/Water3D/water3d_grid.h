@@ -15,9 +15,14 @@
 // position updates.  The CUDA backend mirrors every choice made here.
 // -----------------------------------------------------------------------------
 
+// Velocity sampling and the transfers do not weigh faces by their open
+// fraction (plan row 5): the velocity is a field defined up to and into the
+// solids (extrapolated, normal component removed); the fractions act in the
+// pressure solve only.  Kept as a function so every sampler reads alike.
 inline float water3dGridFaceOpenSample(const std::vector<float>& faceOpen, int idx) {
-    if (idx < 0 || (std::size_t)idx >= faceOpen.size()) return 1.0f;
-    return water3d_internal::faceOpenCoeff(faceOpen[(std::size_t)idx]);
+    (void)faceOpen;
+    (void)idx;
+    return 1.0f;
 }
 
 inline ChunkWorkerPool& water3dWorkerPool() { return sharedChunkWorkerPool(); }
@@ -297,6 +302,7 @@ inline void MACWater3D::buildLiquidMask(bool applyDilations) {
         if (solid[(std::size_t)id]) continue;
         liquid[(std::size_t)id] = (uint8_t)1;
     }
+    extendLiquidIntoCutCells();   // empty cut cells of SDF solids; single phase: empty cells enclosed by liquid
 
     if (!applyDilations) return;
 
@@ -344,7 +350,8 @@ inline void MACWater3D::rebuildDiffusionStencils() {
                             int yp,
                             int zm,
                             int zp,
-                            uint8_t neighborCount) {
+                            uint8_t neighborCount,
+                            uint8_t wallHalves) {
         set.face.push_back(face);
         set.xm.push_back(xm);
         set.xp.push_back(xp);
@@ -353,26 +360,54 @@ inline void MACWater3D::rebuildDiffusionStencils() {
         set.zm.push_back(zm);
         set.zp.push_back(zp);
         set.neighborCount.push_back(neighborCount);
+        set.wallHalves.push_back(wallHalves);
     };
 
     // A face is fixed (Dirichlet, velocity 0) when it touches a solid cell or
     // a closed domain wall.  Fixed faces still count towards the Laplacian
     // diagonal of their neighbours, which is the no-slip condition.
+    // Faces an SDF solid closes are walls too (plan row 5): the no-slip
+    // wall then sits on the closed face, first order like the voxel walls.
+    const bool sdf = sdfSolidsPresent;
+    auto sdfClosed = [&](const std::vector<float>& open, int id) {
+        return sdf && water3d_internal::faceOpenCoeff(open[(std::size_t)id]) <= 0.0f;
+    };
     auto isFixedU = [&](int i, int j, int k) {
         if (i == 0 || i == nx) return true;
-        return isSolidCell(i - 1, j, k) || isSolidCell(i, j, k);
+        return isSolidCell(i - 1, j, k) || isSolidCell(i, j, k) || sdfClosed(uFaceOpen, idxU(i, j, k));
     };
 
+    // At an open top the face j == ny is fixed when the cell below it is
+    // solid (it is the top of that solid, held at zero by enforceVBoundary),
+    // as in the CUDA kernel diffuseJacobiKernel; before 2026-11-11 the CPU
+    // left it free there, so the liquid next to a solid column that reaches
+    // the open top saw a free surface instead of the column's wall.
     auto isFixedV = [&](int i, int j, int k) {
         if (j == 0) return true;
-        if (j == ny) return !params.openTop;
-        return isSolidCell(i, j - 1, k) || isSolidCell(i, j, k);
+        if (j == ny) return !params.openTop || isSolidCell(i, ny - 1, k);
+        return isSolidCell(i, j - 1, k) || isSolidCell(i, j, k) || sdfClosed(vFaceOpen, idxV(i, j, k));
     };
 
     auto isFixedW = [&](int i, int j, int k) {
         if (k == 0 || k == nz) return true;
-        return isSolidCell(i, j, k - 1) || isSolidCell(i, j, k);
+        return isSolidCell(i, j, k - 1) || isSolidCell(i, j, k) || sdfClosed(wFaceOpen, idxW(i, j, k));
     };
+
+    // A fixed neighbour across a tangential direction (for u: in y or z) is a
+    // face of the wall the liquid slides along.  The wall itself lies on the
+    // cell face between the two samples, half a cell away, over the part of
+    // that face a solid cell covers: all of it when the neighbour lies
+    // between two solid cells, half of it when between one solid and one open
+    // cell.  wallHalves counts those halves; with Params::viscosityWallOnFace
+    // each adds half a neighbour to the diagonal (the mirror image of the
+    // sample in the wall), so a full wall weighs 2 instead of 1.
+    auto solidAt = [&](int i, int j, int k) -> uint8_t {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return (uint8_t)0;
+        return isSolidCell(i, j, k) ? (uint8_t)1 : (uint8_t)0;
+    };
+    auto wallHalvesU = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i - 1, j, k) + solidAt(i, j, k)); };
+    auto wallHalvesV = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i, j - 1, k) + solidAt(i, j, k)); };
+    auto wallHalvesW = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i, j, k - 1) + solidAt(i, j, k)); };
 
     const std::size_t uReserve = ((std::size_t)(nx + 1) * (std::size_t)ny * (std::size_t)nz) / 2u + 1u;
     uDiffusionStencil.face.reserve(uReserve);
@@ -383,19 +418,20 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     uDiffusionStencil.zm.reserve(uReserve);
     uDiffusionStencil.zp.reserve(uReserve);
     uDiffusionStencil.neighborCount.reserve(uReserve);
+    uDiffusionStencil.wallHalves.reserve(uReserve);
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i <= nx; ++i) {
                 if (isFixedU(i, j, k)) continue;
-                uint8_t count = 0;
+                uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
                 if (i > 0)      { ++count; if (!isFixedU(i - 1, j, k)) xm = idxU(i - 1, j, k); }
                 if (i < nx)     { ++count; if (!isFixedU(i + 1, j, k)) xp = idxU(i + 1, j, k); }
-                if (j > 0)      { ++count; if (!isFixedU(i, j - 1, k)) ym = idxU(i, j - 1, k); }
-                if (j + 1 < ny) { ++count; if (!isFixedU(i, j + 1, k)) yp = idxU(i, j + 1, k); }
-                if (k > 0)      { ++count; if (!isFixedU(i, j, k - 1)) zm = idxU(i, j, k - 1); }
-                if (k + 1 < nz) { ++count; if (!isFixedU(i, j, k + 1)) zp = idxU(i, j, k + 1); }
-                appendStencil(uDiffusionStencil, idxU(i, j, k), xm, xp, ym, yp, zm, zp, count);
+                if (j > 0)      { ++count; if (!isFixedU(i, j - 1, k)) ym = idxU(i, j - 1, k); else wall = (uint8_t)(wall + wallHalvesU(i, j - 1, k)); }
+                if (j + 1 < ny) { ++count; if (!isFixedU(i, j + 1, k)) yp = idxU(i, j + 1, k); else wall = (uint8_t)(wall + wallHalvesU(i, j + 1, k)); }
+                if (k > 0)      { ++count; if (!isFixedU(i, j, k - 1)) zm = idxU(i, j, k - 1); else wall = (uint8_t)(wall + wallHalvesU(i, j, k - 1)); }
+                if (k + 1 < nz) { ++count; if (!isFixedU(i, j, k + 1)) zp = idxU(i, j, k + 1); else wall = (uint8_t)(wall + wallHalvesU(i, j, k + 1)); }
+                appendStencil(uDiffusionStencil, idxU(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
             }
         }
     }
@@ -409,19 +445,20 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     vDiffusionStencil.zm.reserve(vReserve);
     vDiffusionStencil.zp.reserve(vReserve);
     vDiffusionStencil.neighborCount.reserve(vReserve);
+    vDiffusionStencil.wallHalves.reserve(vReserve);
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j <= ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 if (isFixedV(i, j, k)) continue;
-                uint8_t count = 0;
+                uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
-                if (i > 0)      { ++count; if (!isFixedV(i - 1, j, k)) xm = idxV(i - 1, j, k); }
-                if (i + 1 < nx) { ++count; if (!isFixedV(i + 1, j, k)) xp = idxV(i + 1, j, k); }
+                if (i > 0)      { ++count; if (!isFixedV(i - 1, j, k)) xm = idxV(i - 1, j, k); else wall = (uint8_t)(wall + wallHalvesV(i - 1, j, k)); }
+                if (i + 1 < nx) { ++count; if (!isFixedV(i + 1, j, k)) xp = idxV(i + 1, j, k); else wall = (uint8_t)(wall + wallHalvesV(i + 1, j, k)); }
                 if (j > 0)      { ++count; if (!isFixedV(i, j - 1, k)) ym = idxV(i, j - 1, k); }
                 if (j < ny)     { ++count; if (!isFixedV(i, j + 1, k)) yp = idxV(i, j + 1, k); }
-                if (k > 0)      { ++count; if (!isFixedV(i, j, k - 1)) zm = idxV(i, j, k - 1); }
-                if (k + 1 < nz) { ++count; if (!isFixedV(i, j, k + 1)) zp = idxV(i, j, k + 1); }
-                appendStencil(vDiffusionStencil, idxV(i, j, k), xm, xp, ym, yp, zm, zp, count);
+                if (k > 0)      { ++count; if (!isFixedV(i, j, k - 1)) zm = idxV(i, j, k - 1); else wall = (uint8_t)(wall + wallHalvesV(i, j, k - 1)); }
+                if (k + 1 < nz) { ++count; if (!isFixedV(i, j, k + 1)) zp = idxV(i, j, k + 1); else wall = (uint8_t)(wall + wallHalvesV(i, j, k + 1)); }
+                appendStencil(vDiffusionStencil, idxV(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
             }
         }
     }
@@ -435,19 +472,20 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     wDiffusionStencil.zm.reserve(wReserve);
     wDiffusionStencil.zp.reserve(wReserve);
     wDiffusionStencil.neighborCount.reserve(wReserve);
+    wDiffusionStencil.wallHalves.reserve(wReserve);
     for (int k = 0; k <= nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
                 if (isFixedW(i, j, k)) continue;
-                uint8_t count = 0;
+                uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
-                if (i > 0)      { ++count; if (!isFixedW(i - 1, j, k)) xm = idxW(i - 1, j, k); }
-                if (i + 1 < nx) { ++count; if (!isFixedW(i + 1, j, k)) xp = idxW(i + 1, j, k); }
-                if (j > 0)      { ++count; if (!isFixedW(i, j - 1, k)) ym = idxW(i, j - 1, k); }
-                if (j + 1 < ny) { ++count; if (!isFixedW(i, j + 1, k)) yp = idxW(i, j + 1, k); }
+                if (i > 0)      { ++count; if (!isFixedW(i - 1, j, k)) xm = idxW(i - 1, j, k); else wall = (uint8_t)(wall + wallHalvesW(i - 1, j, k)); }
+                if (i + 1 < nx) { ++count; if (!isFixedW(i + 1, j, k)) xp = idxW(i + 1, j, k); else wall = (uint8_t)(wall + wallHalvesW(i + 1, j, k)); }
+                if (j > 0)      { ++count; if (!isFixedW(i, j - 1, k)) ym = idxW(i, j - 1, k); else wall = (uint8_t)(wall + wallHalvesW(i, j - 1, k)); }
+                if (j + 1 < ny) { ++count; if (!isFixedW(i, j + 1, k)) yp = idxW(i, j + 1, k); else wall = (uint8_t)(wall + wallHalvesW(i, j + 1, k)); }
                 if (k > 0)      { ++count; if (!isFixedW(i, j, k - 1)) zm = idxW(i, j, k - 1); }
                 if (k < nz)     { ++count; if (!isFixedW(i, j, k + 1)) zp = idxW(i, j, k + 1); }
-                appendStencil(wDiffusionStencil, idxW(i, j, k), xm, xp, ym, yp, zm, zp, count);
+                appendStencil(wDiffusionStencil, idxW(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
             }
         }
     }
@@ -571,6 +609,24 @@ inline void MACWater3D::diffuseVelocityImplicit() {
     uTmp = u;
     vTmp = v;
     wTmp = w;
+    // An emitter's inflow face is a fixed neighbour of the face downstream
+    // of it with the inflow velocity, not zero: its Dirichlet value goes to
+    // the right-hand side (Water3D/water3d_emitter.h).
+    for (std::size_t n = 0; n < emitterBC.viscFace.size(); ++n) {
+        const int axis = emitterBC.viscAxis[n];
+        const int face = emitterBC.viscFace[n];
+        std::vector<float>& rhsField = (axis == 0) ? uTmp : (axis == 1 ? vTmp : wTmp);
+        const std::vector<uint8_t>& activeField = (axis == 0) ? viscosityActiveU : (axis == 1 ? viscosityActiveV : viscosityActiveW);
+        if (face < 0 || (std::size_t)face >= rhsField.size() || (std::size_t)face >= activeField.size()) continue;
+        if (activeField[(std::size_t)face]) rhsField[(std::size_t)face] += alphaInvDx2 * emitterBC.viscValue[n];
+    }
+
+    // Weight of half a cell face of wall next to a sample (see
+    // rebuildDiffusionStencils): with the wall on the cell face the sample's
+    // mirror image adds half a neighbour for each.
+    const float wallHalfWeight = params.viscosityWallOnFace ? 0.5f : 0.0f;
+    const float tolSpeed = effectiveViscosityTolerance();   // m/s
+    const float unitSpeed = boxTimeScale();                 // 1 m/s of the reference box
 
     // Jacobi-preconditioned CG on the active (liquid) faces of one component.
     auto solveComponent = [&](std::vector<float>& x,
@@ -601,7 +657,7 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             n = stencilSet.yp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
             n = stencilSet.zm[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
             n = stencilSet.zp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
-            return 1.0f + alphaInvDx2 * (float)std::max(0, count);
+            return 1.0f + alphaInvDx2 * ((float)std::max(0, count) + wallHalfWeight * (float)stencilSet.wallHalves[idx]);
         };
 
         auto applyA = [&](const std::vector<float>& in, std::vector<float>& out) {
@@ -657,8 +713,12 @@ inline void MACWater3D::diffuseVelocityImplicit() {
         }
         if (!anyActive) return;
 
-        const float absTol = std::max(1.0e-6f, 1.0e-6f * std::max(1.0f, bInf));
-        const float relTol = std::max(1.0e-6f, 1.0e-4f * std::max(rInf, 1.0e-6f));
+        // Stop at 1e-6 of the largest velocity or 1e-4 of the first residual,
+        // neither below an absolute floor: 1e-6 m/s (and a velocity scale of
+        // 1 m/s) in the reference box, scaled with the speeds of this box
+        // (Params::referenceBoxSize).
+        const float absTol = std::max(tolSpeed, 1.0e-6f * std::max(unitSpeed, bInf));
+        const float relTol = std::max(tolSpeed, 1.0e-4f * std::max(rInf, tolSpeed));
         if (rInf <= std::max(absTol, relTol)) {
             return;
         }
@@ -668,7 +728,12 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             return;
         }
 
-        const int maxIters = std::max(1, params.diffuseIters);
+        // Params::viscosityConverge: the tolerance above decides, up to
+        // viscosityMaxIters; off: at most diffuseIters (the rule before
+        // 2026-11-11, which capped large nu dt / dx^2).
+        const int maxIters = params.viscosityConverge
+            ? std::max({1, params.diffuseIters, params.viscosityMaxIters})
+            : std::max(1, params.diffuseIters);
         for (int it = 0; it < maxIters; ++it) {
             applyA(p, q);
             const float denom = dotActive(p, q);
@@ -787,6 +852,11 @@ inline void MACWater3D::extrapolateMacField(std::vector<float>& fu, std::vector<
     const bool openTop = params.openTop;
     const bool freeSlip = params.freeSlipWalls;
     auto isOpen = [&](int axis, int i, int j, int k) {
+        // faces an SDF solid closes are filled (then constrained), never held
+        if (sdfSolidsPresent) {
+            const int id = (axis == 0) ? idxU(i, j, k) : (axis == 1) ? idxV(i, j, k) : idxW(i, j, k);
+            if (sdfClosedFace(axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen, id)) return true;
+        }
         return !water3d_internal::faceHeldAtZero(water3d_internal::classifyFace(axis, i, j, k, nx, ny, nz, openTop, solidAt), freeSlip);
     };
 
@@ -888,11 +958,15 @@ inline void MACWater3D::extrapolateVelocity() {
         u, v, w, validU, validV, validW, validUNext, validVNext, validWNext,
         extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW,
         params.extrapolationIters,
-        [&](int axis, int i, int j, int k, int) {
+        [&](int axis, int i, int j, int k, int id) {
             int ai = i, aj = j, ak = k;
             if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+            // faces an SDF solid closes are filled by the extrapolation
+            if (sdfSolidsPresent && water3d_internal::faceOpenCoeff(
+                    (axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen)[(std::size_t)id]) <= 0.0f) return false;
             return liquidCellAt(ai, aj, ak) || liquidCellAt(i, j, k);
         });
+    constrainSolidFaces(u, v, w);
 
     applyBoundary();
 }
@@ -902,7 +976,7 @@ inline void MACWater3D::gridToParticles() {
     using water3d_internal::QuadraticStencil;
 
     const bool apic = params.useAPIC;
-    const float blend = apic ? 0.0f : water3d_internal::clamp01(params.flipBlend);
+    const float blend = apic ? 0.0f : flipBlendForStep(dt);   // Params::flipBlendRefTime
     const float picWeight = 1.0f - blend;
     const float invD = water3d_internal::apicInverseInertia(dx);
 

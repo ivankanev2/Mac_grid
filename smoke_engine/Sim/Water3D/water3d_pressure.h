@@ -102,6 +102,10 @@ inline void MACWater3D::projectLiquid() {
     // projected velocity then carries the divergence densityTarget instead of
     // zero, which moves crowded particles apart over the next advection.
     buildDensityTarget();
+    // Emitter inflow (Water3D/water3d_emitter.h): the cells in front of an
+    // opening receive the flux its faces prescribe (the divergence below sees
+    // those solid faces as zero).
+    if (!emitterBC.sourceCell.empty()) addEmitterSources(densityTarget);
     // Ghost-fluid free surface: liquid fraction per cell (empty when off).
     buildGhostFluidDensity();
     const bool ghost = !ghostRho.empty();
@@ -327,11 +331,13 @@ inline void MACWater3D::projectLiquid() {
             std::max(1, params.pressureMGCoarseIters),
             std::max(0.0f, params.pressureMGRelativeTol));
         pressurePoisson.setMGSmoother(true, water3d_internal::clampf(params.pressureMGOmega, 0.1f, 1.95f));
+        pressurePoisson.setMGKeepSurface(params.pressureMGKeepSurface);
+        pressurePoisson.setFlexibleCG(params.pressureFlexibleCG);
         pressurePoisson.solveMG(
             pressureRegion.pressure,
             pressureRegion.rhs,
             std::max(1, params.pressureMGVCycles),
-            std::max(0.0f, params.pressureTol),
+            effectivePressureTol(),   // 1/s, scaled with the box (Params::referenceBoxSize)
             dt);
         const int componentIters = pressurePoisson.lastIterations();
 
@@ -445,8 +451,8 @@ inline void MACWater3D::projectLiquid() {
                 const float pR = rightFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
                 float faceScale = scale;
                 if (ghost && leftFluid != rightFluid) {
-                    faceScale /= leftFluid ? water3d_internal::ghostFluidTheta(rhoAt(i - 1, j, k), rhoAt(i, j, k))
-                                           : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i - 1, j, k));
+                    faceScale /= leftFluid ? water3d_internal::ghostFluidThetaFace(rhoAt(i - 1, j, k), rhoAt(i, j, k), faceWU(i, j, k))
+                                           : water3d_internal::ghostFluidThetaFace(rhoAt(i, j, k), rhoAt(i - 1, j, k), faceWU(i, j, k));
                 }
                 u[(std::size_t)id] -= faceScale * (pR - pL);
             }
@@ -472,8 +478,8 @@ inline void MACWater3D::projectLiquid() {
                 const float pT = topFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
                 float faceScale = scale;
                 if (ghost && botFluid != topFluid) {
-                    faceScale /= botFluid ? water3d_internal::ghostFluidTheta(rhoAt(i, j - 1, k), rhoAt(i, j, k))
-                                          : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i, j - 1, k));
+                    faceScale /= botFluid ? water3d_internal::ghostFluidThetaFace(rhoAt(i, j - 1, k), rhoAt(i, j, k), faceWV(i, j, k))
+                                          : water3d_internal::ghostFluidThetaFace(rhoAt(i, j, k), rhoAt(i, j - 1, k), faceWV(i, j, k));
                 }
                 v[(std::size_t)id] -= faceScale * (pT - pB);
             }
@@ -499,8 +505,8 @@ inline void MACWater3D::projectLiquid() {
                 const float pFr = frontFluid ? pressure[(std::size_t)idxCell(i, j, k)] : 0.0f;
                 float faceScale = scale;
                 if (ghost && backFluid != frontFluid) {
-                    faceScale /= backFluid ? water3d_internal::ghostFluidTheta(rhoAt(i, j, k - 1), rhoAt(i, j, k))
-                                           : water3d_internal::ghostFluidTheta(rhoAt(i, j, k), rhoAt(i, j, k - 1));
+                    faceScale /= backFluid ? water3d_internal::ghostFluidThetaFace(rhoAt(i, j, k - 1), rhoAt(i, j, k), faceWW(i, j, k))
+                                           : water3d_internal::ghostFluidThetaFace(rhoAt(i, j, k), rhoAt(i, j, k - 1), faceWW(i, j, k));
                 }
                 w[(std::size_t)id] -= faceScale * (pFr - pBk);
             }
@@ -531,6 +537,12 @@ inline void MACWater3D::buildGhostFluidDensity() {
     }
     splatParticleMass(ghostRho);
     const float invPpc = 1.0f / (float)std::max(1, params.particlesPerCell);
+    if (!cellOpenFrac.empty()) {
+        // a cut cell holds particles in its open part only (plan row 5)
+        for (std::size_t id = 0; id < ghostRho.size(); ++id)
+            ghostRho[id] = water3d_internal::clamp01(ghostRho[id] * invPpc / std::max(0.05f, cellOpenFrac[id]));
+        return;
+    }
     for (float& value : ghostRho) value = water3d_internal::clamp01(value * invPpc);
 }
 
@@ -571,7 +583,8 @@ inline void MACWater3D::buildDensityTarget() {
                     liq = false;
                 }
                 densityNum[(std::size_t)id] = liq ? (float)reseedCounts[(std::size_t)id] * invPpc : 0.0f;
-                densityDen[(std::size_t)id] = liq ? 1.0f : 0.0f;
+                // a cut cell (SDF solid) can hold its open volume's share only
+                densityDen[(std::size_t)id] = liq ? cellOpenAt(id) : 0.0f;
             }
         }
     }
@@ -583,8 +596,23 @@ inline void MACWater3D::buildDensityTarget() {
     };
     blur3(densityNum);
     blur3(densityDen);
+    // SDF solids: the liquid's share of the open space around each cell
+    // (water3d_common.h, densityTargetDivergence: fullFraction)
+    const bool cutCells = !cellOpenFrac.empty();
+    if (cutCells) {
+        if ((int)densityOpenAll.size() != cellCount) densityOpenAll.resize((std::size_t)cellCount);
+        for (int id = 0; id < cellCount; ++id) densityOpenAll[(std::size_t)id] = solid[(std::size_t)id] ? 0.0f : cellOpenFrac[(std::size_t)id];
+        blur3(densityOpenAll);
+    }
+    auto fullAt = [&](int id) -> float {
+        const float den = densityDen[(std::size_t)id];
+        if (!cutCells) return den;
+        const float all = densityOpenAll[(std::size_t)id];
+        return (all > 1.0e-6f) ? std::min(1.0f, den / all) : 0.0f;
+    };
 
-    const float tau = std::max(params.densityRelaxTime, 4.0f * std::max(1.0e-8f, dt));
+    // Relaxation time scaled with the box (Params::referenceBoxSize).
+    const float tau = std::max(effectiveDensityRelaxTime(), 4.0f * std::max(1.0e-8f, dt));
     const float invTau = 1.0f / tau;
     const float deadBand = std::max(0.0f, params.densityDeadBand);
     const float maxErr = std::max(0.0f, params.densityMaxError);
@@ -600,7 +628,7 @@ inline void MACWater3D::buildDensityTarget() {
                 const int id = idxCell(i, j, k);
                 if (solid[(std::size_t)id] || !liquid[(std::size_t)id]) continue;
                 const float frac = densityDen[(std::size_t)id];
-                if (frac <= 0.999f) continue;
+                if (fullAt(id) <= 0.999f) continue;
                 meanSum += (double)(densityNum[(std::size_t)id] / frac - 1.0f);
                 ++meanCount;
             }
@@ -617,8 +645,14 @@ inline void MACWater3D::buildDensityTarget() {
                 const int id = idxCell(i, j, k);
                 if (solid[(std::size_t)id] || !liquid[(std::size_t)id]) continue;
                 float rawErr = 0.0f;
-                densityTarget[(std::size_t)id] = water3d_internal::densityTargetDivergence(
-                    densityNum[(std::size_t)id], densityDen[(std::size_t)id], surfaceRow,
+                // The solve's divergence of a cell is its face fluxes over the
+                // WHOLE cell's volume; the liquid of a cut cell fills its open
+                // part only, so a relative expansion rate D of that liquid is
+                // D x open volume there.  Without the factor a sliver cell
+                // (3 % open) pushed 30 times the volume it holds through its
+                // small faces (audit of 2026-11-19).
+                densityTarget[(std::size_t)id] = cellOpenAt(id) * water3d_internal::densityTargetDivergence(
+                    densityNum[(std::size_t)id], densityDen[(std::size_t)id], fullAt(id), surfaceRow,
                     deadBand, maxErr, invTau, meanErr, rawErr);
                 maxDensityError = std::max(maxDensityError, rawErr);
             }

@@ -214,16 +214,23 @@ inline void MACWater3D::advectParticles() {
         return minOpen;
     };
 
-    const bool anyPartialFaces = (nearWallFaceCheckNeeded());
+    // Legacy device for externally set face fractions (scales the velocity of
+    // particles near closed faces); SDF solids push particles out instead.
+    const bool anyPartialFaces = nearWallFaceCheckNeeded() && !sdfSolidsPresent;
     // Two-phase: air particles move through the air field.
     const bool twoPhaseFields = params.twoPhase && uA.size() == u.size();
 
     std::atomic<int> nearWall{0};
     std::atomic<int> insideWall{0};
+    // SDF solids (plan row 5): each particle is pushed out right after its
+    // move, back along its path (pushParticleOutOfSolid; the CUDA pass too).
+    const bool sdfPush = sdfSolidsPresent && !solidPhiNode.empty() && !solidTest.noPush;
+    std::atomic<int> sdfPushed{0};
 
     auto advectRange = [&](int begin, int end) {
         int localNear = 0;
         int localInside = 0;
+        int localPushed = 0;
         for (int pi = begin; pi < end; ++pi) {
             Particle& p = particles[(std::size_t)pi];
             const bool air = twoPhaseFields && p.phase == kPhaseAir;
@@ -240,9 +247,11 @@ inline void MACWater3D::advectParticles() {
             float u2, v2, w2;
             velAt(midX, midY, midZ, fu, fv, fw, u2, v2, w2);
 
+            const float start[3] = {p.x, p.y, p.z};
             p.x += dt * u2;
             p.y += dt * v2;
             p.z += dt * w2;
+            if (sdfPush && pushParticleOutOfSolid(p, solidTest.noPath ? nullptr : start)) ++localPushed;
 
             if (anyPartialFaces) {
                 const float minOpen = minFaceOpenAt(p.x, p.y, p.z);
@@ -266,6 +275,7 @@ inline void MACWater3D::advectParticles() {
         }
         nearWall.fetch_add(localNear, std::memory_order_relaxed);
         insideWall.fetch_add(localInside, std::memory_order_relaxed);
+        sdfPushed.fetch_add(localPushed, std::memory_order_relaxed);
     };
 
     const bool parallelParticles = (sharedChunkWorkerPool().maxWorkers() > 1) && (particles.size() >= 4096u);
@@ -277,6 +287,7 @@ inline void MACWater3D::advectParticles() {
 
     particlesNearWallCount = nearWall.load();
     particlesInsideWallCount = insideWall.load();
+    if (sdfPush) solidPushedLastStep = sdfPushed.load();
 }
 
 inline void MACWater3D::applyDissipation() {
@@ -284,7 +295,7 @@ inline void MACWater3D::applyDissipation() {
     if (diss >= 0.999999f) return;
 
     const std::size_t before = particles.size();
-    const float dtRef = 0.02f;
+    const float dtRef = effectiveDissipationRefTime();   // 20 ms in the reference box (Params::referenceBoxSize)
     const float keepProb = std::pow(diss, dt / std::max(1e-6f, dtRef));
 
     std::size_t write = 0;
@@ -333,10 +344,16 @@ inline void MACWater3D::buildReseedCounts() {
         reseedOccupied[(std::size_t)id] = (uint8_t)1;
     }
 
+    // A neighbour an SDF solid cuts closes the cell like a solid one: cut
+    // cells hold few particles and are often empty, and a whole cell beside
+    // one then never counted as interior, was never topped up and ran empty
+    // (the row of cells along a wall held the zero-pressure holes that were
+    // left after a pour, audit of 2026-11-19).
     auto closed = [&](int i, int j, int k) -> bool {
         if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return true;
         const int id = idxCell(i, j, k);
-        return solid[(std::size_t)id] != 0 || reseedOccupied[(std::size_t)id] != 0;
+        return solid[(std::size_t)id] != 0 || reseedOccupied[(std::size_t)id] != 0 ||
+               (!cellOpenFrac.empty() && cellOpenFrac[(std::size_t)id] < 1.0f);
     };
 
     for (int k = 0; k < nz; ++k) {
@@ -348,7 +365,10 @@ inline void MACWater3D::buildReseedCounts() {
                     closed(i - 1, j, k) && closed(i + 1, j, k) &&
                     closed(i, j - 1, k) && closed(i, j + 1, k) &&
                     closed(i, j, k - 1) && closed(i, j, k + 1);
-                reseedRegion[(std::size_t)id] = interior ? (uint8_t)1 : (uint8_t)0;
+                // Cells an SDF solid cuts are left alone (a spawn could land
+                // in the solid part, the bands assume a whole cell).
+                const bool cut = !cellOpenFrac.empty() && cellOpenFrac[(std::size_t)id] < 1.0f;
+                reseedRegion[(std::size_t)id] = (interior && !cut) ? (uint8_t)1 : (uint8_t)0;
             }
         }
     }
@@ -366,28 +386,43 @@ inline void MACWater3D::reseedParticles() {
 
     const int target = std::max(1, params.particlesPerCell);
     const int lowBand = water3d_internal::reseedLowBand(target);
-    const int hardCap = (params.maxParticles > 0) ? params.maxParticles : (int)particles.size() + cellCount * target;
-    const int genericBudget = std::max(0, std::min(hardCap - (int)particles.size(), std::max(4096, cellCount / 32)));
-    // Live liquid particles (the mass reference excludes the air phase).
-    int liveLiquid = 0;
-    for (int id = 0; id < cellCount; ++id) liveLiquid += reseedCounts[(std::size_t)id];
 
-    // Particles the spawn pass below could add (interior cells under the low
-    // band); thinning may delete that many on top of the excess so crowded
-    // and sparse interior cells are rebalanced at a constant particle count.
-    int spawnableDeficit = 0;
-    for (int id = 0; id < cellCount; ++id) {
-        if (!reseedRegion[(std::size_t)id] || solid[(std::size_t)id]) continue;
-        const int have = reseedCounts[(std::size_t)id];
-        if (have < lowBand) spawnableDeficit += target - have;
+    // The plan: one particle from an interior cell to each sparse interior
+    // face neighbour (water3d_common.h, reseedGiveMask).  Deleted and created
+    // particles are equal in number and one cell apart.
+    if ((int)reseedPlan.size() != cellCount) reseedPlan.assign((std::size_t)cellCount, (uint8_t)0);
+    else std::fill(reseedPlan.begin(), reseedPlan.end(), (uint8_t)0);
+    static const int kDir[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+    int moves = 0;
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int id = idxCell(i, j, k);
+                if (!reseedRegion[(std::size_t)id]) continue;
+                const int have = reseedCounts[(std::size_t)id];
+                if (have < target) continue;
+                auto neighbourId = [&](int d) -> int {
+                    const int ni = i + kDir[d][0], nj = j + kDir[d][1], nk = k + kDir[d][2];
+                    if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) return -1;
+                    return idxCell(ni, nj, nk);
+                };
+                const int mask = water3d_internal::reseedGiveMask(have, lowBand, target, [&](int d) -> int {
+                    const int nid = neighbourId(d);
+                    return (nid >= 0 && reseedRegion[(std::size_t)nid]) ? reseedCounts[(std::size_t)nid] : -1;
+                });
+                for (int d = 0; d < 6; ++d) {
+                    if (!((mask >> d) & 1)) continue;
+                    reseedPlan[(std::size_t)id] = (uint8_t)(reseedPlan[(std::size_t)id] + 1);
+                    reseedPlan[(std::size_t)neighbourId(d)] = (uint8_t)(reseedPlan[(std::size_t)neighbourId(d)] + 16);
+                    ++moves;
+                }
+            }
+        }
     }
-    const water3d_internal::ReseedPolicy policy =
-        water3d_internal::reseedThinPolicy(target, liveLiquid, desiredMass, spawnableDeficit, genericBudget);
-    const int highBand = policy.thinAbove;
+    if (moves == 0) return;
 
-    // Thinning: interior cells that have accumulated too many particles,
-    // never removing more than the budget above.  Liquid only.
-    if (policy.deleteBudget > 0) {
+    // The donors' particles (liquid only).
+    {
         int deleted = 0;
         std::size_t write = 0;
         for (std::size_t read = 0; read < particles.size(); ++read) {
@@ -396,8 +431,8 @@ inline void MACWater3D::reseedParticles() {
             const int j = water3d_internal::clampi((int)std::floor(p.y / dx), 0, ny - 1);
             const int k = water3d_internal::clampi((int)std::floor(p.z / dx), 0, nz - 1);
             const int id = idxCell(i, j, k);
-            if (p.phase != kPhaseAir && deleted < policy.deleteBudget &&
-                reseedRegion[(std::size_t)id] && reseedCounts[(std::size_t)id] > highBand) {
+            if (p.phase != kPhaseAir && (reseedPlan[(std::size_t)id] & 15) != 0) {
+                reseedPlan[(std::size_t)id] = (uint8_t)(reseedPlan[(std::size_t)id] - 1);
                 reseedCounts[(std::size_t)id]--;
                 ++deleted;
                 continue;
@@ -406,28 +441,20 @@ inline void MACWater3D::reseedParticles() {
         }
         particles.resize(write);
         thinnedLastStep = deleted;
-        liveLiquid -= deleted;
     }
 
-    const int maxNewPerStep = water3d_internal::reseedSpawnBudget(liveLiquid, desiredMass, genericBudget);
-    if (maxNewPerStep <= 0) return;
-
+    // The receivers' particles.
     if ((int)relaxMask.size() != cellCount) relaxMask.assign((std::size_t)cellCount, (uint8_t)0);
     int spawned = 0;
     std::vector<Particle> newParticles;
-    newParticles.reserve((std::size_t)std::min(maxNewPerStep, cellCount));
+    newParticles.reserve((std::size_t)moves);
 
-    for (int k = 0; k < nz && spawned < maxNewPerStep; ++k) {
-        for (int j = 0; j < ny && spawned < maxNewPerStep; ++j) {
-            for (int i = 0; i < nx && spawned < maxNewPerStep; ++i) {
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
                 const int id = idxCell(i, j, k);
-                if (!reseedRegion[(std::size_t)id] || solid[(std::size_t)id]) continue;
-
-                const int have = reseedCounts[(std::size_t)id];
-                if (have >= lowBand) continue;
-
-                int need = target - have;
-                while (need-- > 0 && spawned < maxNewPerStep) {
+                int need = reseedPlan[(std::size_t)id] >> 4;
+                while (need-- > 0) {
                     uint32_t seed = (uint32_t)(i + 92821U * j + 68917U * k + 131U * (spawned + 1) + 17U * stepCounter);
                     Particle p;
                     p.x = (i + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
@@ -530,6 +557,9 @@ inline void MACWater3D::relaxParticles(int iters, float strength) {
     const float ppcCbrt = std::cbrt((float)std::max(1, params.particlesPerCell));
     const float r = (0.35f * std::cbrt(2.0f) / ppcCbrt) * dx;
     const float r2 = r * r;
+    // Particles closer than 1e-6 m in the reference box (scaled with the box,
+    // Params::referenceBoxSize) have no direction to be pushed along.
+    const float coincident2 = effectiveCoincidenceDistSq();
 
     const int maxBt = std::max(1, (std::min({nx, ny, nz}) / 2) - 1);
     const int bt = water3d_internal::clampi(params.borderThickness, 1, maxBt);
@@ -571,7 +601,7 @@ inline void MACWater3D::relaxParticles(int iters, float strength) {
                                         const float ddy = pb.y - pa.y;
                                         const float ddz = pb.z - pa.z;
                                         const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-                                        if (d2 >= r2 || d2 < 1e-12f) continue;
+                                        if (d2 >= r2 || d2 < coincident2) continue;
                                         const float d = std::sqrt(d2);
                                         const float push = 0.5f * (r - d) * strength / d;
                                         moveX -= push * ddx;

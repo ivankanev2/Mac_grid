@@ -138,21 +138,27 @@ __global__ void tpCountLiquidKernel(const float4* pos, int count, int* countL,
 // liquid or air particle receives particlesPerCell air particles at rest on
 // the same jittered lattice as the CPU.  The first kernel counts the cells.
 // ---------------------------------------------------------------------------
-__global__ void tpSeedAirCountKernel(const int* countL, const int* countA, const uint8_t* solid, int cellCount, int* out) {
+__global__ void tpSeedAirCountKernel(const int* countL, const int* countA, const uint8_t* solid, int cellCount, int* out,
+                                     const float* cellOpen, const float* fu, const float* fv, const float* fw,
+                                     int nx, int ny, int nz) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int c = 0;
-    if (idx < cellCount && !solid[idx] && countL[idx] == 0 && countA[idx] == 0) c = 1;
+    if (idx < cellCount && !solid[idx] && countL[idx] == 0 && countA[idx] == 0 &&
+        !cutCellNextToLiquidDev(idx, countL, cellOpen, fu, fv, fw, nx, ny, nz)) c = 1;
     for (int o = 16; o > 0; o >>= 1) c += __shfl_down_sync(0xffffffffu, c, o);
     if ((threadIdx.x & 31) == 0 && c) atomicAdd(out, c);
 }
 
 __global__ void tpSeedAirKernel(DevParticles P, int base, int limit, int* spawnCounter,
                                 const int* countL, const int* countA, const uint8_t* solid,
-                                int nx, int ny, int nz, float dx, int ppc, int n1) {
+                                int nx, int ny, int nz, float dx, int ppc, int n1,
+                                const float* cellOpen, const float* fu, const float* fv, const float* fw,
+                                const float* solidPhi) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     if (solid[idx] || countL[idx] > 0 || countA[idx] > 0) return;
+    if (cutCellNextToLiquidDev(idx, countL, cellOpen, fu, fv, fw, nx, ny, nz)) return;
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
     const int slot0 = atomicAdd(spawnCounter, ppc);
@@ -174,6 +180,10 @@ __global__ void tpSeedAirKernel(DevParticles P, int base, int limit, int* spawnC
                 p.c20 = p.c21 = p.c22 = 0.0f;
                 p.phase = MACWater3D::kPhaseAir;
                 devStoreParticle(P, base + slot, p);
+                // SDF solids: a position inside the solid would be pushed out
+                // into a neighbouring (possibly liquid) cell: dead slot instead
+                if (solidPhi != nullptr && solidPhiDev(solidPhi, p.x, p.y, p.z, nx, ny, nz, dx, nullptr, nullptr, nullptr) < kSdfParticleGap * dx)
+                    devKill(P, base + slot);
                 ++made;
             }
 }
@@ -192,14 +202,16 @@ __global__ void tpKillAirKernel(DevParticles P, int count, int* deadCounter) {
 // every cell that holds liquid are dropped (MACWater3D::removeAirInLiquidCells:
 // liquid counts at the current positions, the new particles included).
 __global__ void tpKillAirInLiquidCellsKernel(DevParticles P, int count, const int* liquidCounts,
-                                             int* deadCounter, int nx, int ny, int nz, float dx) {
+                                             int* deadCounter, int nx, int ny, int nz, float dx,
+                                             const float* cellOpen, const float* fu, const float* fv, const float* fw) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     const float4 p = P.pos[idx];
     if (!devLive(p) || !devAir(p)) return;
     int i, j, k;
     cellOf(p.x, p.y, p.z, dx, nx, ny, nz, i, j, k);
-    if (liquidCounts[idxCell3D(i, j, k, nx, ny)] <= 0) return;
+    const int cell = idxCell3D(i, j, k, nx, ny);
+    if (liquidCounts[cell] <= 0 && !cutCellNextToLiquidDev(cell, liquidCounts, cellOpen, fu, fv, fw, nx, ny, nz)) return;
     devKill(P, idx);
     atomicAdd(deadCounter, 1);
 }
@@ -720,6 +732,42 @@ __global__ void tpFaceFractionsKernel(const float* phiProj, const uint8_t* solid
 }
 
 // Liquid mask and the cell types of the density projection kernels.
+// The cut-cell liquid rule on the level set (MACWater3D::extendLevelSetByLiquidRule):
+// the mask is the sign of the level set ...
+__global__ void tpPhiSignMaskKernel(const float* phi, const uint8_t* solid, uint8_t* liquid, int cellCount) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cellCount) return;
+    liquid[idx] = (!solid[idx] && phi[idx] < 0.0f) ? (uint8_t)1 : (uint8_t)0;
+}
+// ... and a cell the passes counted liquid takes the mean level set of the
+// liquid cells it is open to.
+__global__ void tpPhiFromLiquidRuleKernel(const float* phiIn, float* phiOut, const uint8_t* liquid, const uint8_t* solid,
+                                          const float* fu, const float* fv, const float* fw, int nx, int ny, int nz, float dx) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * ny * nz) return;
+    float value = phiIn[idx];
+    if (liquid[idx] && !solid[idx] && value >= 0.0f) {
+        int i, j, k;
+        decode3(idx, nx, ny, i, j, k);
+        float sum = 0.0f;
+        int count = 0;
+        auto take = [&](int ni, int nj, int nk, float open) {
+            if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) return;
+            if (open <= 0.0f) return;
+            const int nid = idxCell3D(ni, nj, nk, nx, ny);
+            if (solid[nid] || phiIn[nid] >= 0.0f) return;
+            sum += phiIn[nid];
+            ++count;
+        };
+        take(i - 1, j, k, faceWeightAt(fu, idxU3D(i, j, k, nx, ny))); take(i + 1, j, k, faceWeightAt(fu, idxU3D(i + 1, j, k, nx, ny)));
+        take(i, j - 1, k, faceWeightAt(fv, idxV3D(i, j, k, nx, ny))); take(i, j + 1, k, faceWeightAt(fv, idxV3D(i, j + 1, k, nx, ny)));
+        take(i, j, k - 1, faceWeightAt(fw, idxW3D(i, j, k, nx, ny))); take(i, j, k + 1, faceWeightAt(fw, idxW3D(i, j, k + 1, nx, ny)));
+        value = (count > 0) ? sum / (float)count : -0.25f * dx;   // water3d_solid::kLevelSetWetDepth
+        value = fminf(value, -1.0e-3f * dx);
+    }
+    phiOut[idx] = value;
+}
+
 __global__ void tpLiquidMaskKernel(const float* phiProj, const uint8_t* solid, uint8_t* liquid, uint8_t* type, int cellCount) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= cellCount) return;
@@ -737,7 +785,7 @@ __global__ void tpBumpKernel(float4* pos, int count,
                              const float* phi, const float* kappa, const float* gradX, const float* gradY, const float* gradZ,
                              const uint8_t* solid, uint8_t* escaped, int* escapedList, int* escapedCount, int* bumpedCount,
                              int nx, int ny, int nz, float dx, float rs, float re, bool bumping, int bt, bool openTop,
-                             bool liquidInterface) {
+                             bool liquidInterface, const float* solidPhi) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int bumped = 0;
     if (idx < count) {
@@ -778,13 +826,26 @@ __global__ void tpBumpKernel(float4* pos, int count,
                             const float minZ = (bt + 0.5f) * dx, maxZ = (nz - bt - 0.5f) * dx;
                             float move = s * target - d;
                             move = clampf3D(move, -maxMove, maxMove);
-                            const float x = clampf3D(p.x + move * gx / gl, minX, maxX);
-                            const float y = clampf3D(p.y + move * gy / gl, minY, maxY);
-                            const float z = clampf3D(p.z + move * gz / gl, minZ, maxZ);
-                            const int ci = clampi3D((int)floorf(x / dx), 0, nx - 1);
-                            const int cj = clampi3D((int)floorf(y / dx), 0, ny - 1);
-                            const int ck = clampi3D((int)floorf(z / dx), 0, nz - 1);
-                            if (!solid[idxCell3D(ci, cj, ck, nx, ny)]) {
+                            // SDF solids (solidPhi): the bumped point and the straight way to it stay
+                            // outside the solid, else half and a quarter of the move (MACWater3D::bumpParticles)
+                            for (int attempt = 0; attempt < (solidPhi != nullptr ? 3 : 1) && !bumped; ++attempt) {
+                                const float part = move * (attempt == 0 ? 1.0f : (attempt == 1 ? 0.5f : 0.25f));
+                                const float x = clampf3D(p.x + part * gx / gl, minX, maxX);
+                                const float y = clampf3D(p.y + part * gy / gl, minY, maxY);
+                                const float z = clampf3D(p.z + part * gz / gl, minZ, maxZ);
+                                const int ci = clampi3D((int)floorf(x / dx), 0, nx - 1);
+                                const int cj = clampi3D((int)floorf(y / dx), 0, ny - 1);
+                                const int ck = clampi3D((int)floorf(z / dx), 0, nz - 1);
+                                if (solid[idxCell3D(ci, cj, ck, nx, ny)]) continue;
+                                if (solidPhi != nullptr) {
+                                    bool clear = solidPhiDev(solidPhi, x, y, z, nx, ny, nz, dx, nullptr, nullptr, nullptr) >= kSdfParticleGap * dx;
+                                    for (int q = 1; q <= 3 && clear; ++q) {
+                                        const float t = 0.25f * (float)q;
+                                        clear = solidPhiDev(solidPhi, p.x + t * (x - p.x), p.y + t * (y - p.y), p.z + t * (z - p.z),
+                                                            nx, ny, nz, dx, nullptr, nullptr, nullptr) >= 0.0f;
+                                    }
+                                    if (!clear) continue;
+                                }
                                 pos[idx] = make_float4(x, y, z, p.w);
                                 bumped = 1;
                             }
@@ -859,7 +920,8 @@ __global__ void tpAirCopyInsideLiquidKernel(const float* u, const float* v, cons
 __global__ void tpSeedValidKernel(float* fu, float* fv, float* fw,
                                   uint8_t* validU, uint8_t* validV, uint8_t* validW,
                                   const uint8_t* held, const float* auxU, const float* auxV, const float* auxW,
-                                  const uint8_t* liquid, int mode, bool airField, int nx, int ny, int nz) {
+                                  const uint8_t* liquid, int mode, bool airField, int nx, int ny, int nz,
+                                  const float* sdfU, const float* sdfV, const float* sdfW) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = (nx + 1) * ny * nz + nx * (ny + 1) * nz + nx * ny * (nz + 1);
     if (idx >= total) return;
@@ -877,6 +939,9 @@ __global__ void tpSeedValidKernel(float* fu, float* fv, float* fw,
     if (mode == 0) ok = aux[local] > 1.0e-6f;
     else ok = airField ? (aux[local] < 1.0f) : (aux[local] > 0.0f);
     if (airField && !ok) ok = tpBothLiquidDev(axis, i, j, k, liquid, nx, ny, nz);
+    // SDF solids: after the projection the faces they close are extrapolated
+    const float* sw = (axis == 0) ? sdfU : (axis == 1) ? sdfV : sdfW;
+    if (mode == 1 && sw != nullptr && sw[local] <= 0.0f) ok = false;
     valid[local] = ok ? (uint8_t)1 : (uint8_t)0;
 }
 
@@ -927,10 +992,12 @@ __device__ inline float tpCellDivergenceDev(const TPFields& F, const uint8_t* so
 }
 
 // Largest |div - target| over the non-solid cells (target may be null; the
-// class sources are added when cellClass is given).
+// class sources are added when cellClass is given, a held pocket's source
+// instead of the air's when pocketCode is given).
 __global__ void tpMaxDivergenceKernel(TPFields F, const uint8_t* solid, const uint8_t* cellClass, const float* target,
                                       int nx, int ny, int nz, float invDx, bool openTop,
-                                      float liquidSrc, float airSrc, float* out) {
+                                      float liquidSrc, float airSrc, float* out,
+                                      const int* pocketCode, const float* pocketSrc) {
     __shared__ int sBits;
     if (threadIdx.x == 0) sBits = 0;
     __syncthreads();
@@ -941,7 +1008,10 @@ __global__ void tpMaxDivergenceKernel(TPFields F, const uint8_t* solid, const ui
         int i, j, k;
         decode3(idx, nx, ny, i, j, k);
         float tgt = (target != nullptr) ? target[idx] : 0.0f;
-        if (cellClass != nullptr) {
+        const int code = (pocketCode != nullptr) ? pocketCode[idx] : -1;
+        if (code >= 0) {
+            tgt += pocketSrc[code];
+        } else if (cellClass != nullptr) {
             if (cellClass[idx] == 1) tgt += liquidSrc;
             else if (cellClass[idx] == 2) tgt += airSrc;
         }
@@ -958,7 +1028,7 @@ __global__ void tpMaxDivergenceKernel(TPFields F, const uint8_t* solid, const ui
 // the level-set liquid volume and the sum of the density target over liquid
 // cells, in one pass.
 __global__ void tpCellClassKernel(const uint8_t* liquid, const uint8_t* solid, const float* phiProj, const float* densityTarget,
-                                  uint8_t* cellClass, int nx, int ny, int nz, float dx, TPScalars* out) {
+                                  uint8_t* cellClass, int nx, int ny, int nz, float dx, TPScalars* out, bool targetAllCells) {
     __shared__ double sVol[kThreads];
     __shared__ double sMom[kThreads];
     __shared__ double sTgt[kThreads];
@@ -976,7 +1046,9 @@ __global__ void tpCellClassKernel(const uint8_t* liquid, const uint8_t* solid, c
             act = 1;
             vol = (double)clamp013D(0.5f - phiProj[idx] / dx);
             const bool liq = liquid[idx] != 0;
-            if (liq && densityTarget != nullptr) tgt = (double)densityTarget[idx];
+            // With emitters every cell's target counts (an air nozzle's front
+            // cell need not be liquid): the free air of a sealed box balances it.
+            if ((liq || targetAllCells) && densityTarget != nullptr) tgt = (double)densityTarget[idx];
             int i, j, k;
             decode3(idx, nx, ny, i, j, k);
             mom = vol * ((double)j + 0.5);   // height of the cell centre in cells
@@ -1073,7 +1145,8 @@ __global__ void tpRhsKernel(TPFields F, const uint8_t* solid, const uint8_t* liq
                             const float* wU, const float* wV, const float* wW,
                             const float* phiProj, const float* kappa, float* rhs, float* pressure,
                             int nx, int ny, int nz, float invDx, float invDt, bool openTop,
-                            float liquidSrc, float airSrc, float sigma) {
+                            float liquidSrc, float airSrc, float sigma,
+                            const int* pocketCode, const float* pocketSrc) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
@@ -1083,7 +1156,11 @@ __global__ void tpRhsKernel(TPFields F, const uint8_t* solid, const uint8_t* liq
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
     float target = densityTarget[idx];
-    if (cellClass[idx] == 1) target += liquidSrc;
+    // A held pocket's air cells take its source instead of the free air's
+    // (Params::twoPhasePocketVolume).
+    const int code = (pocketCode != nullptr) ? pocketCode[idx] : -1;
+    if (code >= 0) target += pocketSrc[code];
+    else if (cellClass[idx] == 1) target += liquidSrc;
     else if (cellClass[idx] == 2) target += airSrc;
     float r = (target - tpCellDivergenceDev(F, solid, i, j, k, nx, ny, nz, invDx, openTop)) * invDt;
     if (sigma > 0.0f) {
@@ -2011,17 +2088,20 @@ namespace {
 // ---------------------------------------------------------------------------
 // Interior liquid cells: occupied by liquid and every face neighbour occupied,
 // solid or outside.
-__global__ void tpLiquidRegionKernel(const int* countL, const uint8_t* solid, uint8_t* region, int nx, int ny, int nz) {
+__global__ void tpLiquidRegionKernel(const int* countL, const uint8_t* solid, uint8_t* region, int nx, int ny, int nz,
+                                     const float* cellOpen) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     if (solid[idx] || countL[idx] <= 0) { region[idx] = 0; return; }
+    if (cellOpen != nullptr && cellOpen[idx] < 1.0f) { region[idx] = 0; return; }   // cut cells are not reseeded
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
     auto closed = [&](int ni, int nj, int nk) -> bool {
         if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) return true;
         const int nid = idxCell3D(ni, nj, nk, nx, ny);
-        return solid[nid] != 0 || countL[nid] > 0;
+        // a cut neighbour closes the cell like a solid one (MACWater3D::buildReseedCounts)
+        return solid[nid] != 0 || countL[nid] > 0 || (cellOpen != nullptr && cellOpen[nid] < 1.0f);
     };
     const bool interior =
         closed(i - 1, j, k) && closed(i + 1, j, k) &&
@@ -2030,29 +2110,17 @@ __global__ void tpLiquidRegionKernel(const int* countL, const uint8_t* solid, ui
     region[idx] = interior ? 1 : 0;
 }
 
-// Thinning of crowded interior liquid cells, decided per cell before the
-// sort: killL receives how many of the cell's liquid particles above highBand
-// are dropped (at most deleteBudget in total) and the cell's liquid count is
-// reduced accordingly; the sort drops the ranks [highBand, highBand + killL)
-// and closes the gap (binScatterKernel).  Every cell receives a value.
-__global__ void tpThinLiquidCellsKernel(int* countL, const uint8_t* region, int cellCount, int* killL,
-                                        int* deadCounter, int* deleteCounter, int deleteBudget, int highBand) {
+// The donors of the reseeding plan (reseedPlanKernel), decided per cell before
+// the sort: killL receives how many of the cell's liquid particles are dropped
+// and the cell's liquid count is reduced accordingly; the sort drops the
+// ranks [0, killL) and closes the gap (binScatterKernel, window at rank 0).
+// Every cell receives a value.
+__global__ void tpThinPlanKernel(int* countL, const int* plan, int cellCount, int* killL) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= cellCount) return;
-    int allowed = 0;
-    if (region[idx]) {
-        const int count = countL[idx];
-        if (count > highBand) {
-            const int excess = count - highBand;
-            const int slot = atomicAdd(deleteCounter, excess);
-            allowed = min(excess, max(0, deleteBudget - slot));
-            if (allowed > 0) {
-                countL[idx] = count - allowed;
-                atomicAdd(deadCounter, allowed);
-            }
-        }
-    }
-    killL[idx] = allowed;
+    const int give = min(plan[idx] & 15, countL[idx]);
+    if (give > 0) countL[idx] -= give;
+    killL[idx] = give;
 }
 
 // Air cells above twice the target lose the excess (no budget), likewise
@@ -2098,11 +2166,13 @@ __global__ void tpAirRefillKernel(DevParticles P, int base, int limit, int* spaw
                                   const float* fu, const float* fv, const float* fw, uint8_t* relaxMask,
                                   int nx, int ny, int nz, float dx, int target, int lowBand, float rs, int stepCounter,
                                   int* airSpawned, int* liquidSpawned, int* outCell, int* outRank, bool refillLiquid,
-                                  float refillClearance) {
+                                  float refillClearance, const float* cellOpen, const float* cu, const float* cv, const float* cw,
+                                  const float* solidPhi) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     if (solid[idx] || countL[idx] > 0) return;
+    if (cutCellNextToLiquidDev(idx, countL, cellOpen, cu, cv, cw, nx, ny, nz)) return;   // SDF solids
     const int haveAir = countA[idx];
     if (haveAir >= lowBand) return;
     int i, j, k;
@@ -2118,6 +2188,8 @@ __global__ void tpAirRefillKernel(DevParticles P, int base, int limit, int* spaw
             p.x = (i + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
             p.y = (j + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
             p.z = (k + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
+            // SDF solids: never inside the solid (the push-out could carry it into the liquid)
+            if (solidPhi != nullptr && solidPhiDev(solidPhi, p.x, p.y, p.z, nx, ny, nz, dx, nullptr, nullptr, nullptr) < kSdfParticleGap * dx) continue;
             const float ph = sampleCellCenteredDev(phi, p.x, p.y, p.z, dx, nx, ny, nz);
             if (fabsf(ph) < rs) continue;
             // Liquid is conserved particle by particle unless the paper's rule
@@ -2156,6 +2228,335 @@ __global__ void tpAirRefillKernel(DevParticles P, int base, int limit, int* spaw
 namespace {
 
 // ---------------------------------------------------------------------------
+// Closed air pockets (Params::twoPhasePocketVolume; the algorithm and the
+// bookkeeping are in water3d_pockets.h, the CPU labelling is
+// MACWater3D::labelAirPocketsCpu).  The air regions of phiProj are labelled
+// by a union-find over the cells (tpPocketRep / tpPocketHook: every region
+// ends with its smallest cell index as root, the same partition as the CPU's
+// flood fill).  Per root: air cells, volume and flags (open, holds a
+// cell of a last-step pocket); the regions the bookkeeping needs (closed ones
+// of at least kRecordCells, and any that holds a last-step pocket's cell) are
+// listed, the (region, old pocket) links go into a small hash set, and one
+// copy brings both to the host, which runs water3d_pockets::advance and sends
+// back the code of every listed region and the pockets' sources.
+// ---------------------------------------------------------------------------
+constexpr int kPocketMaxRegions = 4096;
+constexpr int kPocketLinkSlots = 4096;      // power of two
+constexpr int kPocketMaxInjections = 64;
+struct TPPocketHeader { int count; int overflow; int linkOverflow; int pad; };
+struct TPPocketRegion { double volume; int cells; int flags; int class2; int pad; };
+constexpr std::size_t kPocketDownRegions = sizeof(TPPocketHeader);
+constexpr std::size_t kPocketDownLinks = kPocketDownRegions + sizeof(TPPocketRegion) * kPocketMaxRegions;
+constexpr std::size_t kPocketDownInjections = kPocketDownLinks + sizeof(unsigned long long) * kPocketLinkSlots;
+constexpr std::size_t kPocketDownBytes = kPocketDownInjections + sizeof(int) * kPocketMaxInjections;
+constexpr std::size_t kPocketUpCodes = 0;
+constexpr std::size_t kPocketUpSources = sizeof(int) * kPocketMaxRegions;
+constexpr std::size_t kPocketUpInjections = kPocketUpSources + sizeof(float) * kPocketMaxRegions;
+constexpr std::size_t kPocketUpBytes = kPocketUpInjections + sizeof(int) * kPocketMaxInjections;
+constexpr unsigned long long kPocketEmptyKey = ~0ull;
+
+__device__ inline int tpPocketOfCodeDev(int code) { return code >= 0 ? code : (code <= -2 ? -2 - code : -1); }
+
+// Union-find after Jaiganesh and Burtscher 2018 (ECL-CC).  A parent always
+// has a smaller index than its child, so a cell is a root when its parent is
+// not smaller.  The representative walk re-points every cell it passes to its
+// grandparent (an ancestor, so concurrent hooks stay valid), which keeps the
+// trees of the large atmosphere region shallow.
+__device__ inline int tpPocketRep(int* label, int v) {
+    volatile int* L = label;
+    int curr = L[v];
+    if (curr != v) {
+        int prev = v, next;
+        while (curr > (next = L[curr])) {
+            L[prev] = next;
+            prev = curr;
+            curr = next;
+        }
+    }
+    return curr;
+}
+
+// Joins the regions of a and b: the larger root is hooked under the smaller
+// by a compare-and-swap that only succeeds while it is still a root; when
+// another thread hooked it first the walk goes on from its new parent.
+__device__ inline void tpPocketHook(int* label, int a, int b) {
+    int ra = tpPocketRep(label, a), rb = tpPocketRep(label, b);
+    while (ra != rb) {
+        if (ra < rb) { const int t = ra; ra = rb; rb = t; }
+        const int ret = atomicCAS(label + ra, ra, rb);
+        if (ret == ra) return;
+        ra = ret;
+    }
+}
+
+__device__ inline bool tpPocketAirDev(const float* phiProj, const uint8_t* solid, int id) {
+    return !solid[id] && phiProj[id] > 0.0f;
+}
+
+// Air cells (non-solid, phiProj > 0) start under their -x, -y or -z air
+// neighbour (the first one through an open face), or as their own root; their
+// per-root sums are cleared (only an air cell's slot can belong to a root).
+__global__ void tpPocketInitKernel(const float* phiProj, const uint8_t* solid, const float* fu, const float* fv, const float* fw,
+                                   int* label, int* rootCells, double* rootVolume, int* rootFlags, int* rootClass2,
+                                   int nx, int ny, int nz) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = nx * ny * nz;
+    if (idx >= n) return;
+    if (!tpPocketAirDev(phiProj, solid, idx)) { label[idx] = -1; return; }
+    int i, j, k;
+    decode3(idx, nx, ny, i, j, k);
+    int parent = idx;
+    if (i > 0 && tpPocketAirDev(phiProj, solid, idx - 1) && faceWeightAt(fu, idxU3D(i, j, k, nx, ny)) > 0.0f) parent = idx - 1;
+    else if (j > 0 && tpPocketAirDev(phiProj, solid, idx - nx) && faceWeightAt(fv, idxV3D(i, j, k, nx, ny)) > 0.0f) parent = idx - nx;
+    else if (k > 0 && tpPocketAirDev(phiProj, solid, idx - nx * ny) && faceWeightAt(fw, idxW3D(i, j, k, nx, ny)) > 0.0f) parent = idx - nx * ny;
+    label[idx] = parent;
+    rootCells[idx] = 0;
+    rootVolume[idx] = 0.0;
+    rootFlags[idx] = 0;
+    rootClass2[idx] = 0;
+}
+
+// Each air cell joins its -x, -y, -z air neighbours through faces that are not
+// closed; the first of them is its parent since the init and needs no hook.
+__global__ void tpPocketUniteKernel(int* label, const float* fu, const float* fv, const float* fw, int nx, int ny, int nz) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = nx * ny * nz;
+    if (idx >= n || label[idx] < 0) return;
+    int i, j, k;
+    decode3(idx, nx, ny, i, j, k);
+    const bool lx = i > 0 && label[idx - 1] >= 0 && faceWeightAt(fu, idxU3D(i, j, k, nx, ny)) > 0.0f;
+    const bool ly = j > 0 && label[idx - nx] >= 0 && faceWeightAt(fv, idxV3D(i, j, k, nx, ny)) > 0.0f;
+    const bool lz = k > 0 && label[idx - nx * ny] >= 0 && faceWeightAt(fw, idxW3D(i, j, k, nx, ny)) > 0.0f;
+    if (ly && lx) tpPocketHook(label, idx, idx - nx);
+    if (lz && (lx || ly)) tpPocketHook(label, idx, idx - nx * ny);
+}
+
+// Every air cell points at its region's root (the region's smallest cell index).
+__global__ void tpPocketCompressKernel(int* label, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n || label[idx] < 0) return;
+    label[idx] = tpPocketRep(label, idx);
+}
+
+// Per root: air cells, air volume (cells), all-air cells (no liquid face
+// neighbour: the projection's class 2, so the host can count the free ones),
+// flags 1 (a cell in the tank's top row: open) and 2 (a cell of a last-step
+// pocket).  The cells of one region in a block (the bulk of the atmosphere or
+// of a pocket) are summed in shared memory and added once; the others cell by
+// cell.
+__global__ void tpPocketAccumulateKernel(const int* label, const float* phiProj, const uint8_t* solid, const int* codePrev, int linkPrev,
+                                         int* rootCells, double* rootVolume, int* rootFlags, int* rootClass2,
+                                         int nx, int ny, int nz, int jOpen, float invDx) {
+    __shared__ int sRoot, sCells, sFlags, sClass2;
+    __shared__ float sVol;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = nx * ny * nz;
+    int root = -1, flags = 0, class2 = 0;
+    float frac = 0.0f;
+    if (idx < n) {
+        root = label[idx];
+        if (root >= 0) {
+            frac = clamp013D(0.5f + phiProj[idx] * invDx);
+            int i, j, k;
+            decode3(idx, nx, ny, i, j, k);
+            if (j == jOpen) flags |= 1;
+            if (linkPrev && tpPocketOfCodeDev(codePrev[idx]) >= 0) flags |= 2;
+            auto liquidAt = [&](int a, int bb, int c) -> bool {
+                if (a < 0 || bb < 0 || c < 0 || a >= nx || bb >= ny || c >= nz) return false;
+                const int nid = idxCell3D(a, bb, c, nx, ny);
+                return !solid[nid] && phiProj[nid] < 0.0f;
+            };
+            class2 = (liquidAt(i - 1, j, k) || liquidAt(i + 1, j, k) || liquidAt(i, j - 1, k) ||
+                      liquidAt(i, j + 1, k) || liquidAt(i, j, k - 1) || liquidAt(i, j, k + 1)) ? 0 : 1;
+        }
+    }
+    if (threadIdx.x == 0) { sRoot = -1; sCells = 0; sFlags = 0; sClass2 = 0; sVol = 0.0f; }
+    __syncthreads();
+    if (root >= 0 && sRoot < 0) atomicCAS(&sRoot, -1, root);
+    __syncthreads();
+    const int blockRoot = sRoot;
+    const bool shared = (root >= 0 && root == blockRoot);
+    float f = shared ? frac : 0.0f;
+    int c = shared ? 1 : 0, fl = shared ? flags : 0, c2 = shared ? class2 : 0;
+    for (int o = 16; o > 0; o >>= 1) {
+        f += __shfl_down_sync(0xffffffffu, f, o);
+        c += __shfl_down_sync(0xffffffffu, c, o);
+        c2 += __shfl_down_sync(0xffffffffu, c2, o);
+        fl |= __shfl_down_sync(0xffffffffu, fl, o);
+    }
+    if ((threadIdx.x & 31) == 0 && c > 0) {
+        atomicAdd(&sVol, f);
+        atomicAdd(&sCells, c);
+        if (c2) atomicAdd(&sClass2, c2);
+        if (fl) atomicOr(&sFlags, fl);
+    }
+    if (root >= 0 && !shared) {
+        atomicAdd(rootVolume + root, (double)frac);
+        atomicAdd(rootCells + root, 1);
+        if (class2) atomicAdd(rootClass2 + root, 1);
+        if (flags) atomicOr(rootFlags + root, flags);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && sCells > 0) {
+        atomicAdd(rootVolume + blockRoot, (double)sVol);
+        atomicAdd(rootCells + blockRoot, sCells);
+        if (sClass2) atomicAdd(rootClass2 + blockRoot, sClass2);
+        if (sFlags) atomicOr(rootFlags + blockRoot, sFlags);
+    }
+}
+
+// Liquid cells that still hold air (-dx/2 < phiProj <= 0) give their air
+// fraction to the first closed region next to them (-x, +x, -y, +y, -z, +z),
+// as the CPU and the benchmark's probe.
+__global__ void tpPocketPartialKernel(const int* label, const float* phiProj, const uint8_t* solid, const int* rootFlags,
+                                      double* rootVolume, int nx, int ny, int nz, float invDx) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = nx * ny * nz;
+    if (idx >= n || label[idx] >= 0 || solid[idx]) return;
+    const float f = 0.5f + phiProj[idx] * invDx;
+    if (!(f > 0.0f)) return;
+    int i, j, k;
+    decode3(idx, nx, ny, i, j, k);
+    const int di[6] = {-1, 1, 0, 0, 0, 0}, dj[6] = {0, 0, -1, 1, 0, 0}, dk[6] = {0, 0, 0, 0, -1, 1};
+    for (int q = 0; q < 6; ++q) {
+        const int a = i + di[q], bb = j + dj[q], c = k + dk[q];
+        if (a < 0 || bb < 0 || c < 0 || a >= nx || bb >= ny || c >= nz) continue;
+        const int r = label[idxCell3D(a, bb, c, nx, ny)];
+        if (r >= 0 && !(rootFlags[r] & 1)) {
+            atomicAdd(rootVolume + r, (double)clamp013D(f));
+            return;
+        }
+    }
+}
+
+// The regions the bookkeeping needs, listed in arrival order.
+__global__ void tpPocketReportKernel(const int* label, const int* rootCells, const double* rootVolume, const int* rootFlags,
+                                     const int* rootClass2, int* rootIndex, TPPocketHeader* header, TPPocketRegion* regions,
+                                     double recordCells, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n || label[idx] != idx) return;
+    const int flags = rootFlags[idx];
+    const double vol = rootVolume[idx];
+    int out = -1;
+    if ((flags & 2) || (!(flags & 1) && vol >= recordCells)) {
+        const int slot = atomicAdd(&header->count, 1);
+        if (slot < kPocketMaxRegions) {
+            TPPocketRegion r;
+            r.volume = vol;
+            r.cells = rootCells[idx];
+            r.flags = flags;
+            r.class2 = rootClass2[idx];
+            r.pad = 0;
+            regions[slot] = r;
+            out = slot;
+        } else {
+            atomicExch(&header->overflow, 1);
+        }
+    }
+    rootIndex[idx] = out;
+}
+
+// (region, last-step pocket) pairs of the cells that changed hands, in a hash set.
+__global__ void tpPocketLinkKernel(const int* label, const int* rootIndex, const int* codePrev,
+                                   unsigned long long* keys, TPPocketHeader* header, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long key = kPocketEmptyKey;
+    if (idx < n) {
+        const int root = label[idx];
+        if (root >= 0) {
+            const int o = tpPocketOfCodeDev(codePrev[idx]);
+            const int r = (o >= 0) ? rootIndex[root] : -1;
+            if (r >= 0) key = ((unsigned long long)(unsigned int)r << 32) | (unsigned long long)(unsigned int)o;
+        }
+    }
+    // One insert per warp when all its cells carry the same pair (the bulk of a pocket).
+    const unsigned long long first = __shfl_sync(0xffffffffu, key, 0);
+    const bool uniform = __all_sync(0xffffffffu, key == first);
+    if (key == kPocketEmptyKey || (uniform && (threadIdx.x & 31) != 0)) return;
+    const unsigned int r = (unsigned int)(key >> 32), o = (unsigned int)(key & 0xffffffffu);
+    unsigned int h = (r * 73856093u ^ o * 19349663u) & (unsigned int)(kPocketLinkSlots - 1);
+    const volatile unsigned long long* vk = keys;
+    for (int probe = 0; probe < kPocketLinkSlots; ++probe) {
+        if (vk[h] == key) return;
+        const unsigned long long prev = atomicCAS(keys + h, kPocketEmptyKey, key);
+        if (prev == kPocketEmptyKey || prev == key) return;
+        h = (h + 1u) & (unsigned int)(kPocketLinkSlots - 1);
+    }
+    atomicExch(&header->linkOverflow, 1);
+}
+
+// The listed region (or -1) of each injected sphere's centre cell.
+__global__ void tpPocketInjectionKernel(const int* label, const int* rootIndex, const int* cells, int count, int* out) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count) return;
+    const int cell = cells[t];
+    int r = -1;
+    if (cell >= 0) {
+        const int root = label[cell];
+        if (root >= 0) r = rootIndex[root];
+    }
+    out[t] = r;
+}
+
+// The pocket code of every cell from its region's code (water3d_pockets.h).
+__global__ void tpPocketCodeKernel(const int* label, const int* rootIndex, const int* regionCode, int* code, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const int root = label[idx];
+    int c = -1;
+    if (root >= 0) {
+        const int r = rootIndex[root];
+        if (r >= 0) c = regionCode[r];
+    }
+    code[idx] = c;
+}
+
+void freePocketArrays(MACWater3DCudaBackend* b) {
+    freeArray(b->d_pocketLabel); freeArray(b->d_pocketRootCells); freeArray(b->d_pocketRootVolume);
+    freeArray(b->d_pocketRootFlags); freeArray(b->d_pocketRootIndex); freeArray(b->d_pocketRootClass2);
+    freeArray(b->d_pocketCode); freeArray(b->d_pocketCodePrev);
+    freeArray(b->d_pocketDown); freeArray(b->d_pocketUp);
+    if (b->h_pocketDown) { (void)cudaFreeHost(b->h_pocketDown); b->h_pocketDown = nullptr; }
+    if (b->h_pocketUp) { (void)cudaFreeHost(b->h_pocketUp); b->h_pocketUp = nullptr; }
+    for (cudaEvent_t& ev : b->pocketEvents) { if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; } }
+    b->pocketAllocated = false;
+    b->pocketPrevValid = false;
+    b->pocketPending = false;
+}
+
+bool ensurePocketArrays(MACWater3DCudaBackend* b) {
+    if (b->pocketAllocated) return true;
+    const std::size_t n = (std::size_t)b->cellCount;
+    bool ok = allocArray(b->d_pocketLabel, n, "pocket label") && allocArray(b->d_pocketRootCells, n, "pocket root cells") &&
+              allocArray(b->d_pocketRootVolume, n, "pocket root volume") && allocArray(b->d_pocketRootFlags, n, "pocket root flags") &&
+              allocArray(b->d_pocketRootIndex, n, "pocket root index") && allocArray(b->d_pocketRootClass2, n, "pocket root class 2") &&
+              allocArray(b->d_pocketCode, n, "pocket code") &&
+              allocArray(b->d_pocketCodePrev, n, "pocket code prev") && allocArray(b->d_pocketDown, kPocketDownBytes, "pocket download") &&
+              allocArray(b->d_pocketUp, kPocketUpBytes, "pocket upload");
+    if (ok) {
+        void* host = nullptr;
+        ok = !cudaFail(b, cudaHostAlloc(&host, kPocketDownBytes, cudaHostAllocDefault), "pocket download mirror");
+        if (ok) b->h_pocketDown = static_cast<unsigned char*>(host);
+    }
+    if (ok) {
+        void* host = nullptr;
+        ok = !cudaFail(b, cudaHostAlloc(&host, kPocketUpBytes, cudaHostAllocDefault), "pocket upload mirror");
+        if (ok) b->h_pocketUp = static_cast<unsigned char*>(host);
+    }
+    for (cudaEvent_t& ev : b->pocketEvents) {
+        if (ok && !ev) ok = !cudaFail(b, cudaEventCreate(&ev), "pocket event");
+    }
+    if (ok) ok = !cudaFail(b, cudaMemset(b->d_pocketCode, 0xFF, n * sizeof(int)), "pocket code reset");
+    if (!ok) { freePocketArrays(b); return false; }
+    b->pocketAllocated = true;
+    b->pocketPrevValid = false;
+    return true;
+}
+
+}  // namespace
+namespace {
+
+// ---------------------------------------------------------------------------
 // Host side: two-phase device state.
 // ---------------------------------------------------------------------------
 void destroyTwoPhaseLevels(MACWater3DCudaBackend* b) {
@@ -2173,6 +2574,7 @@ void destroyTwoPhaseLevels(MACWater3DCudaBackend* b) {
 
 void freeTwoPhaseArrays(MACWater3DCudaBackend* b) {
     destroyTwoPhaseLevels(b);
+    freePocketArrays(b);
     freeArray(b->d_uA); freeArray(b->d_vA); freeArray(b->d_wA);
     freeArray(b->d_uWeightA); freeArray(b->d_vWeightA); freeArray(b->d_wWeightA);
     freeArray(b->d_uPrevA); freeArray(b->d_vPrevA); freeArray(b->d_wPrevA);
@@ -2329,7 +2731,9 @@ bool seedAirOnDevice(MACWater3DCudaBackend* b, int& seeded) {
     const int n = b->cellCount;
     const int ppc = std::max(1, b->params.particlesPerCell);
     W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntSeedCells, 0, sizeof(int)));
-    tpSeedAirCountKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_binCountA, b->d_solid, n, b->d_tpCounters + kTPCntSeedCells);
+    const float* cutOpen = b->sdf ? b->d_cellOpen : nullptr;
+    tpSeedAirCountKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_binCountA, b->d_solid, n, b->d_tpCounters + kTPCntSeedCells,
+                                                   cutOpen, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->nx, b->ny, b->nz);
     int cells = 0;
     W3D_CUDA_TRY(b, cudaMemcpy(&cells, b->d_tpCounters + kTPCntSeedCells, sizeof(int), cudaMemcpyDeviceToHost));
     if (cells <= 0) return true;
@@ -2344,7 +2748,9 @@ bool seedAirOnDevice(MACWater3DCudaBackend* b, int& seeded) {
     W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntSpawn, 0, sizeof(int)));
     const int n1 = (int)std::ceil(std::cbrt((float)ppc));
     tpSeedAirKernel<<<gridFor(n), kThreads>>>(b->d_particles, b->particleCount, limit, b->d_tpCounters + kTPCntSpawn,
-                                              b->d_binCountL, b->d_binCountA, b->d_solid, b->nx, b->ny, b->nz, b->dx, ppc, n1);
+                                              b->d_binCountL, b->d_binCountA, b->d_solid, b->nx, b->ny, b->nz, b->dx, ppc, n1,
+                                              cutOpen, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+                                              b->sdf ? b->d_solidPhi : nullptr);
     int spawned = 0;
     W3D_CUDA_TRY(b, cudaMemcpy(&spawned, b->d_tpCounters + kTPCntSpawn, sizeof(int), cudaMemcpyDeviceToHost));
     spawned = std::min(spawned, limit);
@@ -2435,6 +2841,23 @@ bool buildLevelSetDevice(MACWater3DCudaBackend* b) {
         tpLsSolidFillApplyKernel<<<gridFor(n), kThreads>>>(b->d_phi, work, b->d_solid, n);
     }
     tpLsCapFarKernel<<<gridFor(n), kThreads>>>(b->d_phi, n, cap);
+    if (b->sdf) {
+        // 6b. SDF solids: mostly covered cut cells take their open neighbours' level set
+        extendLevelSetCutKernel<<<gridFor(n), kThreads>>>(b->d_phi, work, b->d_solid, b->d_cellOpen,
+                                                          b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->nx, b->ny, b->nz);
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_phi, work, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice));
+        // 6c. ... and a cut cell without particles under the liquid is liquid: the
+        //     single-phase rule for empty cut cells on the sign of the level set
+        //     (d_liquid and d_region are scratch here; buildFaceFractionsDevice
+        //     rebuilds the mask, the reseeding fills d_region itself)
+        if (b->liquidExtend) {
+            tpPhiSignMaskKernel<<<gridFor(n), kThreads>>>(b->d_phi, b->d_solid, b->d_liquid, n);
+            launchExtendLiquidCut(b, b->d_binCountA);
+            tpPhiFromLiquidRuleKernel<<<gridFor(n), kThreads>>>(b->d_phi, work, b->d_liquid, b->d_solid,
+                                                                b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->nx, b->ny, b->nz, dx);
+            W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_phi, work, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice));
+        }
+    }
     tpLsCurvatureKernel<<<gridFor(n), kThreads>>>(b->d_phi, b->d_solid, b->d_gradPhiX, b->d_gradPhiY, b->d_gradPhiZ, b->d_kappa,
                                                   b->nx, b->ny, b->nz, 1.0f / dx);
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_phiProj, b->d_phi, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -2461,7 +2884,7 @@ bool bumpAndCarveDevice(MACWater3DCudaBackend* b, int bt) {
             b->d_particles.pos, b->particleCount, b->d_phi, b->d_kappa, b->d_gradPhiX, b->d_gradPhiY, b->d_gradPhiZ,
             b->d_solid, b->d_escaped, b->d_escapedList, b->d_tpCounters + kTPCntEscaped, b->d_tpCounters + kTPCntBumped,
             b->nx, b->ny, b->nz, dx, rs, re, b->params.twoPhaseBumping, bt, b->openTop,
-            b->params.twoPhaseLiquidInterface);
+            b->params.twoPhaseLiquidInterface, (b->sdf && b->bumpSolidGuard) ? b->d_solidPhi : nullptr);
     }
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_phiProj, b->d_phi, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice));
     if (b->particleCount > 0) {
@@ -2478,10 +2901,177 @@ bool bumpAndCarveDevice(MACWater3DCudaBackend* b, int bt) {
 }
 
 // ---------------------------------------------------------------------------
+// Closed air pockets, host side (see the kernel section).  labelPocketsDevice
+// enqueues the labelling on the carved level set and the copy to the host;
+// the step goes on with the viscosity and gravity while the copy runs, and
+// resolvePocketsDevice (in the projection) waits for it, follows the pockets
+// (water3d_pockets::advance, on MACWater3D::airPockets) and sends back the
+// region codes and sources; the per-cell codes follow on the device.
+// ---------------------------------------------------------------------------
+bool labelPocketsDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
+    b->pocketPending = false;
+    if (!b->params.twoPhasePocketVolume) {
+        b->pocketPrevValid = false;
+        return true;
+    }
+    if (!ensurePocketArrays(b)) {
+        // Out of device memory: this step runs without the constraint.
+        sim.resetAirPockets();
+        return true;
+    }
+    const int n = b->cellCount;
+    const int bt = borderThicknessFor(b);
+    const int jOpen = b->openTop ? b->ny - 1 : b->ny - 1 - bt;
+    std::swap(b->d_pocketCode, b->d_pocketCodePrev);   // the last step's codes
+    const bool linkPrev = b->pocketPrevValid && !sim.airPocketsFresh && !sim.airPockets.empty();
+    b->pocketLinkPrev = linkPrev;
+    b->pocketPrevValid = false;   // until resolvePocketsDevice writes this step's codes
+    // Air injected since the last step: the centre cells go up with this labelling.
+    const int ninj = std::min((int)sim.airPocketInjections.size(), kPocketMaxInjections);
+    b->pocketInjectionCount = ninj;
+    b->pocketInjectionVolume.resize((std::size_t)ninj);
+    int* upCells = reinterpret_cast<int*>(b->h_pocketUp + kPocketUpInjections);
+    for (int q = 0; q < ninj; ++q) {
+        upCells[q] = sim.airPocketInjections[(std::size_t)q].cell;
+        b->pocketInjectionVolume[(std::size_t)q] = sim.airPocketInjections[(std::size_t)q].volume;
+    }
+    sim.airPocketInjections.clear();
+    W3D_CUDA_TRY(b, cudaEventRecord(b->pocketEvents[0]));
+    if (ninj > 0) {
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_pocketUp + kPocketUpInjections, b->h_pocketUp + kPocketUpInjections,
+                                        (std::size_t)ninj * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    TPPocketHeader* header = reinterpret_cast<TPPocketHeader*>(b->d_pocketDown);
+    TPPocketRegion* regions = reinterpret_cast<TPPocketRegion*>(b->d_pocketDown + kPocketDownRegions);
+    unsigned long long* keys = reinterpret_cast<unsigned long long*>(b->d_pocketDown + kPocketDownLinks);
+    W3D_CUDA_TRY(b, cudaMemsetAsync(header, 0, sizeof(TPPocketHeader)));
+    if (linkPrev) W3D_CUDA_TRY(b, cudaMemsetAsync(keys, 0xFF, sizeof(unsigned long long) * kPocketLinkSlots));
+    const float invDx = 1.0f / std::max(1.0e-6f, b->dx);
+    tpPocketInitKernel<<<gridFor(n), kThreads>>>(b->d_phiProj, b->d_solid, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+                                                 b->d_pocketLabel, b->d_pocketRootCells, b->d_pocketRootVolume,
+                                                 b->d_pocketRootFlags, b->d_pocketRootClass2, b->nx, b->ny, b->nz);
+    tpPocketUniteKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+                                                  b->nx, b->ny, b->nz);
+    tpPocketCompressKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, n);
+    tpPocketAccumulateKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, b->d_phiProj, b->d_solid, b->d_pocketCodePrev,
+                                                       linkPrev ? 1 : 0, b->d_pocketRootCells, b->d_pocketRootVolume,
+                                                       b->d_pocketRootFlags, b->d_pocketRootClass2, b->nx, b->ny, b->nz, jOpen, invDx);
+    tpPocketPartialKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, b->d_phiProj, b->d_solid, b->d_pocketRootFlags,
+                                                    b->d_pocketRootVolume, b->nx, b->ny, b->nz, invDx);
+    tpPocketReportKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, b->d_pocketRootCells, b->d_pocketRootVolume,
+                                                   b->d_pocketRootFlags, b->d_pocketRootClass2, b->d_pocketRootIndex, header, regions,
+                                                   water3d_pockets::kRecordCells, n);
+    if (linkPrev) {
+        tpPocketLinkKernel<<<gridFor(n), kThreads>>>(b->d_pocketLabel, b->d_pocketRootIndex, b->d_pocketCodePrev, keys, header, n);
+    }
+    if (ninj > 0) {
+        tpPocketInjectionKernel<<<1, kPocketMaxInjections>>>(b->d_pocketLabel, b->d_pocketRootIndex,
+                                                             reinterpret_cast<const int*>(b->d_pocketUp + kPocketUpInjections), ninj,
+                                                             reinterpret_cast<int*>(b->d_pocketDown + kPocketDownInjections));
+    }
+    W3D_CUDA_TRY(b, cudaEventRecord(b->pocketEvents[1]));
+    // The links are only needed when there were pockets to link to.
+    const std::size_t bytes = linkPrev ? kPocketDownBytes : kPocketDownLinks;
+    W3D_CUDA_TRY(b, cudaMemcpyAsync(b->h_pocketDown, b->d_pocketDown, bytes, cudaMemcpyDeviceToHost));
+    if (!linkPrev && ninj > 0) {
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->h_pocketDown + kPocketDownInjections, b->d_pocketDown + kPocketDownInjections,
+                                        (std::size_t)ninj * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+    W3D_CUDA_TRY(b, cudaEventRecord(b->pocketEvents[2]));
+    b->pocketPending = true;
+    return true;
+}
+
+// `active`: the pocket codes are valid this step (the projection then passes
+// d_pocketCode and the sources to its kernels); `heldAllAir`: all-air cells of
+// the held pockets (the projection's free air is its class-2 count minus
+// these).  Called after the projection's readback of its scalars, which
+// drained the stream: the copy is complete and this adds no wait.
+bool resolvePocketsDevice(MACWater3DCudaBackend* b, MACWater3D& sim, bool& active, long long& heldAllAir) {
+    active = false;
+    heldAllAir = 0;
+    if (!b->pocketPending) {
+        if (!b->params.twoPhasePocketVolume && (!sim.airPockets.empty() || !sim.airPocketInjections.empty())) sim.resetAirPockets();
+        return true;
+    }
+    W3D_CUDA_TRY(b, cudaEventSynchronize(b->pocketEvents[2]));
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    b->pocketPending = false;
+    const TPPocketHeader* hdr = reinterpret_cast<const TPPocketHeader*>(b->h_pocketDown);
+    const TPPocketRegion* reg = reinterpret_cast<const TPPocketRegion*>(b->h_pocketDown + kPocketDownRegions);
+    const unsigned long long* keys = reinterpret_cast<const unsigned long long*>(b->h_pocketDown + kPocketDownLinks);
+    const int* injRegion = reinterpret_cast<const int*>(b->h_pocketDown + kPocketDownInjections);
+    const int count = std::max(0, std::min(hdr->count, kPocketMaxRegions));
+    static bool warned = false;
+    if ((hdr->overflow || hdr->linkOverflow) && !warned) {
+        warned = true;
+        std::fprintf(stderr, "[water3d CUDA] closed air pockets: more than %d regions or %d links in one step; "
+                             "the rest are not followed\n", kPocketMaxRegions, kPocketLinkSlots);
+    }
+    std::vector<water3d_pockets::Region> regions((std::size_t)count);
+    for (int r = 0; r < count; ++r) {
+        regions[(std::size_t)r].volume = reg[r].volume;
+        regions[(std::size_t)r].cells = reg[r].cells;
+        regions[(std::size_t)r].open = (reg[r].flags & 1) != 0;
+    }
+    std::vector<std::pair<int, int>> links;
+    if (b->pocketLinkPrev) {
+        const int no = (int)sim.airPockets.size();
+        for (int s = 0; s < kPocketLinkSlots; ++s) {
+            const unsigned long long key = keys[s];
+            if (key == kPocketEmptyKey) continue;
+            const int r = (int)(key >> 32), o = (int)(key & 0xffffffffu);
+            if (r >= 0 && r < count && o >= 0 && o < no) links.emplace_back(r, o);
+        }
+    }
+    std::vector<std::pair<int, double>> injected;
+    for (int q = 0; q < b->pocketInjectionCount; ++q) {
+        const int r = injRegion[q];
+        if (r >= 0 && r < count) injected.emplace_back(r, b->pocketInjectionVolume[(std::size_t)q]);
+    }
+    water3d_pockets::Settings settings;
+    settings.minCells = (double)std::max(0.0f, b->params.twoPhasePocketMinCells);
+    settings.tau = (double)std::max(b->params.twoPhasePocketRelaxTime, 2.0f * std::max(0.0f, b->dt));   // scaled with the box (takeParams)
+    settings.dt = (double)b->dt;
+    std::vector<int> pocketOf;
+    std::vector<water3d_pockets::Pocket> next;
+    const std::vector<water3d_pockets::Pocket> none;
+    water3d_pockets::advance(b->pocketLinkPrev ? sim.airPockets : none, regions, links, injected, settings, pocketOf, next);
+    sim.airPockets.swap(next);
+    sim.airPocketsFresh = false;
+    sim.airPocketCell.clear();   // the CPU's per-cell codes are not used on this backend
+    int* codes = reinterpret_cast<int*>(b->h_pocketUp + kPocketUpCodes);
+    float* src = reinterpret_cast<float*>(b->h_pocketUp + kPocketUpSources);
+    for (int r = 0; r < count; ++r) {
+        const int p = pocketOf[(std::size_t)r];
+        codes[r] = (p >= 0) ? water3d_pockets::cellCode(sim.airPockets[(std::size_t)p], p) : -1;
+        if (p >= 0 && sim.airPockets[(std::size_t)p].held) heldAllAir += reg[r].class2;
+    }
+    const int np = (int)sim.airPockets.size();
+    for (int p = 0; p < np; ++p) src[p] = sim.airPockets[(std::size_t)p].source;
+    if (count > 0) {
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_pocketUp + kPocketUpCodes, b->h_pocketUp + kPocketUpCodes,
+                                        (std::size_t)count * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (np > 0) {
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_pocketUp + kPocketUpSources, b->h_pocketUp + kPocketUpSources,
+                                        (std::size_t)np * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    tpPocketCodeKernel<<<gridFor(b->cellCount), kThreads>>>(b->d_pocketLabel, b->d_pocketRootIndex,
+                                                            reinterpret_cast<const int*>(b->d_pocketUp + kPocketUpCodes),
+                                                            b->d_pocketCode, b->cellCount);
+    b->pocketPrevValid = true;
+    b->pocketHostMs = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    active = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Both fields extrapolated (MACWater3D::extrapolateTwoPhaseFields).
 // ---------------------------------------------------------------------------
 void launchApplyBoundaryTo(MACWater3DCudaBackend* b, float* u, float* v, float* w) {
     applyBoundaryFusedKernel<<<gridFor(faceTotal(b)), kThreads>>>(u, v, w, b->d_faceHeld, b->uCount, b->vCount, b->wCount);
+    launchEmitterFaces(b, u, v, w);   // emitter inflow faces (both fields)
 }
 
 void extrapolateTwoPhaseDevice(MACWater3DCudaBackend* b, bool afterProjection) {
@@ -2492,7 +3082,9 @@ void extrapolateTwoPhaseDevice(MACWater3DCudaBackend* b, bool afterProjection) {
     auto extrap = [&](float*& fu, float*& fv, float*& fw, uint8_t*& vU, uint8_t*& vV, uint8_t*& vW,
                       const float* auxU, const float* auxV, const float* auxW, bool airField) {
         tpSeedValidKernel<<<gridFor(faces), kThreads>>>(fu, fv, fw, vU, vV, vW, b->d_faceHeld, auxU, auxV, auxW,
-                                                        b->d_liquid, mode, airField, b->nx, b->ny, b->nz);
+                                                        b->d_liquid, mode, airField, b->nx, b->ny, b->nz,
+                                                        b->sdf ? b->d_faceOpenU : nullptr, b->sdf ? b->d_faceOpenV : nullptr,
+                                                        b->sdf ? b->d_faceOpenW : nullptr);
         for (int it = 0; it < iters; ++it) {
             extrapolateFusedKernel<<<gridFor(faces), kThreads>>>(
                 fu, fv, fw, b->d_uTmp, b->d_vTmp, b->d_wTmp, vU, vV, vW, b->d_validUTmp, b->d_validVTmp, b->d_validWTmp,
@@ -2508,6 +3100,10 @@ void extrapolateTwoPhaseDevice(MACWater3DCudaBackend* b, bool afterProjection) {
     extrap(b->d_uA, b->d_vA, b->d_wA, b->d_validUA, b->d_validVA, b->d_validWA,
            afterProjection ? b->d_faceFracU : b->d_uWeightA, afterProjection ? b->d_faceFracV : b->d_vWeightA,
            afterProjection ? b->d_faceFracW : b->d_wWeightA, true);
+    if (afterProjection) {
+        (void)launchConstrainSolidFaces(b, b->d_u, b->d_v, b->d_w);
+        (void)launchConstrainSolidFaces(b, b->d_uA, b->d_vA, b->d_wA);
+    }
     launchApplyBoundaryTo(b, b->d_u, b->d_v, b->d_w);
     launchApplyBoundaryTo(b, b->d_uA, b->d_vA, b->d_wA);
 }
@@ -2611,7 +3207,7 @@ bool solveTwoPhaseMGPCGDevice(MACWater3DCudaBackend* b, int activeCount) {
     const int sealed = b->openTop ? 0 : 1;
     const uint8_t* active = L0.active;
     const float dtSafe = std::max(1.0e-8f, b->dt);
-    const float tolRhs = std::max(0.0f, b->params.pressureTol) / dtSafe;
+    const float tolRhs = std::max(0.0f, b->params.pressureTol) / dtSafe;   // scaled with the box (takeParams)
     const float relTol = 1.0e-6f;
     const int maxIters = std::max(1, b->params.twoPhasePCGIters);
     const int coarseSweeps = std::max(4, b->params.pressureMGCoarseIters / 2);
@@ -2662,7 +3258,7 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
     F.fu = b->d_faceOpenU; F.fv = b->d_faceOpenV; F.fw = b->d_faceOpenW;
 
     tpMaxDivergenceKernel<<<gridFor(n), kThreads>>>(F, b->d_solid, nullptr, nullptr, b->nx, b->ny, b->nz, invDx, openTop,
-                                                    0.0f, 0.0f, devField<float>(st, offsetof(DeviceStats, preDiv)));
+                                                    0.0f, 0.0f, devField<float>(st, offsetof(DeviceStats, preDiv)), nullptr, nullptr);
 
     // Density projection of the liquid: counts at the current (bumped)
     // positions, liquid cells only (water3d_common.h).  The count goes to a
@@ -2676,30 +3272,52 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
             tpCountLiquidKernel<<<gridFor(b->particleCount), kThreads>>>(b->d_particles.pos, b->particleCount, liquidNow, b->nx, b->ny, b->nz, b->dx);
         }
         const float invPpc = 1.0f / (float)std::max(1, b->params.particlesPerCell);
-        densityFromCountsKernel<<<gridFor(n), kThreads>>>(liquidNow, b->d_liquid, b->d_solid, b->d_densA, b->nx, b->ny, b->nz, invPpc);
+        densityFromCountsKernel<<<gridFor(n), kThreads>>>(liquidNow, b->d_liquid, b->d_solid, b->d_densA, b->nx, b->ny, b->nz, invPpc,
+                                                          b->sdf ? b->d_cellOpen : nullptr);
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densA, b->d_densB, b->d_solid, b->nx, b->ny, b->nz, 0);
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densB, b->d_densA, b->d_solid, b->nx, b->ny, b->nz, 1);
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densA, b->d_densB, b->d_solid, b->nx, b->ny, b->nz, 2);
-        const float tau = std::max(b->params.densityRelaxTime, 4.0f * dtSafe);
+        const float tau = std::max(b->params.densityRelaxTime, 4.0f * dtSafe);   // scaled with the box (takeParams)
         double* meanSum = devField<double>(st, offsetof(DeviceStats, densMeanSum));
         int* meanCount = devField<int>(st, offsetof(DeviceStats, densMeanCount));
-        densityMeanKernel<<<blocks, kThreads>>>(b->d_densB, b->d_type0, b->nx, b->ny, b->nz, openTop, meanSum, meanCount);
+        launchOpenDensityBlur(b);
+        densityMeanKernel<<<blocks, kThreads>>>(b->d_densB, b->d_type0, b->nx, b->ny, b->nz, openTop, meanSum, meanCount,
+                                                b->sdf ? b->d_openDens : nullptr);
         // The kernel also adds the target to a rhs; the two-phase rhs is built
         // below from d_densityTarget, so a scratch array takes that write.
         densityTargetKernel<<<gridFor(n), kThreads>>>(
             b->d_densB, b->d_type0, b->d_cgQ, b->d_densityTarget, b->nx, b->ny, b->nz,
             1.0f / tau, invDt, std::max(0.0f, b->params.densityDeadBand), std::max(0.0f, b->params.densityMaxError),
-            meanSum, meanCount, openTop, devField<float>(st, offsetof(DeviceStats, maxDensityErr)));
+            meanSum, meanCount, openTop, devField<float>(st, offsetof(DeviceStats, maxDensityErr)),
+            b->sdf ? b->d_cellOpen : nullptr, b->sdf ? b->d_openDens : nullptr);
     } else {
         W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_densityTarget, 0, (std::size_t)n * sizeof(float)));
+    }
+    // Emitter inflow (MACWater3D::emitterBoundary): the volume the opening's
+    // faces bring into the cells in front of them, liquid or air.
+    const bool emitterSources = b->emSrcCount > 0;
+    if (emitterSources) {
+        emitterSourceKernel<<<gridFor(b->emSrcCount), kThreads>>>(b->d_emSrc, b->d_emSrcVal, b->emSrcCount, b->d_solid,
+                                                                 nullptr, b->d_densityTarget, nullptr, invDt);
     }
 
     // Cell classes, level-set volume and the liquid target sum; one readback.
     W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpScalars, 0, sizeof(TPScalars)));
     tpCellClassKernel<<<gridFor(n), kThreads>>>(b->d_liquid, b->d_solid, b->d_phiProj, b->d_densityTarget, b->d_cellClass,
-                                                b->nx, b->ny, b->nz, b->dx, b->d_tpScalars);
+                                                b->nx, b->ny, b->nz, b->dx, b->d_tpScalars, emitterSources);
     TPScalars hs;
     W3D_CUDA_TRY(b, cudaMemcpy(&hs, b->d_tpScalars, sizeof(TPScalars), cudaMemcpyDeviceToHost));
+
+    // Closed air pockets (Params::twoPhasePocketVolume): the labelling enqueued
+    // after the carving is followed on the host here (its copy is long done);
+    // the codes and sources go to the device for the kernels below.  The free
+    // air (nAir, as on the CPU) is the all-air cells outside held pockets.
+    bool pocketsActive = false;
+    long long heldAllAir = 0;
+    if (!resolvePocketsDevice(b, sim, pocketsActive, heldAllAir)) return false;
+    const int* pocketCode = pocketsActive ? b->d_pocketCode : nullptr;
+    const float* pocketSrc = pocketsActive ? reinterpret_cast<const float*>(b->d_pocketUp + kPocketUpSources) : nullptr;
+    hs.nAir = (int)std::max(0LL, (long long)hs.nAir - heldAllAir);
 
     // Volume controller (paper 3.5), same reference rule as the CPU.
     const float dx3 = b->dx * b->dx * b->dx;
@@ -2715,7 +3333,8 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
         : b->tpLiquidVolumeLast;
     float liquidSrc = 0.0f, airSrc = 0.0f;
     if (b->params.twoPhaseVolumeControl && hs.nLiq > 0 && b->tpVolumeReferenceMass >= 0.0f) {
-        // Gain and clamp per the reference time (Params::twoPhaseVolumeRefDt), as the CPU.
+        // Gain and clamp per the reference time (Params::twoPhaseVolumeRefDt, scaled with
+        // the box in takeParams), as the CPU.
         const float invDtRef = 1.0f / std::max(1.0f / invDt, b->params.twoPhaseVolumeRefDt);
         const float dV = (std::max(0.0f, b->params.twoPhaseVolumeGain) * invDtRef) * (b->tpLiquidVolumeTargetLast - b->tpLiquidVolumeLast);
         float src = dV / ((float)hs.nLiq * dx3);
@@ -2725,6 +3344,20 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
         if (hs.nAir > 0) airSrc = -src * (float)hs.nLiq / (float)hs.nAir;
     }
     if (!openTop && hs.nAir > 0) airSrc -= (float)(hs.liquidTargetSum / (double)hs.nAir);
+    // A sealed box balances the held pockets' sources in the free air
+    // (water3d_pockets::balanceSealedBox); with no free air they are made
+    // zero-sum and go up again (the readback above drained the stream, so the
+    // pinned buffer is free).
+    if (pocketsActive && !openTop) {
+        airSrc += water3d_pockets::balanceSealedBox(sim.airPockets, (long long)hs.nAir);
+        const int np = (int)sim.airPockets.size();
+        if (hs.nAir == 0 && np > 0) {
+            float* src = reinterpret_cast<float*>(b->h_pocketUp + kPocketUpSources);
+            for (int p = 0; p < np; ++p) src[p] = sim.airPockets[(std::size_t)p].source;
+            W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_pocketUp + kPocketUpSources, b->h_pocketUp + kPocketUpSources,
+                                            (std::size_t)np * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
 
     const bool perPhase = b->params.twoPhasePhaseCoefficients;
     tpFaceWeightsKernel<<<gridFor(faceTotal(b)), kThreads>>>(
@@ -2735,7 +3368,7 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
         F, b->d_solid, b->d_liquid, b->d_cellClass, b->d_densityTarget,
         b->d_faceThetaU, b->d_faceThetaV, b->d_faceThetaW, b->d_faceWeightU, b->d_faceWeightV, b->d_faceWeightW,
         b->d_phiProj, b->d_kappa, b->d_rhs, b->d_pressure, b->nx, b->ny, b->nz, invDx, invDt, openTop,
-        liquidSrc, airSrc, sigma);
+        liquidSrc, airSrc, sigma, pocketCode, pocketSrc);
 
     if (!solveTwoPhaseMGPCGDevice(b, hs.activeCount)) return false;
 
@@ -2749,7 +3382,8 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
     launchApplyBoundaryTo(b, b->d_uA, b->d_vA, b->d_wA);
 
     tpMaxDivergenceKernel<<<gridFor(n), kThreads>>>(F, b->d_solid, b->d_cellClass, b->d_densityTarget, b->nx, b->ny, b->nz, invDx, openTop,
-                                                    liquidSrc, airSrc, devField<float>(st, offsetof(DeviceStats, postDiv)));
+                                                    liquidSrc, airSrc, devField<float>(st, offsetof(DeviceStats, postDiv)),
+                                                    pocketCode, pocketSrc);
     // Iterations, residual and the stage time are read after the step's sync
     // (runCudaStepTwoPhase): the solve no longer waits on the device.
     return true;
@@ -2799,51 +3433,32 @@ bool reseedTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim, int& liquid
     const bool reseedThisStep = b->params.reseedInterval <= 1 ||
                                 (sim.stepCounter % std::max(1, b->params.reseedInterval)) == 0;
     if (b->params.particlesPerCell > 0 && b->particleCount > 0 && reseedThisStep) {
-        const int live = liquidTotal + airTotal;
-        const int genericBudget = std::max(0, std::min(hardCap - live, std::max(4096, n / 32)));
-        tpLiquidRegionKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_solid, b->d_region, b->nx, b->ny, b->nz);
+        tpLiquidRegionKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_solid, b->d_region, b->nx, b->ny, b->nz,
+                                                      b->sdf ? b->d_cellOpen : nullptr);
+        // Transfers between face-adjacent interior liquid cells (water3d_common.h,
+        // reseedGiveMask): the liquid count is unchanged.
         W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntDeficit, 0, sizeof(int)));
-        reseedDeficitKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_region, b->d_solid, n, ppc, lowBand, b->d_tpCounters + kTPCntDeficit);
-        int deficit = 0;
-        W3D_CUDA_TRY(b, cudaMemcpy(&deficit, b->d_tpCounters + kTPCntDeficit, sizeof(int), cudaMemcpyDeviceToHost));
-        const water3d_internal::ReseedPolicy policy =
-            water3d_internal::reseedThinPolicy(ppc, liquidTotal, sim.desiredMass, deficit, genericBudget);
-        if (policy.deleteBudget > 0) {
-            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntLiquidThinned, 0, sizeof(int)));
-            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntDeleteSlot, 0, sizeof(int)));
-            tpThinLiquidCellsKernel<<<gridFor(n), kThreads>>>(
-                b->d_binCountL, b->d_region, n, b->d_binKillL,
-                b->d_tpCounters + kTPCntLiquidThinned, b->d_tpCounters + kTPCntDeleteSlot, policy.deleteBudget, policy.thinAbove);
-            int dead = 0;
-            W3D_CUDA_TRY(b, cudaMemcpy(&dead, b->d_tpCounters + kTPCntLiquidThinned, sizeof(int), cudaMemcpyDeviceToHost));
-            sim.thinnedLastStep += dead;
-            liquidTotal -= dead;
-            if (dead > 0) {
-                win.killL = b->d_binKillL;
-                win.highBandL = policy.thinAbove;
-            }
-        }
-        const int budget = water3d_internal::reseedSpawnBudget(liquidTotal, sim.desiredMass, genericBudget);
-        if (budget > 0) {
-            int limit = budget;
-            if (!ensureParticleCapacity(b, b->particleCount + limit)) limit = std::max(0, b->particleCapacity - b->particleCount);
-            if (limit > 0) {
-                if (!ensureTwoPhaseArrays(b)) return false;
-                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntSpawn, 0, sizeof(int)));
-                spawnReseedKernel<<<gridFor(n), kThreads>>>(
-                    b->d_particles, b->particleCount, limit, b->d_tpCounters + kTPCntSpawn,
-                    b->d_region, b->d_solid, b->d_binCountL, b->d_u, b->d_v, b->d_w,
-                    b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->d_relaxMask,
-                    b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, b->d_particleCell, b->d_particleRank);
-                int spawned = 0;
-                W3D_CUDA_TRY(b, cudaMemcpy(&spawned, b->d_tpCounters + kTPCntSpawn, sizeof(int), cudaMemcpyDeviceToHost));
-                spawned = std::min(spawned, limit);
-                b->particleCount += spawned;
-                b->appendedSinceBin += spawned;
-                sim.reseededLastStep += spawned;
-                liquidTotal += spawned;
-                if (spawned > 0) b->relaxPending = true;
-            }
+        reseedPlanKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_region, b->d_reseedPlan, b->nx, b->ny, b->nz,
+                                                  lowBand, ppc, b->d_tpCounters + kTPCntDeficit);
+        int moves = 0;
+        W3D_CUDA_TRY(b, cudaMemcpy(&moves, b->d_tpCounters + kTPCntDeficit, sizeof(int), cudaMemcpyDeviceToHost));
+        if (moves > 0 && ensureParticleCapacity(b, b->particleCount + moves)) {
+            if (!ensureTwoPhaseArrays(b)) return false;
+            // the receivers first (they read the counts before the donors' are reduced; a cell is never both)
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_tpCounters + kTPCntSpawn, 0, sizeof(int)));
+            spawnReseedKernel<<<gridFor(n), kThreads>>>(
+                b->d_particles, b->particleCount, moves, b->d_tpCounters + kTPCntSpawn,
+                b->d_region, b->d_solid, b->d_binCountL, b->d_u, b->d_v, b->d_w,
+                nullptr, nullptr, nullptr, b->d_relaxMask,
+                b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, b->d_particleCell, b->d_particleRank, b->d_reseedPlan);
+            tpThinPlanKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_reseedPlan, n, b->d_binKillL);
+            win.killL = b->d_binKillL;
+            win.highBandL = 0;
+            b->particleCount += moves;
+            b->appendedSinceBin += moves;
+            sim.thinnedLastStep += moves;
+            sim.reseededLastStep += moves;
+            b->relaxPending = true;
         }
     }
 
@@ -2872,11 +3487,13 @@ bool reseedTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim, int& liquid
                     b->d_particles, b->particleCount, limit, b->d_tpCounters + kTPCntSpawn,
                     b->d_solid, b->d_binCountL, b->d_binCountA, b->d_phi,
                     b->d_u, b->d_v, b->d_w, b->d_uA, b->d_vA, b->d_wA,
-                    b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->d_relaxMask,
+                    nullptr, nullptr, nullptr, b->d_relaxMask,
                     b->nx, b->ny, b->nz, b->dx, ppc, lowBand, rs, sim.stepCounter,
                     b->d_tpCounters + kTPCntAirSpawned, b->d_tpCounters + kTPCntLiquidFromPhi,
                     b->d_particleCell, b->d_particleRank, b->params.twoPhaseRefillLiquid,
-                    std::max(0.0f, b->params.twoPhaseRefillClearance) * b->dx);
+                    std::max(0.0f, b->params.twoPhaseRefillClearance) * b->dx,
+                    b->sdf ? b->d_cellOpen : nullptr, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+                    b->sdf ? b->d_solidPhi : nullptr);
                 int c[3] = {0, 0, 0};
                 W3D_CUDA_TRY(b, cudaMemcpy(c, b->d_tpCounters + kTPCntSpawn, 3 * sizeof(int), cudaMemcpyDeviceToHost));
                 const int spawned = std::min(c[0], limit);
@@ -2898,22 +3515,19 @@ bool reseedTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim, int& liquid
 bool applyViscosityDevice(MACWater3DCudaBackend* b) {
     if (!(b->params.viscosity > 0.0f && b->params.diffuseIters > 0)) return true;
     const float alpha = (b->params.viscosity * b->dt) / (b->dx * b->dx);
-    const float contraction = (6.0f * alpha) / (1.0f + 6.0f * alpha);
-    int sweeps = b->params.diffuseIters;
-    if (contraction > 0.0f && contraction < 1.0f) {
-        sweeps = std::min(sweeps, std::max(1, (int)std::ceil(-13.8f / std::log(contraction))));
-    }
+    const int sweeps = MACWater3D::viscositySweepCount(b->params, alpha);   // Params::viscosityConverge
     if (alpha <= 1.0e-7f) return true;
     const int maxFaces = std::max({b->uCount, b->vCount, b->wCount});
     viscosityActiveKernel<<<gridFor(maxFaces), kThreads>>>(b->d_liquid, b->d_solid, b->d_viscU, b->d_viscV, b->d_viscW, b->nx, b->ny, b->nz);
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_uDelta, b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_vDelta, b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_wDelta, b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+    launchEmitterViscosityRhs(b, alpha);
     const float omega = clampf3D(b->params.diffuseOmega, 0.1f, 1.0f);
     for (int it = 0; it < sweeps; ++it) {
-        diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop);
-        diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop);
-        diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop);
+        diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenU : nullptr);
+        diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenV : nullptr);
+        diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenW : nullptr);
         std::swap(b->d_u, b->d_uTmp);
         std::swap(b->d_v, b->d_vTmp);
         std::swap(b->d_w, b->d_wTmp);
@@ -2993,7 +3607,8 @@ bool removeAirInLiquidCellsDevice(MACWater3DCudaBackend* b) {
                                                                   b->nx, b->ny, b->nz, b->dx);
     if (!resetCounter(b, 1)) return false;
     tpKillAirInLiquidCellsKernel<<<gridFor(b->particleCount), kThreads>>>(b->d_particles, b->particleCount, liquidCounts,
-                                                                          b->d_counters + 1, b->nx, b->ny, b->nz, b->dx);
+                                                                          b->d_counters + 1, b->nx, b->ny, b->nz, b->dx,
+                                                                          b->sdf ? b->d_cellOpen : nullptr, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW);
     int dead = 0;
     if (!readCounter(b, 1, dead)) return false;
     b->deadPending += dead;
@@ -3086,7 +3701,7 @@ bool runCudaStepTwoPhase(MACWater3DCudaBackend* b, MACWater3D& sim) {
     particleToGridCellKernel<<<p2gBlocksFor(b->nx, b->ny, b->nz), kP2GWarpsPerBlock * 32>>>(
         b->d_particles, b->d_cellOffsets, b->d_u, b->d_v, b->d_w, b->d_uWeight, b->d_vWeight, b->d_wWeight,
         b->d_uA, b->d_vA, b->d_wA, b->d_uWeightA, b->d_vWeightA, b->d_wWeightA,
-        b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->nx, b->ny, b->nz, b->dx, b->params.useAPIC);
+        nullptr, nullptr, nullptr, b->nx, b->ny, b->nz, b->dx, b->params.useAPIC);   // transfers ignore cut-face fractions
     normalizeKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uWeight, b->uCount);
     normalizeKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vWeight, b->vCount);
     normalizeKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wWeight, b->wCount);
@@ -3100,8 +3715,11 @@ bool runCudaStepTwoPhase(MACWater3DCudaBackend* b, MACWater3D& sim) {
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[3]));
 
     // 3. Bumping and escaped particles; the projection sees the carved level set.
+    //    The closed air pockets are labelled on it (the copy to the host runs
+    //    while the viscosity and gravity kernels below do).
     if (!bumpAndCarveDevice(b, bt)) return false;
     buildFaceFractionsDevice(b);
+    if (!labelPocketsDevice(b, sim)) return false;
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[4]));
 
     // FLIP baselines of both fields.
@@ -3152,14 +3770,14 @@ bool runCudaStepTwoPhase(MACWater3DCudaBackend* b, MACWater3D& sim) {
     //    dissipation); the sort follows the reseeding, so the step sorts once.
     if (!resetBinCounts(b)) return false;
     const float keepProb = (b->params.waterDissipation < 0.999999f)
-        ? powf(clamp013D(b->params.waterDissipation), b->dt / std::max(1e-6f, kDissipationRefDt)) : 1.0f;
+        ? powf(clamp013D(b->params.waterDissipation), b->dt / std::max(1e-6f, b->dissipationRefDt)) : 1.0f;
     gridToParticlesAdvectKernel<<<gridFor(b->particleCount), kThreads>>>(
         b->d_particles, b->particleCount, b->d_u, b->d_v, b->d_w, b->d_uDelta, b->d_vDelta, b->d_wDelta,
-        b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+        nullptr, nullptr, nullptr,   // sampling ignores cut-face fractions (plan row 5)
         b->d_uA, b->d_vA, b->d_wA, b->d_uDeltaA, b->d_vDeltaA, b->d_wDeltaA,
-        devField<double>(st, offsetof(DeviceStats, airSpeedSq)), true,
+        devField<double>(st, offsetof(DeviceStats, airSpeedSq)), true, (b->sdf && b->sdfPush) ? b->d_solidPhi : nullptr, b->sdfPath,
         b->d_solid, b->d_counters + 1, b->d_counters + 6,
-        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, b->params.flipBlend, b->params.useAPIC,
+        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, flipBlendForStep(b), b->params.useAPIC,
         devField<double>(st, offsetof(DeviceStats, particleSpeedSq)),
         keepProb, (unsigned int)(sim.stepCounter * 9781 + 17), b->d_counters + 3,
         b->d_binCountL, b->d_binCountA, b->d_particleCell, b->d_particleRank,
@@ -3202,6 +3820,15 @@ bool runCudaStepTwoPhase(MACWater3DCudaBackend* b, MACWater3D& sim) {
     W3D_CUDA_TRY(b, cudaMemcpy(act, b->d_tpCounters + kTPCntEscaped, 2 * sizeof(int), cudaMemcpyDeviceToHost));
     b->tpEscaped = act[0];
     b->tpBumped = act[1];
+    // Closed air pockets: device time of the labelling plus the host's bookkeeping.
+    sim.lastStats.airPocketMs = 0.0f;
+    if (b->params.twoPhasePocketVolume && b->pocketAllocated && b->pocketPrevValid) {
+        float labelMs = 0.0f;
+        if (cudaEventElapsedTime(&labelMs, b->pocketEvents[0], b->pocketEvents[1]) == cudaSuccess) {
+            sim.lastStats.airPocketMs = labelMs + b->pocketHostMs;
+        }
+        (void)cudaGetLastError();
+    }
 
     float ms[kNumEvents] = {};
     for (int e = 1; e <= 11; ++e) {

@@ -50,6 +50,9 @@ inline void seedLattice(const MACWater3D& sim,
 // pocket is a bubble that rises and bursts at the surface.
 struct BubbleGeometry {
     float cx = 0.0f, cy = 0.0f, cz = 0.0f, radius = 0.0f, poolTop = 0.0f;
+    // Shape: 1 = sphere.  Otherwise a spheroid of the same volume, flattened
+    // along y: horizontal semi-axes stretch * radius, vertical radius / stretch^2.
+    float stretch = 1.0f;
 };
 
 inline BubbleGeometry bubbleGeometry(const MACWater3D& sim, float poolHeight = 0.45f,
@@ -65,7 +68,9 @@ inline BubbleGeometry bubbleGeometry(const MACWater3D& sim, float poolHeight = 0
 }
 
 inline bool insideBubble(const BubbleGeometry& g, float x, float y, float z) {
-    const float ex = x - g.cx, ey = y - g.cy, ez = z - g.cz;
+    // (Multiplying by exactly 1 leaves the sphere of the `bubble` scene as it was.)
+    const float across = 1.0f / g.stretch, along = g.stretch * g.stretch;
+    const float ex = (x - g.cx) * across, ey = (y - g.cy) * along, ez = (z - g.cz) * across;
     return ex * ex + ey * ey + ez * ez < g.radius * g.radius;
 }
 
@@ -139,6 +144,122 @@ inline void seedBottle(const MACWater3D& sim,
     seedLattice(sim, pos, vel, [&](float x, float y, float z) {
         return y <= g.poolTop || insideBottle(g, x, y, z);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark scenes (tools/water3d_benchmark.cpp; the compare tool shows them
+// as --scene slosh | column | bubbletank).
+// ---------------------------------------------------------------------------
+
+// Pool filling the lower `poolHeight` of the box (fraction of the box height)
+// whose surface is tilted along x: at the outer x faces of the box it stands
+// `tilt` (fraction of the box height) below / above the middle.  Particles
+// are kept by their own height, so a fractional height leaves the top row
+// partially filled.  tilt = 0 is the still pool of the hydrostatic test;
+// tilt != 0 released from rest is the sloshing (decay) test.
+inline void seedTiltedPool(const MACWater3D& sim,
+                           std::vector<MACWater3D::Vec3>& pos,
+                           std::vector<MACWater3D::Vec3>& vel,
+                           float poolHeight, float tilt) {
+    const float domainX = sim.nx * sim.dx;
+    const float domainY = sim.ny * sim.dx;
+    const MACWater3D::Vec3 still{0.0f, 0.0f, 0.0f};
+    const int ppc = std::max(1, sim.params.particlesPerCell);
+    const int n1 = (int)std::ceil(std::cbrt((float)ppc));
+    const float top = poolHeight * domainY;
+    const float tiltY = tilt * domainY;
+    for (int k = 0; k < sim.nz; ++k) {
+        for (int j = 0; j < sim.ny; ++j) {
+            for (int i = 0; i < sim.nx; ++i) {
+                // Solid (border) cells get no particles: the backends drop
+                // them anyway, but the device applies the particle cap to the
+                // raw request first, so a padded request can truncate the
+                // real liquid when the cap is tight.
+                const std::size_t cid = (std::size_t)(i + sim.nx * (j + sim.ny * k));
+                if (cid < sim.solid.size() && sim.solid[cid]) continue;
+                for (int c = 0; c < n1; ++c) {
+                    for (int b = 0; b < n1; ++b) {
+                        for (int a = 0; a < n1; ++a) {
+                            const float py = (j + (b + 0.5f) / n1) * sim.dx;
+                            const float px = (i + (a + 0.5f) / n1) * sim.dx;
+                            if (py > top + tiltY * (2.0f * px / domainX - 1.0f)) continue;
+                            pos.push_back({px, py, (k + (c + 0.5f) / n1) * sim.dx});
+                            vel.push_back(still);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Column: the dam break of Martin & Moyce (1952, Phil. Trans. R. Soc. Lond. A
+// 244, 312-324): a block of liquid of width a along x and height n^2 a
+// standing on the floor against the wall x = 0 of the tank, spanning the tank
+// in z, released at t = 0.  The paper's "rectangular section, plane symmetry"
+// is this half problem ("the emptying of a rectangular corner").  The tank is
+// `tankLengthInA` column widths long (inner length, between the solid
+// borders), so the grid decides a: a = inner cells in x / tankLengthInA,
+// rounded to whole cells; the box must be at least n^2 a high inside.
+struct ColumnGeometry {
+    int aCells = 0;        // column width in cells
+    int heightCells = 0;   // column height in cells (n^2 a)
+    float a = 0.0f;        // column width (m)
+    float height = 0.0f;   // column height (m)
+    float wallX = 0.0f;    // inner face of the back wall (m)
+    float floorY = 0.0f;   // top of the floor (m)
+    float endX = 0.0f;     // inner face of the far wall (m)
+};
+
+inline ColumnGeometry columnGeometry(const MACWater3D& sim, float heightRatio = 2.0f,
+                                     float tankLengthInA = 6.0f) {
+    ColumnGeometry g;
+    const int bt = std::max(1, sim.params.borderThickness);
+    const int innerX = std::max(1, sim.nx - 2 * bt);
+    const int innerY = std::max(1, sim.ny - 2 * bt);
+    g.aCells = std::max(1, (int)std::lround((float)innerX / std::max(1.0f, tankLengthInA)));
+    g.heightCells = std::min(innerY, std::max(1, (int)std::lround(heightRatio * (float)g.aCells)));
+    g.a = (float)g.aCells * sim.dx;
+    g.height = (float)g.heightCells * sim.dx;
+    g.wallX = (float)bt * sim.dx;
+    g.floorY = (float)bt * sim.dx;
+    g.endX = (float)(sim.nx - bt) * sim.dx;
+    return g;
+}
+
+inline void seedColumn(const MACWater3D& sim,
+                       std::vector<MACWater3D::Vec3>& pos,
+                       std::vector<MACWater3D::Vec3>& vel,
+                       const ColumnGeometry& g) {
+    const float maxX = g.wallX + g.a;
+    const float maxY = g.floorY + g.height;
+    seedLattice(sim, pos, vel, [&](float x, float y, float) {
+        return x < maxX && y < maxY;
+    });
+}
+
+// Bubble tank: one spherical air bubble of radius R released near the bottom
+// of a tall tank of still liquid (two-phase mode), for the rise speed.  In
+// units of R, inside the solid borders: tank 16 x 22 x 16 (eight bubble
+// diameters wide, so the walls change the rise speed by a few per cent at
+// most), bubble centre 3 above the floor on the axis, liquid surface at 20
+// (eight diameters of liquid above the bubble), 2 of air under the lid.  The
+// grid decides R: the largest radius for which the inner box holds those
+// proportions (R = inner height / 22 for a grid of 16R+4 x 22R+4 x 16R+4).
+inline BubbleGeometry bubbleTankGeometry(const MACWater3D& sim, float stretch = 1.0f) {
+    BubbleGeometry g;
+    g.stretch = stretch;
+    const int bt = std::max(1, sim.params.borderThickness);
+    const float innerX = (float)std::max(1, sim.nx - 2 * bt) * sim.dx;
+    const float innerY = (float)std::max(1, sim.ny - 2 * bt) * sim.dx;
+    const float innerZ = (float)std::max(1, sim.nz - 2 * bt) * sim.dx;
+    const float floorY = (float)bt * sim.dx;
+    g.radius = std::min({innerY / 22.0f, innerX / 16.0f, innerZ / 16.0f});
+    g.cx = 0.5f * sim.nx * sim.dx;
+    g.cz = 0.5f * sim.nz * sim.dx;
+    g.cy = floorY + 3.0f * g.radius;
+    g.poolTop = floorY + 20.0f * g.radius;
+    return g;
 }
 
 }  // namespace water3d_scenes

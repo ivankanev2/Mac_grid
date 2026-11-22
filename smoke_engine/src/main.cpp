@@ -12,6 +12,8 @@
 #include <ctime>
 #include <cstring>
 #include <functional>
+#include <chrono>
+#include <thread>
 
 #include "UI/panels.h"
 
@@ -44,6 +46,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "Sim/mac_water_sim.h"
 #include "Sim/mac_water3d.h"
 #include "Sim/Water3D/water3d_test_scenes.h"
+#include "src/water3d_setup.h"
 #include "Sim/mac_smoke3d.h"
 #include "Sim/pressure_solver.h"
 #include "Renderer/smoke_renderer.h"
@@ -635,6 +638,26 @@ static std::string shellQuote(const std::filesystem::path& path) {
     return out;
 }
 
+// The slice colour map (1 - exp(-value)) was tuned on the SI values of the
+// 1 m box.  Pressure (p / rho), divergence, speed and level-set distance
+// change with the size of the box (dynamic similarity with gravity fixed:
+// p / rho and distance x L, speed x sqrt(L), divergence / sqrt(L), L = box
+// size / 1 m), so they are shown in the units of the box and the same scene
+// looks the same at any box size.  The water raster is a fill fraction.
+static void scaleWater3DSliceForDisplay(MACWater3D::SliceData& slice, int field, const MACWater3D& water3D) {
+    const float L = water3D.boxSize();
+    if (!(L > 0.0f) || std::fabs(L - 1.0f) < 1.0e-5f) return;
+    float factor = 1.0f;
+    switch (static_cast<MACWater3D::DebugField>(field)) {
+        case MACWater3D::DebugField::Pressure:   factor = 1.0f / L; break;
+        case MACWater3D::DebugField::Divergence: factor = std::sqrt(L); break;
+        case MACWater3D::DebugField::Speed:      factor = 1.0f / std::sqrt(L); break;
+        case MACWater3D::DebugField::LevelSet:   factor = 1.0f / L; break;
+        default: return;
+    }
+    for (float& value : slice.values) value *= factor;
+}
+
 static bool captureWorkspaceFrame(int workspace,
                                   const UI::Settings& renderUi,
                                   MAC2D& sim,
@@ -778,6 +801,7 @@ static bool captureWorkspaceFrame(int workspace,
                     static_cast<MACWater3D::SliceAxis>(axis),
                     sliceIndex,
                     static_cast<MACWater3D::DebugField>(field));
+                scaleWater3DSliceForDisplay(slice, field, water3D);
                 bakeRenderer.updateWaterFromSlice(slice.values, slice.solid, slice.width, slice.height, waterRender);
                 std::vector<uint8_t> waterRGBA;
                 if (!readTextureRGBA(bakeRenderer.waterTex(), bakeRenderer.width(), bakeRenderer.height(), waterRGBA)) {
@@ -791,6 +815,8 @@ static bool captureWorkspaceFrame(int workspace,
             }
             bakeRenderer.resize(outputWidth, outputHeight);
             water3D.syncHostVolume();
+            bakeRenderer.setWaterSolidSdf(water3D.solidNodePhi(), water3D.nx, water3D.ny, water3D.nz, water3D.dx,
+                                          water3D.solidSdfVersion(), water3D.effectiveBorderThickness(), water3D.params.openTop);
             bakeRenderer.updateWaterFromVolume(water3D.water, water3D.solid,
                                                water3D.nx, water3D.ny, water3D.nz,
                                                viewMode,
@@ -856,7 +882,25 @@ int main()
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 
-    const StartupWindowConfig startupWindow = computeStartupWindowConfig();
+    StartupWindowConfig startupWindow = computeStartupWindowConfig();
+    // VIZIOR_WINDOW_SIZE=W,H gives the window a fixed size instead of one fitted to the monitor (frame
+    // grabs that do not depend on the display); the UI scale follows the same rule as the fitted size.
+    if (const char* ws = std::getenv("VIZIOR_WINDOW_SIZE")) {
+        int w = 0, h = 0;
+        if (std::sscanf(ws, "%d,%d", &w, &h) == 2 && w >= 640 && h >= 480) {
+            const float fit = std::clamp(std::min((float)w / 1480.0f, (float)h / 920.0f), 0.72f, 1.18f);
+            startupWindow.width = w;
+            startupWindow.height = h;
+            startupWindow.uiScale = std::clamp(0.80f * std::sqrt(std::max(0.55f, fit)), 0.65f, 0.95f);
+        }
+    }
+    // VIZIOR_UI_NO_INPUT=1: the window does not take the focus and the panels ignore mouse and keyboard
+    // (unattended UI test runs on a desktop somebody may be using).
+    const bool uiNoInput = [] { const char* v = std::getenv("VIZIOR_UI_NO_INPUT"); return v != nullptr && v[0] != '0'; }();
+    if (uiNoInput) {
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+    }
     GLFWwindow* win = glfwCreateWindow(startupWindow.width, startupWindow.height, "Vizior | Fluid Research Engine", nullptr, nullptr);
     if (!win) return 1;
     if (startupWindow.hasPosition) {
@@ -882,7 +926,14 @@ int main()
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "vizior_layout.ini";
+    // The layout file.  "_v2": the panels were reorganised on 2026-11-12 (UI/ui_internal.h) and a layout
+    // saved before that would put the new panels in the old places; the old vizior_layout.ini is left
+    // alone.  VIZIOR_LAYOUT_INI=path uses another file (test runs that must not touch the user's layout).
+    static std::string layoutIni = "vizior_layout_v2.ini";
+    if (const char* iniPath = std::getenv("VIZIOR_LAYOUT_INI")) {
+        if (iniPath[0] != '\0') layoutIni = iniPath;
+    }
+    io.IniFilename = layoutIni.c_str();
 
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -925,6 +976,10 @@ int main()
     float lastCoupledStepMs = 0.0f;
     float lastSmoke3DStepMs = 0.0f;
     float lastWater3DStepMs = 0.0f;
+    // Which limit of MACWater3D::timeStepLimits set the last Water 3D step.
+    MACWater3D::StepLimit lastWater3DStepLimit = MACWater3D::StepLimit::Cap;
+    // Simulated and wall seconds since the last update of UI::Settings::simRealTimeRatio.
+    double realTimeWall = 0.0, realTimeSim = 0.0;
     auto invalidate3DRenderCaches = [&]() {
         smoke3DRenderCache = {};
         water3DRenderCache = {};
@@ -940,9 +995,15 @@ int main()
     // internal allocations across both sims.
     PressureSolver sharedPressureSolver;
 
-    auto dxForGrid = [](int gx, int gy, int gz) {
-        return 1.0f / (float)std::max({gx, gy, gz, 1});
+    // Cell size of a 3D grid whose longest side is `boxSize` metres long,
+    // solid borders included (Smoke 3D: 1 m; Water 3D: "Box size (m)").
+    auto dxForGrid = [](int gx, int gy, int gz, float boxSize = 1.0f) {
+        return boxSize / (float)std::max({gx, gy, gz, 1});
     };
+    // Box size, "Tank in metres" and the cell size of the Water 3D settings: src/water3d_setup.h (shared with
+    // build/Water3DRun).
+    auto applyWater3DTankToGrid = [](UI::Settings& s) { Water3DSetup::applyTankToGrid(s); };
+    auto water3DCellSizeOf = [](const UI::Settings& s, int gx, int gy, int gz) { return Water3DSetup::cellSizeOf(s, gx, gy, gz); };
 
     MAC2D sim(NX, NY, dx, dt_initial);
     MACWater waterSim(NX, NY, dx, dt_initial);
@@ -980,8 +1041,17 @@ int main()
         waterSim.syncSolidsFrom(sim);
     };
 
+    // The Water 3D start scene, nozzle and step: src/water3d_setup.h, shared by the live workspace, the bake
+    // of the workspace as set up and build/Water3DRun (the command-line run, plan step 7).
+    auto seedWater3DScene = [](MACWater3D& w3, UI::Settings& s) { Water3DSetup::seedScene(w3, s); };
+    auto syncWater3DEmitter = [](MACWater3D& w3, UI::Settings& s, bool honourEditing) -> bool {
+        return Water3DSetup::syncEmitter(w3, s, honourEditing);
+    };
+    auto stepWater3D = [](MACWater3D& w3, UI::Settings& s, float dt) { Water3DSetup::step(w3, s, dt); };
+
     auto activateWorkspace = [&](int workspace) {
         workspace = std::clamp(workspace, (int)UI::kWorkspaceSmoke2D, (int)UI::kWorkspaceCoupled);
+        ui.simTime = 0.0;   // status bar: simulated time since this restart
 
         sim.reset();
         waterSim.reset();
@@ -997,75 +1067,12 @@ int main()
             const int nz3 = std::max(1, ui.smoke3DNZ);
             smoke3D.reset(nx3, ny3, nz3, dxForGrid(nx3, ny3, nz3), smoke3D.dt);
         } else if (workspace == UI::kWorkspaceWater3D) {
+            applyWater3DTankToGrid(ui);
             const int nx3 = std::max(1, ui.water3DNX);
             const int ny3 = std::max(1, ui.water3DNY);
             const int nz3 = std::max(1, ui.water3DNZ);
-            water3D.reset(nx3, ny3, nz3, dxForGrid(nx3, ny3, nz3), water3D.dt);
-            // VIZIOR_WATER3D_SCENE=dambreak|pool seeds a test volume at start-up
-            // (same blocks as tools/water3d_backend_compare.cpp).
-            if (const char* scene = std::getenv("VIZIOR_WATER3D_SCENE")) {
-                const std::string sc(scene);
-                const float domX = water3D.nx * water3D.dx;
-                const float domY = water3D.ny * water3D.dx;
-                const float domZ = water3D.nz * water3D.dx;
-                float fx = 0.45f, fy = 0.70f, fz = 0.45f;
-                if (sc == "pool") { fx = 1.0f; fy = 0.40f; fz = 1.0f; }
-                if (sc == "dambreak" || sc == "pool") {
-                    const int ppc = std::max(1, water3D.params.particlesPerCell);
-                    const int n1 = (int)std::ceil(std::cbrt((float)ppc));
-                    std::vector<MACWater3D::Vec3> pos;
-                    std::vector<MACWater3D::Vec3> vel;
-                    for (int k = 0; k < water3D.nz; ++k)
-                        for (int j = 0; j < water3D.ny; ++j)
-                            for (int i = 0; i < water3D.nx; ++i) {
-                                const float cx = (i + 0.5f) * water3D.dx;
-                                const float cy = (j + 0.5f) * water3D.dx;
-                                const float cz = (k + 0.5f) * water3D.dx;
-                                if (cx > fx * domX || cy > fy * domY || cz > fz * domZ) continue;
-                                for (int c = 0; c < n1; ++c)
-                                    for (int b = 0; b < n1; ++b)
-                                        for (int a = 0; a < n1; ++a) {
-                                            pos.push_back({(i + (a + 0.5f) / n1) * water3D.dx,
-                                                           (j + (b + 0.5f) / n1) * water3D.dx,
-                                                           (k + (c + 0.5f) / n1) * water3D.dx});
-                                            vel.push_back({0.0f, 0.0f, 0.0f});
-                                        }
-                            }
-                    // The scene must fit: raise the particle cap when needed.
-                    const int needed = (int)std::min<std::size_t>(pos.size() + pos.size() / 8, (std::size_t)50000000);
-                    if (water3D.params.maxParticles < needed) {
-                        ui.water3DMaxParticles = needed;
-                        MACWater3D::Params p3s = water3D.params;
-                        p3s.maxParticles = needed;
-                        water3D.setParams(p3s);
-                    }
-                    water3D.addParticlesDirect(pos, vel);
-                }
-                // Two-phase test scenes (Sim/Water3D/water3d_test_scenes.h):
-                // a pool with an air pocket, and an inverted bottle above a
-                // pool.  Both want "Water 3D two-phase air" on to behave.
-                if (sc == "bubble" || sc == "bottle") {
-                    std::vector<MACWater3D::Vec3> pos;
-                    std::vector<MACWater3D::Vec3> vel;
-                    if (sc == "bubble") {
-                        water3d_scenes::seedBubble(water3D, pos, vel, water3d_scenes::bubbleGeometry(water3D));
-                    } else {
-                        const water3d_scenes::BottleGeometry g = water3d_scenes::bottleGeometry(water3D);
-                        water3D.setVoxelSolids(water3d_scenes::bottleSolidMask(water3D, g));
-                        water3d_scenes::seedBottle(water3D, pos, vel, g);
-                    }
-                    const long long cells = (long long)water3D.nx * water3D.ny * water3D.nz;
-                    const long long air = cells * (long long)std::max(1, water3D.params.particlesPerCell);
-                    const int needed = (int)std::min<long long>((long long)pos.size() + air + air / 4, 50000000LL);
-                    if (water3D.params.maxParticles < needed) {
-                        ui.water3DMaxParticles = needed;
-                        MACWater3D::Params p3s = water3D.params;
-                        p3s.maxParticles = needed;
-                        water3D.setParams(p3s);
-                    }
-                    water3D.addParticlesDirect(pos, vel);
-                }
-            }
+            water3D.reset(nx3, ny3, nz3, water3DCellSizeOf(ui, nx3, ny3, nz3), water3D.dt);
+            seedWater3DScene(water3D, ui);
         }
 
         ++smoke3DSimVersion;
@@ -1085,12 +1092,24 @@ int main()
         else if (w == "coupled") ui.activeWorkspace = UI::kWorkspaceCoupled;
         else if (w == "smoke2d") ui.activeWorkspace = UI::kWorkspaceSmoke2D;
     }
+    //   VIZIOR_WATER3D_CAMERA=YAW,PITCH,ZOOM sets the 3D view's camera (degrees, degrees, zoom; default 35,20,1.15),
+    //   for frame grabs from a given side.
+    if (const char* cam = std::getenv("VIZIOR_WATER3D_CAMERA")) {
+        float yaw = 0.0f, pitch = 0.0f, zoom = 0.0f;
+        if (std::sscanf(cam, "%f,%f,%f", &yaw, &pitch, &zoom) == 3 && zoom > 0.0f) {
+            ui.water3DViewYawDeg = yaw;
+            ui.water3DViewPitchDeg = pitch;
+            ui.water3DViewZoom = zoom;
+        }
+    }
     if (const char* view = std::getenv("VIZIOR_WATER3D_VIEW")) {
         const std::string v(view);
         if (v == "volume") ui.water3DViewMode = 0;
         else if (v == "slice") ui.water3DViewMode = 1;
         else if (v == "surface") ui.water3DViewMode = 2;
     }
+    //   VIZIOR_WATER3D_SPARSE=0|1: sparse water drawn as drops in the surface view (default 1).
+    if (const char* sp = std::getenv("VIZIOR_WATER3D_SPARSE")) ui.water3DSparseDrops = std::atoi(sp) != 0;
     //   VIZIOR_WATER3D_DISPLAY=overlay|particles|both|bubbles sets "Water 3D
     //   display" (particles: yellow water and, in two-phase, white air;
     //   bubbles: the surface plus only the air that is under water).
@@ -1108,25 +1127,28 @@ int main()
     }
     //   VIZIOR_WATER3D_SLICE_INDEX=N picks the slice of the slice view.
     if (const char* si = std::getenv("VIZIOR_WATER3D_SLICE_INDEX")) ui.water3DSliceIndex = std::max(0, std::atoi(si));
-    if (const char* grid = std::getenv("VIZIOR_WATER3D_GRID")) {
-        int gx = 0, gy = 0, gz = 0;
-        if (std::sscanf(grid, "%d,%d,%d", &gx, &gy, &gz) == 3 && gx >= 16 && gy >= 16 && gz >= 16) {
-            ui.water3DNX = gx;
-            ui.water3DNY = gy;
-            ui.water3DNZ = gz;
-        }
+    //   VIZIOR_WATER3D_FIELD=water|pressure|divergence|speed|levelset picks
+    //   the field of the slice view ("Water 3D debug field").
+    if (const char* field = std::getenv("VIZIOR_WATER3D_FIELD")) {
+        const std::string v(field);
+        if (v == "water") ui.water3DDebugField = 0;
+        else if (v == "pressure") ui.water3DDebugField = 1;
+        else if (v == "divergence") ui.water3DDebugField = 2;
+        else if (v == "speed") ui.water3DDebugField = 3;
+        else if (v == "levelset") ui.water3DDebugField = 4;
     }
-    //   VIZIOR_PLAY=1 starts the simulation running (headless timing runs).
-    if (std::getenv("VIZIOR_PLAY") != nullptr) ui.playing = true;
-    //   VIZIOR_WATER3D_TWO_PHASE=1 starts the 3D water in MultiFLIP two-phase
-    //   mode (air as a second fluid, both backends), e.g. with the bubble or
-    //   bottle scene.
-    if (std::getenv("VIZIOR_WATER3D_TWO_PHASE") != nullptr) ui.water3DTwoPhase = true;
-    //   VIZIOR_WATER3D_GEYSER=SECONDS starts the two-phase geyser (the panel's
-    //   button) for that many simulated seconds, for headless checks.
-    if (const char* g = std::getenv("VIZIOR_WATER3D_GEYSER")) {
-        ui.water3DGeyserTimeLeft = std::max(0.0f, (float)std::atof(g));
-    }
+    //   VIZIOR_PLAY=1 starts the simulation running (headless timing runs),
+    //   VIZIOR_PLAY=0 paused (frame grabs of a scene as it was seeded).
+    if (const char* play = std::getenv("VIZIOR_PLAY")) ui.playing = (std::strcmp(play, "0") != 0);
+    //   VIZIOR_FPS_CAP=N sets the frame rate cap of the viewer ("Frame rate cap (fps)" in Settings, default
+    //   144); 0 = no cap.
+    if (const char* cap = std::getenv("VIZIOR_FPS_CAP")) ui.fpsCap = std::max(0, std::atoi(cap));
+    //   The Water 3D start options VIZIOR_WATER3D_SCENE, _SOLID, _GRID, _BOX_SIZE, _TANK with _CELL_MM, _TWO_PHASE,
+    //   _GEYSER, _BACKEND and the nozzle _EMITTER, _EMITTER_* (see Water3DSetup::applyStartOptions, which
+    //   build/Water3DRun reads its scenes with): one parser for the viewer and the command-line run.
+    Water3DSetup::applyStartOptions(ui, [](const char* name) {
+        return std::getenv((std::string("VIZIOR_WATER3D_") + name).c_str());
+    });
 
     int activeWorkspace = std::clamp(ui.activeWorkspace, (int)UI::kWorkspaceSmoke2D, (int)UI::kWorkspaceCoupled);
     activateWorkspace(activeWorkspace);
@@ -1179,12 +1201,12 @@ int main()
     offlineCoupled.setSharedPressureSolver(&offlineSharedPressureSolver);
 
     SmokeRenderer offlineBakeRenderer(1, 1);
-    struct OfflineBakeRuntime {
+    // The frame clock of a bake of the workspace as set up (nextFrame, totalFrames, frameInterval, the step
+    // counts) is Water3DSetup::FrameClock, shared with build/Water3DRun.
+    struct OfflineBakeRuntime : Water3DSetup::FrameClock {
         bool running = false;
         bool cancelRequested = false;
         bool useLiveState = false;
-        int nextFrame = 0;
-        int totalFrames = 0;
         int workspace = UI::kWorkspaceSmoke2D;
         int outputWidth = 0;
         int outputHeight = 0;
@@ -1199,6 +1221,10 @@ int main()
         std::string framePrefix;
         UI::Settings snapshot{};
         double startTime = 0.0;
+        // "The workspace as set up" (Water 3D, ui.offlineBakeAsSetUp): the bake's own solver is started from
+        // the Inspector's settings like the live one (scene, tank, fluid, two-phase, top, nozzle, geyser) and
+        // advanced with the solver's time step rule; frame k is taken at exactly k x frameInterval.
+        bool asSetUp = false;
     };
     OfflineBakeRuntime offlineBake;
 
@@ -1298,53 +1324,69 @@ int main()
         smoke3DRef.setParams(s3);
     };
 
-    auto configureOfflineWater3DScene = [&](const UI::Settings& cfg, MACWater3D& water3DRef) {
-        water3DRef.setDt(cfg.offlineBakeFixedDt);
-        MACWater3D::Params p3 = water3DRef.params;
-        p3.waterDissipation = cfg.waterDissipation;
-        p3.gravity = cfg.waterGravity;
-        p3.velDamping = cfg.waterVelDamping;
-        p3.openTop = false;
-        p3.pressureIters = cfg.water3DPressureIters;
-        p3.pressureSolverMode = cfg.water3DPressureSolverMode;
-        p3.useAPIC = cfg.water3DUseAPIC;
-        p3.flipBlend = cfg.water3DFlipBlend;
-        p3.pressureOmega = cfg.water3DPressureOmega;
-        p3.pressureMGOmega = cfg.water3DPressureMGOmega;
-        p3.pressureMGVCycles = cfg.water3DPressureMGVCycles;
-        p3.pressureMGCoarseIters = cfg.water3DPressureMGCoarseIters;
-        p3.densityProjection = cfg.water3DDensityProjection;
-        p3.densityRelaxTime = cfg.water3DDensityRelaxTime;
-        p3.reseedRelaxIters = cfg.water3DRelaxIters;
-        p3.particlesPerCell = cfg.water3DParticlesPerCell;
-        p3.maxParticles = cfg.water3DMaxParticles;
-        p3.viscosity = cfg.water3DViscosity;
-        p3.reseedRelaxStrength = cfg.water3DRelaxStrength;
-        p3.twoPhase = cfg.water3DTwoPhase;
-        p3.airDensity = cfg.water3DAirDensity;
-        p3.surfaceTension = cfg.water3DSurfaceTension;
-        p3.twoPhaseVolumeControl = cfg.water3DVolumeControl;
-        p3.twoPhaseLiquidInterface = cfg.water3DLiquidInterface;
-        p3.twoPhaseLiquidFaces = cfg.water3DLiquidInterface;
-        p3.twoPhasePhaseCoefficients = cfg.water3DPhaseCoefficients;
-        p3.twoPhaseRefillLiquid = cfg.water3DRefillLiquid;
-        p3.twoPhaseAirMaxSpeed = cfg.water3DAirMaxSpeed;
-        if (p3.twoPhase) {
-            // The air fills every non-solid cell at particlesPerCell when the
-            // mode turns on; a smaller cap truncates that fill silently.
-            const long long need = (long long)water3DRef.nx * water3DRef.ny * water3DRef.nz
-                                 * (long long)std::max(1, p3.particlesPerCell) * 5 / 4 + 65536;
-            if ((long long)p3.maxParticles < need) p3.maxParticles = (int)std::min<long long>(need, 50000000LL);
-        }
-        water3DRef.setParams(p3);
+    // The settings' fluid, pressure, transfer, two-phase and backend choices into a solver (src/water3d_setup.h).
+    auto configureOfflineWater3DScene = [&](const UI::Settings& cfg, MACWater3D& water3DRef, bool asSetUp = false) {
+        Water3DSetup::configure(cfg, water3DRef, asSetUp);
+    };
 
-        MACWater3D::BackendPreference requestedWaterBackend = MACWater3D::BackendPreference::Auto;
-        switch (cfg.water3DBackendMode) {
-            case 1: requestedWaterBackend = MACWater3D::BackendPreference::CPU; break;
-            case 2: requestedWaterBackend = MACWater3D::BackendPreference::CUDA; break;
-            default: break;
+    // A Water 3D bake takes fixed steps (sub-stepping is not built), so it
+    // is checked against the solver's time step rule and says where the step
+    // is outside it: in the log (stdout and job.txt) and in the panel
+    // (ui.offlineBakeDtWarning), instead of running unstably without notice.
+    struct OfflineBakeStepCheck {
+        bool active = false;
+        float cfl = 0.9f;
+        float fixedDt = 0.0f;
+        float cellSize = 0.0f;
+        float gravityLimit = 0.0f;       // s, MACWater3D::gravityTimeStep
+        float gravityStepLimit = 1.0f;   // Params::gravityStepLimit
+        int steps = 0;
+        int stepsOverCellCrossing = 0;   // steps in which something crossed more than cfl cells
+        float worstCellsPerStep = 0.0f;
+        float worstSpeed = 0.0f;
+    };
+    OfflineBakeStepCheck offlineBakeCheck;
+    auto noteOfflineBakeStep = [&](const MACWater3D& simRef) {
+        if (!offlineBakeCheck.active || !(simRef.dx > 0.0f)) return;
+        const float speed = simRef.stats().maxSpeed;
+        const float cells = speed * simRef.dt / simRef.dx;
+        ++offlineBakeCheck.steps;
+        if (cells > offlineBakeCheck.cfl) ++offlineBakeCheck.stepsOverCellCrossing;
+        if (cells > offlineBakeCheck.worstCellsPerStep) {
+            offlineBakeCheck.worstCellsPerStep = cells;
+            offlineBakeCheck.worstSpeed = speed;
         }
-        water3DRef.setBackendPreference(requestedWaterBackend);
+    };
+    // Empty when every step so far was inside the rule.
+    auto offlineBakeStepReport = [&]() -> std::string {
+        const OfflineBakeStepCheck& c = offlineBakeCheck;
+        if (!c.active) return std::string();
+        const bool overGravity = c.fixedDt > c.gravityLimit;
+        const bool overCrossing = c.stepsOverCellCrossing > 0;
+        if (!overGravity && !overCrossing) return std::string();
+        char buf[512];
+        std::string out;
+        std::snprintf(buf, sizeof(buf), "Water 3D fixed step %.3g ms, cells of %.4g mm.", 1000.0f * c.fixedDt, 1000.0f * c.cellSize);
+        out += buf;
+        if (overGravity) {
+            const float ratio = c.fixedDt / c.gravityLimit;
+            std::snprintf(buf, sizeof(buf),
+                          " The step is %.1f times the gravity limit of %.3g ms: water released from rest falls %.1f cells in one step.",
+                          ratio, 1000.0f * c.gravityLimit, 0.5f * c.gravityStepLimit * ratio * ratio);
+            out += buf;
+        }
+        if (overCrossing) {
+            std::snprintf(buf, sizeof(buf),
+                          " In %d of %d steps the flow crossed more than %.2g cells (worst %.1f cells at %.3g m/s).",
+                          c.stepsOverCellCrossing, c.steps, c.cfl, c.worstCellsPerStep, c.worstSpeed);
+            out += buf;
+        }
+        out += " Outside the solver's time step rule: expect an unstable result, lower the fixed dt (sub-stepping is not built yet).";
+        return out;
+    };
+    auto showOfflineBakeStepReport = [&]() {
+        const std::string report = offlineBakeStepReport();
+        std::snprintf(ui.offlineBakeDtWarning, sizeof(ui.offlineBakeDtWarning), "%s", report.c_str());
     };
 
     auto stepOfflineWorkspace = [&](int workspace,
@@ -1367,6 +1409,7 @@ int main()
             case UI::kWorkspaceWater3D:
                 water3DRef.setDt(dt);
                 water3DRef.step();
+                noteOfflineBakeStep(water3DRef);
                 break;
             case UI::kWorkspaceCoupled:
                 coupledRef.setDt(dt);
@@ -1490,7 +1533,7 @@ int main()
             const int nx3 = std::max(1, job.snapshot.water3DNX);
             const int ny3 = std::max(1, job.snapshot.water3DNY);
             const int nz3 = std::max(1, job.snapshot.water3DNZ);
-            offlineWater3D.reset(nx3, ny3, nz3, dxForGrid(nx3, ny3, nz3), job.fixedDt);
+            offlineWater3D.reset(nx3, ny3, nz3, water3DCellSizeOf(job.snapshot, nx3, ny3, nz3), job.fixedDt);
         }
 
         configureOffline2DScene(job.snapshot, offlineSmoke2D, offlineWater2D, offlineCoupled);
@@ -1519,23 +1562,90 @@ int main()
         }
     };
 
+    // Bake of the Water 3D workspace as set up: the bake's own solver goes through what a start of the live
+    // workspace goes through (grid or tank, start scene, every setting, backend, nozzle through the guards).
+    // The live solver is not touched.  Water3DSetup::startAsSetUp, shared with build/Water3DRun.
+    auto initializeWater3DSetupScene = [&](OfflineBakeRuntime& job) {
+        Water3DSetup::startAsSetUp(offlineWater3D, job.snapshot);
+        job.startLitres = Water3DSetup::liquidLitres(offlineWater3D);
+    };
+    // One line per baked frame in frames.txt: when it was taken and the state of the solver then.
+    auto appendSetupFrameRecord = [&](const OfflineBakeRuntime& job, int frame) {
+        try {
+            const bool first = (frame == 0);
+            std::ofstream out(job.jobDir / "frames.txt", first ? (std::ios::out | std::ios::trunc) : (std::ios::out | std::ios::app));
+            if (!out) return;
+            if (first) out << Water3DSetup::frameRecordHeader();
+            out << Water3DSetup::frameRecordLine(offlineWater3D, job, frame);
+        } catch (...) {
+        }
+    };
+    // units.txt of a bake of the workspace as set up: the solver's units record (it lists the emitter with
+    // what it delivered) plus how the bake advanced.  Written at the start and again at the end.
+    auto writeSetupUnitsRecord = [&](const OfflineBakeRuntime& job) {
+        try {
+            std::ofstream units(job.jobDir / "units.txt", std::ios::out | std::ios::trunc);
+            if (!units) return;
+            units << Water3DSetup::unitsRecordText(offlineWater3D, job.snapshot, job,
+                "SmokeEngine bake of the workspace as set up (steps from the time step rule, frames at multiples of the frame interval)");
+        } catch (...) {
+        }
+    };
+
     auto writeOfflineBakeManifest = [&](const OfflineBakeRuntime& job) {
         try {
             std::ofstream manifest(job.jobDir / "job.txt", std::ios::out | std::ios::trunc);
             if (!manifest) return;
             const std::time_t nowTs = std::time(nullptr);
             manifest << "Vizior Offline Bake\n";
-            manifest << "Mode: " << (job.useLiveState ? "current live state" : "self-contained hidden scene") << "\n";
+            manifest << "Mode: " << (job.useLiveState ? "current live state" : (job.asSetUp ? "the workspace as set up" : "self-contained hidden scene")) << "\n";
             manifest << "Workspace: " << UI::ActiveWorkspaceLabel(job.workspace) << "\n";
             manifest << "Frames: " << job.totalFrames << "\n";
             manifest << "Output resolution: " << job.outputWidth << " x " << job.outputHeight << "\n";
             manifest << "Video FPS: " << job.videoFPS << "\n";
+            if (job.asSetUp) {
+                manifest << Water3DSetup::manifestSetUpLines(offlineWater3D, job.snapshot, job);
+            } else {
             manifest << "Sim steps per frame: " << job.simStepsPerFrame << "\n";
             manifest << "Fixed sim dt: " << job.fixedDt << "\n";
+            }
+            if (job.workspace == UI::kWorkspaceWater3D && offlineBakeCheck.active) {
+                const MACWater3D& w3 = job.useLiveState ? water3D : offlineWater3D;
+                manifest << "Water 3D grid: " << w3.nx << " x " << w3.ny << " x " << w3.nz << "\n";
+                manifest << "Water 3D box size (m): " << w3.boxSize() << "\n";
+                manifest << "Water 3D cell size (mm): " << 1000.0f * w3.dx << "\n";
+                manifest << "Water 3D gravity limit of the step (s): " << offlineBakeCheck.gravityLimit << "\n";
+                const std::string report = offlineBakeStepReport();
+                manifest << "Time step check at start: " << (report.empty() ? "inside the rule" : report) << "\n";
+                // Every physical parameter of the run with its unit (plan row 3):
+                // units.txt next to the frames, so a frame can be traced to them.
+                MACWater3D::UnitsContext ctx;
+                ctx.fixedDt = job.fixedDt;
+                ctx.caller = "SmokeEngine offline bake (fixed dt; every frame = sim steps per frame x fixed dt)";
+                std::ofstream units(job.jobDir / "units.txt", std::ios::out | std::ios::trunc);
+                if (units) {
+                    units << w3.unitsRecord(ctx);
+                    units << "bake_frames = " << job.totalFrames << "\n"
+                          << "bake_steps_per_frame = " << job.simStepsPerFrame << "\n"
+                          << "bake_frame_interval = " << job.fixedDt * (float)job.simStepsPerFrame << " s  # simulated time per frame\n";
+                    manifest << "Units record: units.txt\n";
+                }
+                if (!job.useLiveState && job.snapshot.offlineBakeInjectSource) {
+                    // The source as placed (fractions of the grid, see applyOfflineSource), in metres.
+                    const float gx = w3.nx * w3.dx, gy = w3.ny * w3.dx, gz = w3.nz * w3.dx;
+                    const MACWater3D::Vec3 o = w3.tankOrigin();
+                    const float radius = std::max(w3.dx, job.snapshot.offlineBakeSourceRadius * std::min({gx, gy, gz}));
+                    manifest << "Water 3D source centre (m, tank coordinates): ("
+                             << job.snapshot.offlineBakeSourcePosX * gx - o.x << ", "
+                             << job.snapshot.offlineBakeSourcePosY * gy - o.y << ", "
+                             << job.snapshot.offlineBakeSourcePosZ * gz - o.z << "), radius (m): " << radius
+                             << ", velocity (m/s) as below\n";
+                }
+            }
             manifest << "Frame prefix: " << job.framePrefix << "\n";
             manifest << "Encode video: " << (job.encodeVideo ? "yes" : "no") << "\n";
             manifest << "Keep image sequence: " << (job.keepImageSequence ? "yes" : "no") << "\n";
-            if (!job.useLiveState) {
+            if (!job.useLiveState && !job.asSetUp) {
                 manifest << "Warmup steps: " << job.snapshot.offlineBakeWarmupSteps << "\n";
                 manifest << "Procedural source: " << (job.snapshot.offlineBakeInjectSource ? "yes" : "no") << "\n";
                 if (job.snapshot.offlineBakeInjectSource) {
@@ -1560,6 +1670,26 @@ int main()
     };
 
     auto finishOfflineBake = [&](const std::string& status) {
+        if (offlineBake.asSetUp) {
+            // What was actually run: the final units record (the emitter's delivered volume, the liquid now)
+            // and the steps the rule took, in units.txt and at the end of job.txt.
+            writeSetupUnitsRecord(offlineBake);
+            try {
+                std::ofstream manifest(offlineBake.jobDir / "job.txt", std::ios::out | std::ios::app);
+                if (manifest) {
+                    manifest << Water3DSetup::manifestEndLines(offlineWater3D, offlineBake);
+                }
+            } catch (...) {
+            }
+            std::fprintf(stdout, "[bake] workspace as set up: %d frames, %.6f s simulated, %lld steps (per frame min %d, max %d), liquid %.6f -> %.6f L\n",
+                         offlineBake.nextFrame, offlineWater3D.simulatedTime(), offlineBake.stepsTotal, offlineBake.stepsMin, offlineBake.stepsMax,
+                         offlineBake.startLitres, 1000.0 * (double)offlineWater3D.liquidParticleCountNow() * offlineWater3D.particleVolume());
+            std::fflush(stdout);
+            // The bake's solver is not needed any more: give its memory back.
+            offlineWater3D.clearEmitters();
+            offlineWater3D.reset(1, 1, 1, 1.0f, dt_initial);
+            offlineBake.asSetUp = false;
+        }
         offlineBake.running = false;
         offlineBake.cancelRequested = false;
         ui.offlineBakeRunning = false;
@@ -1568,6 +1698,23 @@ int main()
         ++water3DSimVersion;
         invalidate3DRenderCaches();
         setOfflineStatus(status);
+        if (offlineBakeCheck.active) {
+            // Result of the time step check: panel, stdout and the job's log.
+            const std::string report = offlineBakeStepReport();
+            showOfflineBakeStepReport();
+            std::fprintf(stdout, "[bake] time step check: %s\n",
+                         report.empty() ? "every step inside the solver's time step rule" : ("WARNING: " + report).c_str());
+            std::fflush(stdout);
+            try {
+                std::ofstream manifest(offlineBake.jobDir / "job.txt", std::ios::out | std::ios::app);
+                if (manifest) {
+                    manifest << "Time step check at end (" << offlineBakeCheck.steps << " steps): "
+                             << (report.empty() ? "inside the rule" : report) << "\n";
+                }
+            } catch (...) {
+            }
+            offlineBakeCheck.active = false;
+        }
     };
 
     auto startOfflineBake = [&]() {
@@ -1604,6 +1751,8 @@ int main()
         job.encodeVideo = ui.offlineBakeAutoEncodeVideo;
         job.keepImageSequence = ui.offlineBakeKeepImageSequence;
         job.framePrefix = framePrefix;
+        job.asSetUp = !job.useLiveState && job.workspace == UI::kWorkspaceWater3D && ui.offlineBakeAsSetUp;
+        job.frameInterval = 0.001 * (double)std::clamp(ui.offlineBakeFrameMs, 0.01f, 60000.0f);
         job.snapshot = ui;
         job.snapshot.activeWorkspace = job.workspace;
         job.snapshot.offlineBakeSourceDurationFrames = std::max(0, job.snapshot.offlineBakeSourceDurationFrames);
@@ -1626,11 +1775,37 @@ int main()
             return;
         }
 
-        if (!job.useLiveState) {
+        // Time step check of a Water 3D bake (set up before the warm-up
+        // steps of the hidden scene, which are checked too).
+        offlineBakeCheck = OfflineBakeStepCheck{};
+        ui.offlineBakeDtWarning[0] = '\0';
+        if (job.workspace == UI::kWorkspaceWater3D && !job.asSetUp) {
+            OfflineBakeStepCheck& c = offlineBakeCheck;
+            c.active = true;
+            c.cfl = std::max(0.05f, job.snapshot.cfl);
+            c.fixedDt = job.fixedDt;
+            if (job.useLiveState) {
+                c.cellSize = water3D.dx;
+                c.gravityStepLimit = water3D.params.gravityStepLimit;
+                c.gravityLimit = MACWater3D::gravityTimeStep(water3D.dx, water3D.params.gravity, c.gravityStepLimit);
+            } else {
+                const int nx3 = std::max(1, job.snapshot.water3DNX);
+                const int ny3 = std::max(1, job.snapshot.water3DNY);
+                const int nz3 = std::max(1, job.snapshot.water3DNZ);
+                c.cellSize = water3DCellSizeOf(job.snapshot, nx3, ny3, nz3);
+                c.gravityStepLimit = offlineWater3D.params.gravityStepLimit;
+                c.gravityLimit = MACWater3D::gravityTimeStep(c.cellSize, job.snapshot.waterGravity, c.gravityStepLimit);
+            }
+        }
+
+        if (job.asSetUp) {
+            initializeWater3DSetupScene(job);
+        } else if (!job.useLiveState) {
             std::string initError;
             initializeOfflineScene(job, initError);
             if (!initError.empty()) {
                 setOfflineStatus(std::string("Bake setup failed: ") + initError);
+                offlineBakeCheck.active = false;
                 return;
             }
         }
@@ -1641,9 +1816,18 @@ int main()
         ui.offlineBakeRunning = true;
         ui.offlineBakeCurrentFrame = 0;
         writeOfflineBakeManifest(offlineBake);
+        if (offlineBake.asSetUp) writeSetupUnitsRecord(offlineBake);
+        if (offlineBakeCheck.active) {
+            const std::string report = offlineBakeStepReport();
+            showOfflineBakeStepReport();
+            if (!report.empty()) {
+                std::fprintf(stdout, "[bake] WARNING: %s\n", report.c_str());
+                std::fflush(stdout);
+            }
+        }
 
         std::ostringstream oss;
-        oss << (offlineBake.useLiveState ? "Bake ready from live state: " : "Bake ready from hidden scene: ")
+        oss << (offlineBake.useLiveState ? "Bake ready from live state: " : (offlineBake.asSetUp ? "Bake ready, workspace as set up: " : "Bake ready from hidden scene: "))
             << UI::ActiveWorkspaceLabel(offlineBake.workspace)
             << " -> " << offlineBake.jobDir.generic_string();
         setOfflineStatus(oss.str());
@@ -1661,7 +1845,33 @@ int main()
         MACWater3D& bakeWater3D = offlineBake.useLiveState ? water3D : offlineWater3D;
         MACCoupledSim& bakeCoupled = offlineBake.useLiveState ? coupled : offlineCoupled;
 
-        while (offlineBake.running && !offlineBake.cancelRequested && offlineBake.nextFrame < offlineBake.totalFrames) {
+        while (offlineBake.asSetUp && offlineBake.running && !offlineBake.cancelRequested && offlineBake.nextFrame < offlineBake.totalFrames) {
+            // Frame k belongs to the simulated time k x frameInterval (Water3DSetup::FrameClock, shared with
+            // build/Water3DRun): until that time is reached the solver takes the steps its own rule gives, the
+            // remainder before a frame split so the frame time is hit exactly.
+            if (!offlineBake.stepTowardsFrame(offlineWater3D, offlineBake.snapshot)) {
+                OfflineFrameImage frame;
+                std::string frameError;
+                if (!captureWorkspaceFrame(offlineBake.workspace, offlineBake.snapshot, bakeSmoke2D, bakeWater2D, bakeSmoke3D, offlineWater3D,
+                                           bakeCoupled, offlineBakeRenderer, offlineBake.outputWidth, offlineBake.outputHeight, frame, frameError)) {
+                    finishOfflineBake(std::string("Bake failed: ") + frameError);
+                    return;
+                }
+                char frameName[256];
+                std::snprintf(frameName, sizeof(frameName), "%s_%06d.tga", offlineBake.framePrefix.c_str(), offlineBake.nextFrame);
+                const std::filesystem::path framePath = offlineBake.framesDir / frameName;
+                if (!writeTgaImage(framePath, frame.width, frame.height, frame.rgba)) {
+                    finishOfflineBake(std::string("Bake failed: could not write ") + framePath.generic_string());
+                    return;
+                }
+                appendSetupFrameRecord(offlineBake, offlineBake.nextFrame);
+                offlineBake.frameTaken();
+                ui.offlineBakeCurrentFrame = std::min(ui.offlineBakeFrameCount, offlineBake.nextFrame);
+            }
+            if ((glfwGetTime() - chunkStart) > 0.20) break;
+        }
+
+        while (!offlineBake.asSetUp && offlineBake.running && !offlineBake.cancelRequested && offlineBake.nextFrame < offlineBake.totalFrames) {
             OfflineFrameImage frame;
             std::string frameError;
             if (!captureWorkspaceFrame(offlineBake.workspace,
@@ -1768,6 +1978,23 @@ int main()
         progress << "Baking frame " << offlineBake.nextFrame << " / " << offlineBake.totalFrames
                  << " -> " << offlineBake.framesDir.generic_string();
         setOfflineStatus(progress.str());
+        showOfflineBakeStepReport();
+    };
+
+    // Writes the finished frame (back buffer: viewport and panels) as a binary PPM.
+    auto saveFramePPM = [&](const std::string& name) {
+        int sw = 0, sh = 0;
+        glfwGetFramebufferSize(win, &sw, &sh);
+        if (sw <= 0 || sh <= 0) return;
+        std::vector<unsigned char> px((size_t)sw * (size_t)sh * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+        if (FILE* f = std::fopen(name.c_str(), "wb")) {
+            std::fprintf(f, "P6\n%d %d\n255\n", sw, sh);
+            for (int y = sh - 1; y >= 0; --y) std::fwrite(px.data() + (size_t)y * (size_t)sw * 3, 1, (size_t)sw * 3, f);
+            std::fclose(f);
+        }
     };
 
     while (!glfwWindowShouldClose(win))
@@ -1845,7 +2072,15 @@ int main()
         assignBoolW(p3.twoPhaseLiquidFaces, ui.water3DLiquidInterface);
         assignBoolW(p3.twoPhasePhaseCoefficients, ui.water3DPhaseCoefficients);
         assignBoolW(p3.twoPhaseRefillLiquid, ui.water3DRefillLiquid);
+        assignBoolW(p3.twoPhasePocketVolume, ui.water3DPocketVolume);
+        assignFloatW(p3.twoPhasePocketRelaxTime, ui.water3DPocketRelaxTime);
+        assignFloatW(p3.twoPhasePocketMinCells, ui.water3DPocketMinCells);
         assignFloatW(p3.twoPhaseAirMaxSpeed, ui.water3DAirMaxSpeed);
+        assignFloatW(p3.flipBlendRefTime, ui.water3DFlipBlendRefTime);
+        assignBoolW(p3.pressureMGKeepSurface, ui.water3DMGKeepSurface);
+        assignBoolW(p3.pressureFlexibleCG, ui.water3DFlexibleCG);
+        assignBoolW(p3.viscosityWallOnFace, ui.water3DViscWallOnFace);
+        assignBoolW(p3.viscosityConverge, ui.water3DViscConverge);
 
         MACWater3D::BackendPreference requestedWaterBackend = MACWater3D::BackendPreference::Auto;
         switch (ui.water3DBackendMode) {
@@ -1863,6 +2098,14 @@ int main()
             water3D.setParams(p3);
             ++water3DSimVersion;
             water3DRenderCache = {};
+        }
+
+        // Nozzle emitter: syncWater3DEmitter (above) turns the Inspector's settings into the solver's emitter.
+        if (activeWorkspace == UI::kWorkspaceWater3D) {
+            if (syncWater3DEmitter(water3D, ui, true)) {
+                ++water3DSimVersion;
+                water3DRenderCache = {};
+            }
         }
 
         MACSmoke3D::Params s3 = smoke3D.params;
@@ -1916,6 +2159,7 @@ int main()
         double now = glfwGetTime();
         double frameDt = now - lastTime;
         lastTime = now;
+        const double frameWall = frameDt;   // before the clamp below: the real-time read-out
 
         // VIZIOR_LOG_STATS=1: one line per second with frame rate and the
         // active 3D water solver statistics (for headless/remote checks).
@@ -1929,7 +2173,8 @@ int main()
                              "[stats] fps=%.1f grid=%dx%dx%d backend=\"%s\" particles=%d liquid=%d step_ms=%.2f "
                              "pressure_ms=%.2f iters=%d residual=%.3g post_div=%.3g dens_err=%.3f dens_mean=%.3f left=%d max_speed=%.3f rms_speed=%.4f rms_grid=%.4f dt=%.4f playing=%d "
                              "p2g=%.2f visc=%.2f extrap=%.2f advect=%.2f reseed=%.2f raster=%.2f gpu_mem=%.0f%% "
-                             "reseeded=%d thinned=%d render_ms=%.2f render_scale=%.2f\n",
+                             "reseeded=%d thinned=%d render_ms=%.2f render_scale=%.2f drops=%d/%d drops_ms=%.2f "
+                             "box_m=%.4g dx_mm=%.4g dt_set_by=\"%s\" liquid_l=%.5g liquid_kg=%.5g emitter_l=%.6g/%.6g t=%.4f realtime=%.3f\n",
                              (double)ImGui::GetIO().Framerate, water3D.nx, water3D.ny, water3D.nz, st.backendName,
                              st.particleCount, st.liquidCells, st.lastStepMs, st.pressureMs, st.pressureIters,
                              st.pressureResidual, st.postProjectionMaxDivergence, st.maxDensityError, st.meanDensityError, st.particlesLeftDomain, st.maxSpeed, st.rmsParticleSpeed, st.rmsGridSpeed, water3D.dt, ui.playing ? 1 : 0,
@@ -1937,7 +2182,14 @@ int main()
                              st.timings.advectParticlesMs, st.timings.reseedMs, st.timings.rasterizeMs,
                              100.0 * st.deviceMemoryFraction,
                              st.particlesReseeded, st.particlesThinned,
-                             water3DRenderCache.smoothedRenderMs, effectiveAdaptiveRenderScale(water3DRenderCache, ui.volumeRenderScale));
+                             water3DRenderCache.smoothedRenderMs, effectiveAdaptiveRenderScale(water3DRenderCache, ui.volumeRenderScale),
+                             ui.water3DSparseDropsShown, ui.water3DSparseDropsFound, ui.water3DSparseDropsMs,
+                             water3D.boxSize(), 1000.0f * water3D.dx, MACWater3D::stepLimitName(lastWater3DStepLimit),
+                             1000.0 * water3D.liquidParticleCountNow() * water3D.particleVolume(),
+                             water3D.liquidParticleCountNow() * water3D.particleMass(),
+                             water3D.emitterCount() > 0 ? 1000.0 * water3D.emitterReport(0).delivered : 0.0,
+                             water3D.emitterCount() > 0 ? 1000.0 * water3D.emitterReport(0).requested : 0.0,
+                             water3D.simulatedTime(), (double)ui.simRealTimeRatio);
                 std::fflush(stdout);
             }
         }
@@ -1989,6 +2241,14 @@ int main()
                 }
 
                 float dtCFL = ui.cfl * cflDx / (maxSpeed + 1e-6f);
+                // Water 3D takes every limit below the cap from the solver's
+                // own time step rule (cell crossing and gravity,
+                // MACWater3D::timeStepLimits), the one the tools use.
+                if (activeWorkspace == UI::kWorkspaceWater3D) {
+                    const MACWater3D::TimeStepLimits limits = water3D.timeStepLimits(ui.dtMax, ui.cfl, maxSpeed);
+                    dtCFL = std::min(limits.cellCrossing, limits.gravity);
+                    lastWater3DStepLimit = limits.binding;
+                }
 
                 // CFL is a hard cap
                 float dt = std::min(ui.dtMax, dtCFL);
@@ -2008,30 +2268,7 @@ int main()
                         ++smoke3DSimVersion;
                         break;
                     case UI::kWorkspaceWater3D:
-                        water3D.setDt(dt);
-                        // The air brush emits a bubble at most every 1/rate seconds while held.
-                        ui.water3DAirBrushTimer = std::max(0.0f, ui.water3DAirBrushTimer - dt);
-                        if (ui.water3DTwoPhase && ui.water3DGeyserTimeLeft > 0.0f) {
-                            // Geyser (panel button): bubbles released at the bottom
-                            // centre of the tank at the set rate (0 = a continuous
-                            // column topped up every step, which erupts).
-                            if (ui.water3DGeyserRate <= 0.0f || ui.water3DGeyserEmitTimer <= 0.0f) {
-                                const float gX = water3D.nx * water3D.dx;
-                                const float gY = water3D.ny * water3D.dx;
-                                const float gZ = water3D.nz * water3D.dx;
-                                const float side = std::min(gX, std::min(gY, gZ));
-                                const float radius = std::max(water3D.dx, ui.water3DGeyserRadius * side);
-                                const float floorY = ((float)std::max(1, water3D.params.borderThickness) + 0.5f) * water3D.dx;
-                                const MACWater3D::Vec3 center{0.5f * gX, floorY + radius, 0.5f * gZ};
-                                water3D.addAirSourceSphere(center, radius, {0.0f, ui.water3DGeyserSpeed, 0.0f});
-                                ui.water3DGeyserEmitTimer = (ui.water3DGeyserRate > 0.0f) ? 1.0f / ui.water3DGeyserRate : 0.0f;
-                            }
-                            ui.water3DGeyserEmitTimer = std::max(0.0f, ui.water3DGeyserEmitTimer - dt);
-                            ui.water3DGeyserTimeLeft = std::max(0.0f, ui.water3DGeyserTimeLeft - dt);
-                        } else {
-                            ui.water3DGeyserEmitTimer = 0.0f;
-                        }
-                        water3D.step();
+                        stepWater3D(water3D, ui, dt);
                         ++water3DSimVersion;
                         break;
                     case UI::kWorkspaceCoupled:
@@ -2055,11 +2292,29 @@ int main()
                 }
 
                 accumulator -= dt;
+                ui.simTime += (double)dt;   // status bar only
+                realTimeSim += (double)dt;
                 steps++;
             }
 
-            // optional: if we hit the cap, drop the remainder so it doesn't lag forever
-            if (steps == workspaceStepCap) accumulator = 0.0;
+            // If we hit the cap, drop the time still owed so it doesn't lag forever.  Only time
+            // owed: a negative balance is a step that ran past the frame's end (a 20 ms step in a
+            // 16.7 ms frame) and must be kept, or one step per frame runs 1.2 x faster than real
+            // time (seen in the read-out below, 2026-11-19).
+            if (steps == workspaceStepCap && accumulator > 0.0) accumulator = 0.0;
+
+            // Simulated seconds per wall second (status bar, [stats] realtime=): the
+            // dropped remainder above is the slow motion this number states.
+            realTimeWall += frameWall;
+            if (realTimeWall >= 0.5) {
+                ui.simRealTimeRatio = (float)(realTimeSim / realTimeWall);
+                realTimeWall = 0.0;
+                realTimeSim = 0.0;
+            }
+        } else {
+            ui.simRealTimeRatio = -1.0f;
+            realTimeWall = 0.0;
+            realTimeSim = 0.0;
         }
 
         } else {
@@ -2069,6 +2324,7 @@ int main()
         // start imgui frame
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+        if (uiNoInput) io.ClearEventsQueue();   // VIZIOR_UI_NO_INPUT: drop mouse and keyboard events
         ImGui::NewFrame();
 
         // draw UI
@@ -2082,6 +2338,44 @@ int main()
         // nothing needed here if panels.cpp already deleted ini and rebuilt docks
         // but it's fine to keep for future, you better not delete this >:)
     }
+
+        // VIZIOR_BAKE_FRAMES=N starts one offline bake of N frames of the
+        // start workspace's hidden scene once the window is up (headless
+        // checks of the bake): VIZIOR_BAKE_DIR is its output directory,
+        // VIZIOR_BAKE_DT its fixed step.  No video is encoded.
+        {
+            static int envBakeFrames = [] {
+                const char* s = std::getenv("VIZIOR_BAKE_FRAMES");
+                return s ? std::max(0, std::atoi(s)) : 0;
+            }();
+            if (envBakeFrames > 0 && !offlineBake.running && glfwGetTime() > 1.0) {
+                // VIZIOR_BAKE_MODE=setup|hidden|live: what is baked.  Default "setup": Water 3D bakes the
+                // workspace as set up (scene, tank, nozzle, time step rule; VIZIOR_BAKE_FRAME_MS = simulated ms
+                // per frame); the other workspaces, and "hidden", bake the procedural hidden scene with the
+                // fixed step VIZIOR_BAKE_DT as before; "live" continues the live simulation.
+                {
+                    const char* mode = std::getenv("VIZIOR_BAKE_MODE");
+                    const std::string m(mode ? mode : "setup");
+                    ui.offlineBakeUseCurrentState = (m == "live");
+                    ui.offlineBakeAsSetUp = (m != "hidden" && m != "live");
+                }
+                if (const char* ms = std::getenv("VIZIOR_BAKE_FRAME_MS")) {
+                    const float v = (float)std::atof(ms);
+                    if (v > 0.0f) ui.offlineBakeFrameMs = v;
+                }
+                ui.offlineBakeWorkspace = activeWorkspace;
+                ui.offlineBakeFrameCount = envBakeFrames;
+                ui.offlineBakeAutoEncodeVideo = false;
+                if (const char* dir = std::getenv("VIZIOR_BAKE_DIR")) {
+                    std::snprintf(ui.offlineBakeOutputDir, sizeof(ui.offlineBakeOutputDir), "%s", dir);
+                }
+                if (const char* fixed = std::getenv("VIZIOR_BAKE_DT")) {
+                    ui.offlineBakeFixedDt = std::clamp((float)std::atof(fixed), 1.0e-4f, 0.1f);
+                }
+                actions.startOfflineBakeRequested = true;
+                envBakeFrames = 0;
+            }
+        }
 
         // handle actions
         if (actions.startOfflineBakeRequested && !offlineBake.running) {
@@ -2169,6 +2463,7 @@ int main()
                                 static_cast<MACWater3D::SliceAxis>(axis),
                                 ui.water3DSliceIndex,
                                 static_cast<MACWater3D::DebugField>(field));
+                            scaleWater3DSliceForDisplay(slice, field, water3D);
                             water3DRenderer.updateWaterFromSlice(slice.values, slice.solid, slice.width, slice.height, wr);
                             water3DRenderCache.valid = true;
                             water3DRenderCache.lastRenderTime = renderNow;
@@ -2213,6 +2508,9 @@ int main()
 
                         if (needUpdate) {
                             const double renderStart = glfwGetTime();
+                            // SDF solids (plan row 5) are drawn by the ray-marcher; uploaded on change.
+                            water3DRenderer.setWaterSolidSdf(water3D.solidNodePhi(), water3D.nx, water3D.ny, water3D.nz, water3D.dx,
+                                                             water3D.solidSdfVersion(), water3D.effectiveBorderThickness(), water3D.params.openTop);
                             // Fast path: the CUDA backend writes the volume into the
                             // renderer's 3D textures (no host copy); otherwise the
                             // host copy is synced and uploaded.
@@ -2411,40 +2709,52 @@ int main()
         // VIZIOR_SCREENSHOT=path.ppm writes the finished frame (viewport and
         // panels) VIZIOR_SCREENSHOT_AFTER seconds after start (default 5);
         // VIZIOR_SCREENSHOT_COUNT frames VIZIOR_SCREENSHOT_EVERY seconds apart
-        // get ".N" before the extension.  For checks without a screen.
+        // get ".N" before the extension (VIZIOR_SCREENSHOT_SIM=1: simulated
+        // seconds).  For checks without a screen.
         {
             static const char* shotPath = std::getenv("VIZIOR_SCREENSHOT");
             if (shotPath != nullptr) {
                 static const double shotAfter = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_AFTER"); return s ? std::atof(s) : 5.0; }();
                 static const double shotEvery = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_EVERY"); return s ? std::max(0.1, std::atof(s)) : 2.0; }();
                 static const int shotCount = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_COUNT"); return s ? std::max(1, std::atoi(s)) : 1; }();
+                // VIZIOR_SCREENSHOT_SIM=1: the times are simulated seconds (the status bar's), so runs that
+                // share the graphics card and fall behind the wall clock are grabbed at the same moment
+                static const bool shotSim = [] { const char* s = std::getenv("VIZIOR_SCREENSHOT_SIM"); return s != nullptr && std::strcmp(s, "0") != 0; }();
                 static int shotsTaken = 0;
-                if (shotsTaken < shotCount && glfwGetTime() >= shotAfter + shotEvery * shotsTaken) {
-                    int sw = 0, sh = 0;
-                    glfwGetFramebufferSize(win, &sw, &sh);
-                    if (sw > 0 && sh > 0) {
-                        std::vector<unsigned char> px((size_t)sw * (size_t)sh * 3);
-                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                        glReadBuffer(GL_BACK);
-                        glReadPixels(0, 0, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, px.data());
-                        std::string name(shotPath);
-                        if (shotCount > 1) {
-                            const std::size_t dot = name.find_last_of('.');
-                            const std::string idx = "." + std::to_string(shotsTaken);
-                            if (dot == std::string::npos) name += idx; else name.insert(dot, idx);
-                        }
-                        if (FILE* f = std::fopen(name.c_str(), "wb")) {
-                            std::fprintf(f, "P6\n%d %d\n255\n", sw, sh);
-                            for (int y = sh - 1; y >= 0; --y) std::fwrite(px.data() + (size_t)y * (size_t)sw * 3, 1, (size_t)sw * 3, f);
-                            std::fclose(f);
-                        }
+                const double shotClock = shotSim ? ui.simTime : glfwGetTime();
+                if (shotsTaken < shotCount && shotClock >= shotAfter + shotEvery * shotsTaken) {
+                    std::string name(shotPath);
+                    if (shotCount > 1) {
+                        const std::size_t dot = name.find_last_of('.');
+                        const std::string idx = "." + std::to_string(shotsTaken);
+                        if (dot == std::string::npos) name += idx; else name.insert(dot, idx);
                     }
+                    saveFramePPM(name);
                     ++shotsTaken;
                 }
             }
         }
+        // UI test hooks (VIZIOR_UI_TOUR, VIZIOR_UI_SELFTEST, UI/ui_selftest.cpp): a frame the tour wants
+        // saved, and its request to close the window when it is done.
+        if (const char* tourShot = UI::ConsumeScreenshotRequest()) saveFramePPM(tourShot);
+        if (UI::ConsumeQuitRequest()) glfwSetWindowShouldClose(win, GLFW_TRUE);
 
         glfwSwapBuffers(win);
+
+        // Frame rate cap (ui.fpsCap, default 144): wait out the rest of the frame's time slot.  Drawing only;
+        // the simulation is paced by the wall clock (accumulator above), so the cap does not slow it.
+        if (ui.fpsCap > 0) {
+            static double frameSlotEnd = 0.0;
+            const double period = 1.0 / (double)std::clamp(ui.fpsCap, 10, 1000);
+            double t = glfwGetTime();
+            if (frameSlotEnd < t - period || frameSlotEnd > t + period) frameSlotEnd = t;   // first frame, or a long frame: start over
+            frameSlotEnd += period;
+            while ((t = glfwGetTime()) < frameSlotEnd) {
+                const double left = frameSlotEnd - t;
+                if (left > 0.0015) std::this_thread::sleep_for(std::chrono::microseconds((long long)((left - 0.001) * 1.0e6)));
+                else std::this_thread::yield();
+            }
+        }
     }
 
     // shutdown

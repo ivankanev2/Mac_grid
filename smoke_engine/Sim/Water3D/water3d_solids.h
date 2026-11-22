@@ -17,6 +17,14 @@ inline void MACWater3D::rebuildBorderSolids() {
     }
 
     solid = solidUser;
+    // Nozzle bodies of the emitters (MACWater3D::EmitterSpec::inflowBoundary).
+    if (solidEmitter.size() == solid.size()) {
+        for (std::size_t id = 0; id < solid.size(); ++id) if (solidEmitter[id]) solid[id] = (uint8_t)1;
+    }
+    // Cells the SDF solids cover completely (Water3D/water3d_solid_sdf.h).
+    if (solidSdf.size() == solid.size()) {
+        for (std::size_t id = 0; id < solid.size(); ++id) if (solidSdf[id]) solid[id] = (uint8_t)1;
+    }
 
     const int maxBt = std::max(1, (std::min({nx, ny, nz}) / 2) - 1);
     const int bt = water3d_internal::clampi(params.borderThickness, 1, maxBt);
@@ -90,7 +98,9 @@ inline void MACWater3D::refreshPartialFaceFlag() {
 // and closed cut faces are held at zero (water3d_internal::classifyFace).
 // Faces running along a wall keep the velocity the extrapolation gave them.
 inline void MACWater3D::applyBoundary() {
-    const bool partial = partialFacesPresent;
+    // Faces the SDF solids close are not zeroed here: they carry the
+    // extrapolated tangential velocity (constrainSolidFaces).
+    const bool partial = partialFacesPresent && !sdfSolidsPresent;
     auto solidAt = [&](int i, int j, int k) { return isSolidCell(i, j, k); };
 
     for (int k = 0; k < nz; ++k) {
@@ -98,6 +108,7 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i <= nx; ++i) {
                 const int faceId = idxU(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(uFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(uFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(0, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     u[(std::size_t)faceId] = 0.0f;
@@ -111,6 +122,7 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxV(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(vFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(vFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(1, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     v[(std::size_t)faceId] = 0.0f;
@@ -124,6 +136,7 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxW(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(wFaceOpen, faceId) <= 0.0f);
+                if (sdfClosedFace(wFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(2, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     w[(std::size_t)faceId] = 0.0f;
@@ -131,4 +144,6 @@ inline void MACWater3D::applyBoundary() {
             }
         }
     }
+    // Inflow faces of the emitters carry their prescribed velocity.
+    if (!emitterBC.faceIndex.empty()) applyEmitterFaces(u, v, w);
 }

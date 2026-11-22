@@ -56,6 +56,31 @@ public:
         mgSORomega = omega;
     }
 
+    // Free surface on the coarse levels (off by default: the behaviour before
+    // 2026-11-11).  A coarse cell used to be fluid as soon as one of its
+    // eight children was.  The one-cell layer of air around a liquid region
+    // then disappears into fluid coarse cells whenever the region's box has
+    // even dimensions: the coarse levels lose every Dirichlet (p = 0)
+    // condition and become singular although the fine problem is not, the
+    // V-cycle returns values of 1e9 and more, and conjugate gradients make no
+    // progress until the iteration cap.  On: a coarse cell with an air child
+    // is air (McAdams, Sifakis and Teran 2010), so every level keeps its free
+    // surface; fine cells without a fluid parent are covered by the smoother.
+    void setMGKeepSurface(bool keep) {
+        if (mgKeepSurface != keep) mgDirty = true;
+        mgKeepSurface = keep;
+    }
+
+    // Flexible conjugate gradients in solveMG (off by default: the behaviour
+    // before 2026-11-11).  The V-cycle is not a symmetric operator (the
+    // restriction is not the transpose of the prolongation and the smoother
+    // runs red-black both ways), and with the standard update
+    // beta = (r1.z1) / (r0.z0) the search directions can lose conjugacy: the
+    // step length decays towards zero and the solve stalls far from its
+    // tolerance.  On: beta = (r1.(z1 - z0)) / (r0.z0), floored at zero, the
+    // update that stays valid for a preconditioner that is not symmetric.
+    void setFlexibleCG(bool flexible) { mgFlexibleCG = flexible; }
+
 private:
     static inline int idx(int i, int j, int k, int nx, int ny) {
         return i + nx * (j + ny * k);
@@ -138,6 +163,7 @@ private:
     std::vector<float> m_pCompact;
     std::vector<float> m_rhsCompact;
     std::vector<float> m_r, m_z, m_d, m_q, m_Ap;
+    std::vector<float> m_zOld;   // flexible CG: the preconditioned residual of the previous iteration
 
     int m_lastIters = 0;
 
@@ -236,6 +262,8 @@ private:
     int mgCoarseIters = 80;
     bool mgUseSOR = true;
     float mgSORomega = 1.4f;
+    bool mgKeepSurface = false;
+    bool mgFlexibleCG = false;
     float mgRelativeTol = 1.0e-4f;
 
     bool mgDirty = true;

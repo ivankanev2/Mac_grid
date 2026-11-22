@@ -95,7 +95,11 @@ inline void MACWater3D::rasterizeWaterField() {
 
                 const float m = mass[(std::size_t)id];
                 sumMass += (double)m;
-                water[(std::size_t)id] = water3d_internal::clamp01(m * invPpc);
+                // SDF solids: the cell's water volume, at most its open part; the
+                // blurred field is divided by the open volume blurred the same way
+                // below (the water's share of the open space around the cell).
+                water[(std::size_t)id] = cellOpenFrac.empty() ? water3d_internal::clamp01(m * invPpc / 1.0f)
+                                                              : std::min(m * invPpc, cellOpenFrac[(std::size_t)id]);
             }
         }
     }
@@ -115,10 +119,33 @@ inline void MACWater3D::rasterizeWaterField() {
             blurScratch.assign((std::size_t)cellCountAll, 0.0f);
         }
         for (int pass = 0; pass < 2; ++pass) {
-            water3d_internal::blurTriangular5Axis(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 0);
-            water3d_internal::blurTriangular5Axis(blurScratch.data(), water.data(), solid.data(), nx, ny, nz, 1);
-            water3d_internal::blurTriangular5Axis(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 2);
+            water3d_internal::blurTriangular5AxisWalled(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 0);
+            water3d_internal::blurTriangular5AxisWalled(blurScratch.data(), water.data(), solid.data(), nx, ny, nz, 1);
+            water3d_internal::blurTriangular5AxisWalled(water.data(), blurScratch.data(), solid.data(), nx, ny, nz, 2);
             std::copy(blurScratch.begin(), blurScratch.end(), water.begin());
+        }
+        // SDF solids (plan row 5): the blurred water volume over the blurred
+        // open volume, the water's share of the open space around each cell.
+        // A cell the solid mostly covers weighs its open part only: water at a
+        // wall reads full (before 2026-11-18 it read its open fraction and
+        // vanished from the view), and a particle or two in a sliver of a cell
+        // stays a trace (dividing the cell's own count by its open volume
+        // drew each as a blob on the wall: the ring around a glass's base,
+        // 2026-11-19).
+        if (!cellOpenFrac.empty()) {
+            static thread_local std::vector<float> openBlur;
+            openBlur.resize((std::size_t)cellCountAll);
+            for (int id = 0; id < cellCountAll; ++id) openBlur[(std::size_t)id] = solid[(std::size_t)id] ? 0.0f : cellOpenFrac[(std::size_t)id];
+            for (int pass = 0; pass < 2; ++pass) {
+                water3d_internal::blurTriangular5AxisWalled(openBlur.data(), blurScratch.data(), solid.data(), nx, ny, nz, 0);
+                water3d_internal::blurTriangular5AxisWalled(blurScratch.data(), openBlur.data(), solid.data(), nx, ny, nz, 1);
+                water3d_internal::blurTriangular5AxisWalled(openBlur.data(), blurScratch.data(), solid.data(), nx, ny, nz, 2);
+                std::copy(blurScratch.begin(), blurScratch.end(), openBlur.begin());
+            }
+            for (int id = 0; id < cellCountAll; ++id) {
+                const float o = openBlur[(std::size_t)id];
+                water[(std::size_t)id] = (solid[(std::size_t)id] || o < 1.0e-3f) ? 0.0f : water3d_internal::clamp01(water[(std::size_t)id] / o);
+            }
         }
     }
 
@@ -137,6 +164,32 @@ inline void MACWater3D::ensureDerivedDebugFields() {
     if ((int)divergence.size() != cellCount) divergence.assign((std::size_t)cellCount, 0.0f);
     if ((int)speed.size() != cellCount) speed.assign((std::size_t)cellCount, 0.0f);
 
+    // The divergence shown is the one the pressure solve drives to its
+    // target (2026-11-19): with SDF solids every face counts by its open area
+    // (a closed face keeps the tangential velocity of the free-slip wall and
+    // carries no flux; unweighted, every cut cell showed a divergence the
+    // solve does not have, drawn inside the solid's wall), and in two-phase
+    // a face carries the liquid over its liquid fraction and the air over
+    // the rest (the liquid field alone is an extrapolation in the air).
+    const bool divWeighted = sdfSolidsPresent && !solidTest.plainDivergenceField &&
+                             uFaceOpen.size() == u.size() && vFaceOpen.size() == v.size() && wFaceOpen.size() == w.size();
+    const bool divMixed = params.twoPhase && !solidTest.plainDivergenceField &&
+                          uA.size() == u.size() && vA.size() == v.size() && wA.size() == w.size() &&
+                          faceFracU.size() == u.size() && faceFracV.size() == v.size() && faceFracW.size() == w.size();
+    // Single phase: a cut cell that holds no liquid shows nothing; its
+    // velocity is the extrapolation that gives the wall its free slip, no
+    // solve constrains it, and it was drawn inside the solid's wall (5 times
+    // the liquid's largest value in a sloshing glass).
+    const bool divDryCut = divWeighted && !params.twoPhase && cellOpenFrac.size() == (std::size_t)cellCount &&
+                           liquid.size() == (std::size_t)cellCount;
+    auto faceFlux = [&](const std::vector<float>& liq, const std::vector<float>& air, const std::vector<float>& frac,
+                        const std::vector<float>& open, int id) -> float {
+        float value = liq[(std::size_t)id];
+        if (divMixed) { const float f = frac[(std::size_t)id]; value = f * value + (1.0f - f) * air[(std::size_t)id]; }
+        if (divWeighted) value *= water3d_internal::faceOpenCoeff(open[(std::size_t)id]);
+        return value;
+    };
+
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
@@ -147,12 +200,12 @@ inline void MACWater3D::ensureDerivedDebugFields() {
                     continue;
                 }
 
-                float uL = u[(std::size_t)idxU(i, j, k)];
-                float uR = u[(std::size_t)idxU(i + 1, j, k)];
-                float vB = v[(std::size_t)idxV(i, j, k)];
-                float vT = v[(std::size_t)idxV(i, j + 1, k)];
-                float wBk = w[(std::size_t)idxW(i, j, k)];
-                float wFr = w[(std::size_t)idxW(i, j, k + 1)];
+                float uL = faceFlux(u, uA, faceFracU, uFaceOpen, idxU(i, j, k));
+                float uR = faceFlux(u, uA, faceFracU, uFaceOpen, idxU(i + 1, j, k));
+                float vB = faceFlux(v, vA, faceFracV, vFaceOpen, idxV(i, j, k));
+                float vT = faceFlux(v, vA, faceFracV, vFaceOpen, idxV(i, j + 1, k));
+                float wBk = faceFlux(w, wA, faceFracW, wFaceOpen, idxW(i, j, k));
+                float wFr = faceFlux(w, wA, faceFracW, wFaceOpen, idxW(i, j, k + 1));
 
                 if (i - 1 >= 0 && solid[(std::size_t)idxCell(i - 1, j, k)]) uL = 0.0f;
                 if (i + 1 < nx && solid[(std::size_t)idxCell(i + 1, j, k)]) uR = 0.0f;
@@ -162,6 +215,7 @@ inline void MACWater3D::ensureDerivedDebugFields() {
                 if (k + 1 < nz && solid[(std::size_t)idxCell(i, j, k + 1)]) wFr = 0.0f;
 
                 divergence[(std::size_t)id] = (uR - uL + vT - vB + wFr - wBk) / dx;
+                if (divDryCut && !liquid[(std::size_t)id] && cellOpenFrac[(std::size_t)id] < 1.0f) divergence[(std::size_t)id] = 0.0f;
 
                 const float cx = (i + 0.5f) * dx;
                 const float cy = (j + 0.5f) * dx;
@@ -298,13 +352,16 @@ inline void MACWater3D::updateStats(float stepMs) {
          extrapNextFrontierU.size() + extrapNextFrontierV.size() + extrapNextFrontierW.size()) * sizeof(int) +
         (uDiffusionStencil.face.size() + uDiffusionStencil.xm.size() + uDiffusionStencil.xp.size() +
          uDiffusionStencil.ym.size() + uDiffusionStencil.yp.size() + uDiffusionStencil.zm.size() +
-         uDiffusionStencil.zp.size()) * sizeof(int) + uDiffusionStencil.neighborCount.size() * sizeof(uint8_t) +
+         uDiffusionStencil.zp.size()) * sizeof(int) +
+        (uDiffusionStencil.neighborCount.size() + uDiffusionStencil.wallHalves.size()) * sizeof(uint8_t) +
         (vDiffusionStencil.face.size() + vDiffusionStencil.xm.size() + vDiffusionStencil.xp.size() +
          vDiffusionStencil.ym.size() + vDiffusionStencil.yp.size() + vDiffusionStencil.zm.size() +
-         vDiffusionStencil.zp.size()) * sizeof(int) + vDiffusionStencil.neighborCount.size() * sizeof(uint8_t) +
+         vDiffusionStencil.zp.size()) * sizeof(int) +
+        (vDiffusionStencil.neighborCount.size() + vDiffusionStencil.wallHalves.size()) * sizeof(uint8_t) +
         (wDiffusionStencil.face.size() + wDiffusionStencil.xm.size() + wDiffusionStencil.xp.size() +
          wDiffusionStencil.ym.size() + wDiffusionStencil.yp.size() + wDiffusionStencil.zm.size() +
-         wDiffusionStencil.zp.size()) * sizeof(int) + wDiffusionStencil.neighborCount.size() * sizeof(uint8_t) +
+         wDiffusionStencil.zp.size()) * sizeof(int) +
+        (wDiffusionStencil.neighborCount.size() + wDiffusionStencil.wallHalves.size()) * sizeof(uint8_t) +
         (uDiffusionScratch.r.size() + uDiffusionScratch.z.size() + uDiffusionScratch.p.size() + uDiffusionScratch.q.size() +
          vDiffusionScratch.r.size() + vDiffusionScratch.z.size() + vDiffusionScratch.p.size() + vDiffusionScratch.q.size() +
          wDiffusionScratch.r.size() + wDiffusionScratch.z.size() + wDiffusionScratch.p.size() + wDiffusionScratch.q.size()) * sizeof(float) +
@@ -354,6 +411,15 @@ inline void MACWater3D::updateStats(float stepMs) {
     lastStats.airParticlesSeeded = airSpawnedLastStep;
     lastStats.liquidSpawnedFromPhi = liquidSpawnedFromPhiLastStep;
     {
+        // Closed air pockets held at the last step (Params::twoPhasePocketVolume).
+        const water3d_pockets::Summary ps = water3d_pockets::summarize(airPockets);
+        const double cellVolume = (double)dx * (double)dx * (double)dx;
+        lastStats.airPocketCount = ps.held;
+        lastStats.airPocketVolume = (float)(ps.volume * cellVolume);
+        lastStats.airPocketTarget = (float)(ps.target * cellVolume);
+        lastStats.airPocketMaxError = (float)ps.maxError;
+    }
+    {
         const ParticleEnergy e = particleEnergy();
         lastStats.kineticEnergyLiquid = e.kineticLiquid;
         lastStats.potentialEnergyLiquid = e.potentialLiquid;
@@ -380,6 +446,9 @@ inline void MACWater3D::updateStats(float stepMs) {
         lastStats.rmsGridSpeed = (n > 0) ? (float)std::sqrt(3.0 * sumSq / (double)n) : 0.0f;
     }
 
+    // Speed above which a flux through a partly closed face is counted
+    // (diagnostics): 1e-4 m/s in the reference box, scaled with the box.
+    const float fluxSpeed = effectiveDiagnosticSpeed();
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
@@ -416,14 +485,14 @@ inline void MACWater3D::updateStats(float stepMs) {
 
                 const float openThresh = 0.25f;
                 auto trackFace = [&](float open, float vel) {
-                    if (open < openThresh && std::fabs(vel) > 1.0e-4f) {
+                    if (open < openThresh && std::fabs(vel) > fluxSpeed) {
                         ++nearClosedFaceFluxCount;
                         maxNearClosedFaceFlux = std::max(maxNearClosedFaceFlux, std::fabs(vel));
                     }
                     // Patch A (diagnostic): complement the near-closed tracker
                     // with a mid-open band [0.25, 0.75). This is where the
                     // single-cell wall shell's partial faces live.
-                    if (open >= 0.25f && open < 0.75f && std::fabs(vel) > 1.0e-4f) {
+                    if (open >= 0.25f && open < 0.75f && std::fabs(vel) > fluxSpeed) {
                         ++midOpenFaceFluxCount;
                         maxMidOpenFaceFlux = std::max(maxMidOpenFaceFlux, std::fabs(vel));
                     }

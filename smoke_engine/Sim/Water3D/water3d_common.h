@@ -46,19 +46,23 @@ inline float clamp01(float v) {
 }
 
 
-inline constexpr float kFaceClosedThreshold = 5.0e-2f;
+// Faces with an open area fraction at or below this count as closed (the
+// cut-cell weight would only add a nearly singular row).
+inline constexpr float kFaceClosedThreshold = 1.0e-3f;
 
 inline float faceOpenRaw(float v) {
     return clamp01(v);
 }
 
-// Maps a raw face open fraction in [0,1] to the weight used by the solver.
-// Applied exactly once per face everywhere (sampling, transfers, pressure).
+// The weight of a face in the pressure solve and the divergence: its open
+// area fraction (variational cut cells, Batty, Bertails, Bridson 2007), zero
+// at or below kFaceClosedThreshold.  Exactly 1 for a full face.  (Before plan
+// row 5 it was ((f - 0.05) / 0.95)^2 and also scaled sampled velocities; no
+// caller set fractions then.)
 inline float faceOpenCoeff(float v) {
     const float open = faceOpenRaw(v);
     if (open <= kFaceClosedThreshold) return 0.0f;
-    const float t = (open - kFaceClosedThreshold) / (1.0f - kFaceClosedThreshold);
-    return t * t;
+    return open;
 }
 
 // Quadratic B-spline weights along one axis.
@@ -96,44 +100,45 @@ inline int reseedHighBand(int particlesPerCell) {
     return high < ppc + 1 ? ppc + 1 : high;
 }
 
-// Mass-aware reseeding in two phases, shared by both backends.
-//
-// Phase 1 thins interior cells above `thinAbove` particles, deleting at most
-// `deleteBudget`.  Phase 2 refills interior cells below the low band with a
-// budget of (injected mass - live particles after thinning).  The delete
-// budget is the excess over the injected mass plus whatever phase 2 can
-// re-spawn, so particles are redistributed from crowded to sparse interior
-// cells while the total count stays pinned to the injected mass.  Without a
-// mass reference the classic Zhu-Bridson bands apply on both sides.
-struct ReseedPolicy {
-    int thinAbove = 0;        // interior cells above this count are thinned to it
-    int deleteBudget = 0;     // at most this many deletions this step
-};
-
-inline ReseedPolicy reseedThinPolicy(int particlesPerCell, int liveCount, float desiredMass,
-                                     int spawnableDeficit, int genericSpawnBudget) {
-    ReseedPolicy policy;
-    const int ppc = particlesPerCell < 1 ? 1 : particlesPerCell;
-    if (desiredMass <= 0.0f) {
-        policy.thinAbove = reseedHighBand(ppc);
-        policy.deleteBudget = 0x7fffffff;
-        return policy;
+// Reseeding moves particles between FACE-ADJACENT interior cells only
+// (2026-11-19).  A sparse interior cell (under the low band) receives one
+// particle per pass from each interior face neighbour that is full (at least
+// particlesPerCell): a donor loses one particle for each receiver it serves,
+// serving -x, +x, -y, +y, -z, +z in that order while it keeps at least half
+// of particlesPerCell.  Where no cell is full (a film of one or two particles
+// per cell) nothing moves: with any richer neighbour as a donor the particles
+// of a floor film were re-created once a second each.  The
+// rule reads the counts of a cell and its six neighbours only, so the donor
+// and the receiver derive the same transfers from the same counts (the CUDA
+// kernels evaluate it per cell, the CPU loop per donor): every particle
+// deleted is matched by one created in the next cell, the particle count is
+// conserved exactly, nothing moves further than one cell and nothing crosses
+// a solid (interior cells are whole cells; the face between two of them is
+// open).  NUMERICAL DEVICE: it keeps the sampling of the liquid even; the
+// new particle takes the grid velocity at its place.
+// Before that date thinning and refilling were budgeted over the whole grid
+// ("pinned to the injected mass"): particles deleted in a crowded cell came
+// back in any sparse interior cell, which carried liquid between bodies that
+// do not touch.  Measured in the viewer's tank: 12.6 % of the water of an
+// overflowing glass moved to the floor film outside it in 20 s, 10 % of a
+// draining pipe's water to the tank floor.
+// neighbour(d): the count of the neighbour in direction d (0 -x, 1 +x, 2 -y,
+// 3 +y, 4 -z, 5 +z) when it is an interior cell, else -1.  Returns the bit
+// mask of the directions the donor (an interior cell holding `count`) gives
+// one particle to.
+template <typename NeighbourCount>
+W3D_HD inline int reseedGiveMask(int count, int lowBand, int particlesPerCell, NeighbourCount&& neighbour) {
+    if (count < particlesPerCell) return 0;
+    const int keep = (particlesPerCell / 2 > lowBand) ? particlesPerCell / 2 : lowBand;
+    int spare = count - keep;
+    int mask = 0;
+    for (int d = 0; d < 6 && spare > 0; ++d) {
+        const int c = neighbour(d);
+        if (c < 0 || c >= lowBand) continue;
+        mask |= 1 << d;
+        --spare;
     }
-    const int desired = (int)(desiredMass + 0.5f);
-    const int excess = liveCount - desired;
-    int redistribute = (spawnableDeficit < genericSpawnBudget) ? spawnableDeficit : genericSpawnBudget;
-    if (redistribute < 0) redistribute = 0;
-    policy.thinAbove = (excess > 0) ? ppc : reseedHighBand(ppc);
-    policy.deleteBudget = (excess > 0 ? excess : 0) + redistribute;
-    return policy;
-}
-
-inline int reseedSpawnBudget(int liveCountAfterThinning, float desiredMass, int genericSpawnBudget) {
-    if (desiredMass <= 0.0f) return genericSpawnBudget;
-    const int desired = (int)(desiredMass + 0.5f);
-    const int deficit = desired - liveCountAfterThinning;
-    if (deficit <= 0) return 0;
-    return (deficit < genericSpawnBudget) ? deficit : genericSpawnBudget;
+    return mask;
 }
 
 // Density projection (velocity form of the implicit density projection,
@@ -149,12 +154,22 @@ inline int reseedSpawnBudget(int liveCountAfterThinning, float desiredMass, int 
 // part of it inside the dead band is added to every interior cell so a
 // uniform density offset, which the local dead band would leave alone, is
 // corrected too and the liquid level follows the injected mass exactly.
-inline float densityTargetDivergence(float blurredDensity, float liquidFraction, bool surface,
+// `fullFraction`: the liquid's share of the open space in the blur's support
+// (1 = no air in it).  Without SDF solids it is liquidFraction itself.  With
+// them liquidFraction is the blur of the cells' OPEN volume and stays under 1
+// within two cells of every cut cell although no air is near: taken for the
+// interior test, a glass 7 cells deep had one row of interior cells, the
+// rarefied rows below a pour were never refilled and the particles sorted
+// themselves into layers (0.8 of the nominal density low down, 1.3-1.4 under
+// the surface, 30 s after a pour; a grid-aligned cup stayed at 1.00; audit of
+// 2026-11-19).  The share is liquidFraction over the same blur of the open
+// volume of every cell that is not solid.
+inline float densityTargetDivergence(float blurredDensity, float liquidFraction, float fullFraction, bool surface,
                                      float deadBand, float maxErr, float invTau, float meanErr, float& rawErr) {
     rawErr = 0.0f;
     if (liquidFraction <= 1.0e-6f) return 0.0f;
     float err = blurredDensity / liquidFraction - 1.0f;
-    const bool interior = !surface && liquidFraction > 0.999f;
+    const bool interior = !surface && fullFraction > 0.999f;
     if (!interior && err < 0.0f) err = 0.0f;
     rawErr = err;
     // Cells whose blur touches air hold a fluctuating particle count by
@@ -175,6 +190,11 @@ inline float densityTargetDivergence(float blurredDensity, float liquidFraction,
     // Pile-ups under the surface relax four times more slowly than the
     // interior: fast corrections there kept a settled surface churning.
     return err * (interior ? invTau : 0.25f * invTau);
+}
+
+inline float densityTargetDivergence(float blurredDensity, float liquidFraction, bool surface,
+                                     float deadBand, float maxErr, float invTau, float meanErr, float& rawErr) {
+    return densityTargetDivergence(blurredDensity, liquidFraction, liquidFraction, surface, deadBand, maxErr, invTau, meanErr, rawErr);
 }
 
 // Separable triangular blur {1,2,3,2,1} along one axis, skipping solid cells
@@ -200,6 +220,38 @@ inline void blurTriangular5Axis(const float* src, float* dst, const uint8_t* sol
                     wsum += wgt;
                 }
                 dst[id] = (wsum > 0.0f) ? (acc / wsum) : src[id];
+            }
+        }
+    }
+}
+
+// The same blur for the display raster: a solid cell ends the taps on its
+// side (the blur above skips it and reads on beyond).  Read through a wall,
+// the water on one side of a 2-cell wall showed on the other: a pipe with
+// water running over it was drawn wet inside its dry bore (2026-11-19).
+// With no solid between the taps the result is the one above.
+inline void blurTriangular5AxisWalled(const float* src, float* dst, const uint8_t* solid,
+                                      int nx, int ny, int nz, int axis) {
+    for (int k = 0; k < nz; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            for (int i = 0; i < nx; ++i) {
+                const int id = i + nx * (j + ny * k);
+                if (solid[id]) { dst[id] = 0.0f; continue; }
+                float acc = 3.0f * src[id];
+                float wsum = 3.0f;
+                for (int side = -1; side <= 1; side += 2) {
+                    for (int step = 1; step <= 2; ++step) {
+                        int ii = i, jj = j, kk = k;
+                        if (axis == 0) ii += side * step; else if (axis == 1) jj += side * step; else kk += side * step;
+                        if (ii < 0 || ii >= nx || jj < 0 || jj >= ny || kk < 0 || kk >= nz) break;
+                        const int nid = ii + nx * (jj + ny * kk);
+                        if (solid[nid]) break;
+                        const float wgt = (float)(3 - step);
+                        acc += wgt * src[nid];
+                        wsum += wgt;
+                    }
+                }
+                dst[id] = acc / wsum;
             }
         }
     }
@@ -270,6 +322,41 @@ inline float ghostFluidTheta(float rhoLiquid, float rhoAir) {
     if (theta < kGhostThetaMin) theta = kGhostThetaMin;
     if (theta > 1.0f) theta = 1.0f;
     return theta;
+}
+
+// The same on a face a solid partly closes (SDF solids, open area fraction
+// `faceWeight` w): theta is at least kGhostThetaCutMax - (kGhostThetaCutMax -
+// kGhostThetaMin) w, i.e. 0.05 on a whole face (unchanged) rising to 0.25 on
+// a face that is almost closed.  NUMERICAL DEVICE with a derived bound.  The
+// pressure gradient a liquid-air face receives is the pressure p_n of the
+// liquid behind the cell times
+//     A = S / (theta S + w),   S = the cell's face weights to liquid (<= 5):
+// the 1 / theta factor is tempered because the same factor ties the cell's
+// pressure to zero in the matrix (weight w / theta).  On a whole face A is at
+// most 5 / (0.25 + 1) = 4.  Through a sliver face the tie is weak, the cell
+// keeps the pressure behind it and A reaches 1 / theta = 20: the faces of the
+// sliver cells at a glass's wall took 14-23 m/s at the first impact of a pour
+// (audit of 2026-11-19).  theta >= 0.25 - 0.2 w keeps A <= 4 for every w.
+// A floor of 1 - 0.95 w was tried first: it removed the spikes but placed the
+// surface most of a cell above the centre of every cut cell at a free
+// surface, and the water stood half a cell off the outside of a glass (depth
+// 0.19 of 1.25 cells in the first half cell at the wall).
+// The price of this floor: a cut cell under three quarters full reads fuller
+// than it is, so a layer half a cell deep at rest around a glass keeps moving
+// at 6.5 mm/s (0.3 before the audit, 0.8 with no floor).  The exact bound
+// with the cell's own S, theta >= 1/4 - w / S, was tried for that: the layer
+// 3.3 mm/s, but the water in a glass 3 % less dense in the bulk (the cut
+// cells of the surface row at the wall took it), its fastest face at rest
+// 0.28 -> 0.95 of sqrt(2 g depth), and 2 particles through the wall in the
+// throw at 4 cells per step (S11).  Kept: S = 5.  Owner of the thin layer:
+// the film pressure (plan row 17).
+inline constexpr float kGhostThetaCutMax = 0.25f;
+
+inline float ghostFluidThetaFace(float rhoLiquid, float rhoAir, float faceWeight) {
+    const float theta = ghostFluidTheta(rhoLiquid, rhoAir);
+    if (faceWeight >= 1.0f) return theta;
+    const float least = kGhostThetaCutMax - (kGhostThetaCutMax - kGhostThetaMin) * (faceWeight > 0.0f ? faceWeight : 0.0f);
+    return theta > least ? theta : least;
 }
 
 // Faces that are held at zero: the no-penetration faces and faces deep
