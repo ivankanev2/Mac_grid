@@ -396,10 +396,25 @@ SmokeRenderer::SmokeRenderer(int w, int h) : m_w(w), m_h(h) {
 }
 SmokeRenderer::~SmokeRenderer() {
     destroyGpuWaterRenderer();
+    destroyGpuDyeRenderer();
     if (m_smokeTex) glDeleteTextures(1, (GLuint*)&m_smokeTex);
     if (m_divTex)   glDeleteTextures(1, (GLuint*)&m_divTex);
     if (m_vortTex)  glDeleteTextures(1, (GLuint*)&m_vortTex);
     if (m_waterTex) glDeleteTextures(1, (GLuint*)&m_waterTex);
+    if (m_dyeTex)   glDeleteTextures(1, (GLuint*)&m_dyeTex);
+}
+unsigned int SmokeRenderer::uploadDyeImage(const std::vector<uint8_t>& rgba, int w, int h) {
+    if (w <= 0 || h <= 0 || rgba.size() < (std::size_t)w * (std::size_t)h * 4u) return m_dyeTex;
+    if (m_dyeTex == 0 || m_dyeW != w || m_dyeH != h) {
+        if (m_dyeTex) glDeleteTextures(1, (GLuint*)&m_dyeTex);
+        m_dyeTex = makeTexture(w, h);
+        m_dyeW = w;
+        m_dyeH = h;
+    }
+    glBindTexture(GL_TEXTURE_2D, (GLuint)m_dyeTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    return m_dyeTex;
 }
 void SmokeRenderer::resize(int w, int h) {
     if (w == m_w && h == m_h) return;

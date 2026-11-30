@@ -34,11 +34,14 @@ inline void MACWater3D::rebuildBorderSolids() {
         solid[(std::size_t)idxCell(i, j, k)] = (uint8_t)1;
     };
 
+    // Params::outletPlusX: the wall at x max is open inside the cross-section
+    // (the y and z walls below close its edges).
+    const bool outletX = params.outletPlusX && !params.twoPhase;
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int t = 0; t < bt; ++t) {
                 setSolid(t, j, k);
-                setSolid(nx - 1 - t, j, k);
+                if (!outletX) setSolid(nx - 1 - t, j, k);
             }
         }
     }

@@ -72,8 +72,10 @@ bool parseVec3(const std::string& text, MACWater3D::Vec3& out) {
 // --solid-pos X,Y,Z (tank metres); --staircase 1 sets the same solids as
 // voxel cells (the path before row 5) for comparisons; --solid-export DIR
 // writes each solid as simulated as DIR/solid_N.obj (metres, tank
-// coordinates) for Houdini.
+// coordinates) for Houdini.  --solid-friction 1 makes the scene's solids hold
+// the water at their surface (plan step 11, SolidSpec::wallFriction).
 std::string g_obstacle = "sphere";
+int g_solidFriction = 0;
 std::string g_solidMesh;
 float g_solidScale = 1.0f;
 MACWater3D::Vec3 g_solidPos{0.0f, 0.0f, 0.0f};
@@ -101,7 +103,7 @@ void addSceneSolids(MACWater3D& sim, const std::string& scene) {
     // the viewer's presets (MACWater3D::solidPreset)
     const std::string preset = scene == "glass" ? "glass" : scene == "pipe" ? "pipe" : scene == "obstacle" ? g_obstacle : "";
     const std::vector<MACWater3D::SolidSpec> specs = MACWater3D::solidPreset(preset, t, sim.dx);
-    for (const MACWater3D::SolidSpec& s : specs) sim.addSolid(s);
+    for (MACWater3D::SolidSpec s : specs) { s.wallFriction = g_solidFriction != 0; sim.addSolid(s); }
     if (scene == "glass" && !specs.empty()) {
         const MACWater3D::SolidSpec& s = specs[0];
         g.glass = true;
@@ -301,7 +303,7 @@ void printUsage(const char* argv0) {
         << "       [--emitter-diameter-mm MM] [--emitter-size-mm W,H] [--emitter-flow-lps L] [--emitter-speed M_PER_S]\n"
         << "       [--emitter-pos X,Y,Z] [--emitter-dir X,Y,Z] [--emitter-width-axis X,Y,Z] [--emitter-start S] [--emitter-stop S]\n"
         << "       [--emitter-bc 0|1] [--emitter-pipe-mm MM] [--emitter-air 0|1] [--emitter-body-cells N]\n"
-        << "       [--obstacle sphere|box] [--solid-mesh PATH.obj] [--solid-scale S] [--solid-pos X,Y,Z] [--staircase 0|1]\n"
+        << "       [--obstacle sphere|box] [--solid-mesh PATH.obj] [--solid-scale S] [--solid-pos X,Y,Z] [--staircase 0|1] [--solid-friction 0|1]\n"
         << "       [--solid-export DIR]\n"
         << "  glass / pipe / obstacle (plan row 5, SDF solids with cut cells): a tap pouring into a glass on the floor,\n"
         << "          a nozzle inside a horizontal pipe closed behind it under water (grid flux through its middle\n"
@@ -1327,6 +1329,8 @@ int main(int argc, char** argv) {
     parseFloatArg(argv + 1, argv + argc, "--cfl", cfl);
     parseFloatArg(argv + 1, argv + argc, "--sim-time", simTime);
     parseIntArg(argv + 1, argv + argc, "--density", density);
+    int densityMovesParticles = 0;   // Params::densityCorrectsPositions (fixes after plan step 14)
+    parseIntArg(argv + 1, argv + argc, "--density-moves-particles", densityMovesParticles);
     parseIntArg(argv + 1, argv + argc, "--open-top", openTop);
     parseIntArg(argv + 1, argv + argc, "--free-slip", freeSlip);
     parseIntArg(argv + 1, argv + argc, "--ghost", ghost);
@@ -1341,6 +1345,7 @@ int main(int argc, char** argv) {
         if (parseStringArg(argv + 1, argv + argc, "--solid-pos", text)) g_haveSolidPos = parseVec3(text, g_solidPos);
     }
     parseIntArg(argv + 1, argv + argc, "--staircase", g_staircase);
+    parseIntArg(argv + 1, argv + argc, "--solid-friction", g_solidFriction);
     parseStringArg(argv + 1, argv + argc, "--solid-export", g_solidExport);
     parseFloatArg(argv + 1, argv + argc, "--tau", tau);
     parseIntArg(argv + 1, argv + argc, "--coarse-iters", coarseIters);
@@ -1462,6 +1467,7 @@ int main(int argc, char** argv) {
         if (viscosity >= 0.0f) p.viscosity = viscosity;
         if (mgOmega > 0.0f) p.pressureMGOmega = mgOmega;
         p.densityProjection = (density != 0);
+        p.densityCorrectsPositions = (densityMovesParticles != 0);
         if (tau > 0.0f) p.densityRelaxTime = tau;
         if (coarseIters > 0) p.pressureMGCoarseIters = coarseIters;
         if (reseedInterval > 0) p.reseedInterval = reseedInterval;

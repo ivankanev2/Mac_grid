@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace UI {
@@ -19,16 +21,48 @@ const char* Water3DSceneName(int scene) {
         case 2: return "pool";
         case 3: return "bubble";
         case 4: return "bottle";
+        case 5: return "channel";
+        case 6: return "rig";
         default: return "";
     }
 }
 
 int Water3DSceneFromName(const char* name) {
     if (name == nullptr) return 0;
-    for (int scene = 1; scene <= 4; ++scene) {
+    for (int scene = 1; scene < kWater3DSceneCount; ++scene) {
         if (std::strcmp(name, Water3DSceneName(scene)) == 0) return scene;
     }
     return 0;
+}
+
+void ApplyChannelTank(Settings& ui) {
+    float w = 0.0f, h = 0.0f, d = 0.0f;
+    std::sscanf(kChannelTankText, "%f,%f,%f", &w, &h, &d);
+    ui.water3DTankMode = true;
+    ui.water3DTankWidth = w;
+    ui.water3DTankHeight = h;
+    ui.water3DTankDepth = d;
+    ui.water3DCellSizeMM = (float)std::atof(kChannelCellMMText);
+    ui.water3DOpenTop = false;
+    ui.water3DSolid = 0;
+}
+
+void ApplyRigTank(Settings& ui) {
+    float w = 0.0f, h = 0.0f, d = 0.0f;
+    std::sscanf(kRigTankText, "%f,%f,%f", &w, &h, &d);
+    ui.water3DTankMode = true;
+    ui.water3DTankWidth = w;
+    ui.water3DTankHeight = h;
+    ui.water3DTankDepth = d;
+    ui.water3DCellSizeMM = (float)std::atof(kRigCellMMText);
+    ui.water3DOpenTop = false;   // the lid sits at the side walls' height: no water reaches it while the level stays under the rim
+    ui.water3DSolid = 0;
+}
+
+void SetWater3DRigCamera(Settings& ui, int view) {
+    if (view == 0) { ui.water3DViewYawDeg = 0.0f; ui.water3DViewPitchDeg = -89.0f; ui.water3DViewZoom = 1.8f; }         // from above
+    else if (view == 1) { ui.water3DViewYawDeg = 0.0f; ui.water3DViewPitchDeg = 0.0f; ui.water3DViewZoom = 1.8f; }     // from the side (front wall)
+    else { ui.water3DViewYawDeg = 35.0f; ui.water3DViewPitchDeg = 20.0f; ui.water3DViewZoom = 1.15f; }                 // the viewer's 3/4 view
 }
 
 // Solids of the Water 3D tank (Settings::water3DSolid) and their VIZIOR_WATER3D_SOLID / solidPreset names.

@@ -225,6 +225,31 @@ inline double peakSpeedOf(const MACWater3D::EmitterSpec& s) {
     return (m.mean > 0.0) ? U / m.mean : U;
 }
 
+// Flow-rate ramp (EmitterSpec::rampTime, plan step 8): the fraction of the
+// full rate at time t rises from 0 at startTime to 1 at startTime + rampTime
+// along a half cosine (no jump in the acceleration at either end), and its
+// exact integral, so the bookkeeping owes Q times the ramp's integral over a
+// step and the volume of the ramp is Q rampTime / 2.
+inline double rampAt(const MACWater3D::EmitterSpec& s, double t) {
+    const double T = (double)s.rampTime;
+    if (!(T > 0.0)) return 1.0;
+    const double x = (t - (double)s.startTime) / T;
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    return 0.5 * (1.0 - std::cos(kPi * x));
+}
+inline double rampIntegral(const MACWater3D::EmitterSpec& s, double t) {   // integral of rampAt from startTime to t (s)
+    const double T = (double)s.rampTime, x = t - (double)s.startTime;
+    if (x <= 0.0) return 0.0;
+    if (!(T > 0.0)) return x;
+    if (x >= T) return 0.5 * T + (x - T);
+    return 0.5 * x - T / (2.0 * kPi) * std::sin(kPi * x / T);
+}
+inline double rampMean(const MACWater3D::EmitterSpec& s, double ta, double tb) {   // mean of rampAt over [ta, tb]
+    if (!(tb > ta)) return rampAt(s, ta);
+    return (rampIntegral(s, tb) - rampIntegral(s, ta)) / (tb - ta);
+}
+
 inline const char* shapeName(Shape s) {
     return s == Shape::Circle ? "circle" : (s == Shape::Rectangle ? "rectangle" : "slot");
 }
@@ -564,7 +589,7 @@ inline float MACWater3D::emitterStreamStepLimit(float cfl, float dtCap) const {
         if (s.stopTime >= 0.0f && (double)s.stopTime <= t0) continue;          // closed already
         if (em::narrowestSide(s) / (double)dx < kEmitterMinCellsAcross - 1.0e-9) continue;   // refused
         if (!emitterGeometryDirty && !e.valid) continue;
-        peak = std::max(peak, e.specPeakSpeed);
+        peak = std::max(peak, e.specPeakSpeed * e.rateFactor);   // setEmitterRateFactor (x 1 by default)
     }
     if (!(peak > 0.0)) return inf;
     const double c = std::min((double)cfl, kEmitterMaxCfl);
@@ -593,10 +618,11 @@ inline void MACWater3D::prepareEmittersForStep(double t0, double t1) {
         const double ta = std::max(t0, (double)s.startTime);
         const double tb = (s.stopTime >= 0.0f) ? std::min(t1, (double)s.stopTime) : t1;
         if (!(tb > ta)) continue;
-        const double peak = e.meanSpeed * e.centreToMean;
+        const double peak = e.meanSpeed * e.centreToMean * e.rateFactor;   // setEmitterRateFactor (x 1 by default)
         if (peak > e.speedLimit) e.stepScale = e.speedLimit / peak;
         if (!s.inflowBoundary) continue;
-        const double frac = std::min(1.0, (tb - ta) / stepLen) * e.stepScale;
+        // the part of the step the tap is open, the speed clamp and the ramp's mean over the step (EmitterSpec::rampTime)
+        const double frac = std::min(1.0, (tb - ta) / stepLen) * e.stepScale * water3d_emitter::rampMean(s, ta, tb) * e.rateFactor;
         for (const EmitterFace& f : e.faces) {
             const float value = (float)((double)f.velocity * frac);
             next.faceAxis.push_back(f.axis);
@@ -630,6 +656,87 @@ inline void MACWater3D::prepareEmittersForStep(double t0, double t1) {
         next.version = emitterBC.version + 1u;
         emitterBC = std::move(next);
     }
+    rebuildInflowSides();
+}
+
+// Params::inflowParticlesToFace: the side bits of the cells in front of the
+// inflow faces of this step that lie on the box border (water3d_common.h,
+// inflowAxisBounds).  Faces inside the box (a nozzle body in the liquid) need
+// none: no wall clamp acts there.  Rebuilt only when the face set or the
+// switch changes, so the CUDA backend uploads it once per change.
+inline void MACWater3D::rebuildInflowSides() {
+    std::vector<int> key;
+    // Params::particlesToWalls (fixes after plan step 14): the same side bits at every closed box wall
+    const bool toWalls = params.particlesToWalls && !params.twoPhase;
+    const bool inflowOn = params.inflowParticlesToFace && !params.twoPhase;   // two-phase is parked: unchanged
+    const bool on = inflowOn || toWalls;
+    if (on) {
+        key.reserve(emitterBC.faceIndex.size() * 2u + 3u);
+        key.push_back(nx + 7919 * (ny + 7919 * nz));
+        if (toWalls) {
+            key.push_back(-1 - (params.openTop ? 1 : 0) - (params.outletPlusX ? 2 : 0) - (inflowOn ? 4 : 0));
+            key.push_back(effectiveBorderThickness());
+        }
+        if (inflowOn) {
+            for (std::size_t i = 0; i < emitterBC.faceIndex.size(); ++i) {
+                key.push_back(emitterBC.faceAxis[i]);
+                key.push_back(emitterBC.faceIndex[i]);
+            }
+        }
+    }
+    if (key == inflowSideKey) return;
+    inflowSideKey = key;
+    ++inflowSideVersion;
+    inflowSideMask.clear();
+    inflowSideWalls = toWalls;
+    if (!on) return;
+    const int bt = effectiveBorderThickness();
+    const int dims[3] = {nx, ny, nz};
+    std::vector<uint8_t> mask;
+    if (toWalls) {
+        mask.assign((std::size_t)nx * ny * nz, (uint8_t)0);
+        for (int k = bt; k < nz - bt; ++k)
+            for (int j = bt; j < ny - bt; ++j)
+                for (int i = bt; i < nx - bt; ++i) {
+                    unsigned bits = 0;
+                    if (i == bt) bits |= 1u;
+                    if (i == nx - bt - 1 && !params.outletPlusX) bits |= 2u;
+                    if (j == bt) bits |= 4u;
+                    if (j == ny - bt - 1 && !params.openTop) bits |= 8u;
+                    if (k == bt) bits |= 16u;
+                    if (k == nz - bt - 1) bits |= 32u;
+                    if (bits != 0) mask[(std::size_t)idxCell(i, j, k)] = (uint8_t)bits;
+                }
+    }
+    if (!inflowOn) { inflowSideMask.swap(mask); return; }
+    std::vector<long long> listedFaces(emitterBC.faceIndex.size());
+    for (std::size_t i = 0; i < listedFaces.size(); ++i)
+        listedFaces[i] = (long long)emitterBC.faceAxis[i] * 4294967296LL + (long long)emitterBC.faceIndex[i];
+    std::sort(listedFaces.begin(), listedFaces.end());
+    for (const EmitterRuntime& e : emitters) {
+        for (const EmitterFace& f : e.faces) {
+            if (f.frontCell < 0 || f.frontCell >= nx * ny * nz || f.axis < 0 || f.axis > 2) continue;
+            // only faces that are on this step's list (emitter on, inflow boundary)
+            if (!std::binary_search(listedFaces.begin(), listedFaces.end(), (long long)f.axis * 4294967296LL + (long long)f.faceIndex)) continue;
+            const int ci = f.frontCell % nx, cj = (f.frontCell / nx) % ny, ck = f.frontCell / (nx * ny);
+            const int c = (f.axis == 0) ? ci : (f.axis == 1 ? cj : ck);
+            unsigned bit = 0;
+            if (f.sign > 0.0f && c == bt) bit = 1u << (2 * f.axis);                               // face on the lower border plane
+            else if (f.sign < 0.0f && c == dims[f.axis] - bt - 1) bit = 1u << (2 * f.axis + 1);   // upper border plane
+            if (bit == 0) continue;
+            if (mask.empty()) mask.assign((std::size_t)nx * ny * nz, (uint8_t)0);
+            mask[(std::size_t)f.frontCell] |= (uint8_t)bit;
+            // the cells behind the face along the stream (water3d_common.h, kInflowNearBit)
+            const int stride = (f.axis == 0) ? 1 : (f.axis == 1 ? nx : nx * ny);
+            const int dirSign = (f.sign > 0.0f) ? 1 : -1;
+            for (int d = 0; d < water3d_internal::kInflowNearCells; ++d) {
+                const int cc = c + dirSign * d;
+                if (cc < bt || cc > dims[f.axis] - bt - 1) break;
+                mask[(std::size_t)(f.frontCell + dirSign * d * stride)] |= (uint8_t)water3d_internal::kInflowNearBit;
+            }
+        }
+    }
+    inflowSideMask.swap(mask);
 }
 
 inline void MACWater3D::applyEmitterFaces(std::vector<float>& fu, std::vector<float>& fv, std::vector<float>& fw) const {
@@ -693,8 +800,10 @@ inline void MACWater3D::emitAfterStep(double t0, double t1) {
         const double on = tb - ta;
         // Everything asked for while the tap is open is requested; what the
         // status keeps back is refused (requested = delivered + blocked +
-        // refused + carry).
-        const double inc = e.flowRate * on;
+        // refused + carry).  With a ramp (EmitterSpec::rampTime) the step owes
+        // Q times the ramp's exact integral over the step.
+        const double rm = em::rampMean(s, ta, tb);
+        const double inc = e.flowRate * on * rm * e.rateFactor;   // setEmitterRateFactor (x 1 by default)
         e.requested += inc;
         if (s.air && !params.twoPhase) { e.status = EmitterStatus::Inactive; e.refused += inc; continue; }
         if (!e.valid) {
@@ -705,8 +814,8 @@ inline void MACWater3D::emitAfterStep(double t0, double t1) {
         const double fs = std::max(0.0, std::min(1.0, e.stepScale));
         e.status = (fs < 1.0) ? EmitterStatus::SpeedLimited : EmitterStatus::Ok;
         e.refused += (1.0 - fs) * inc;
-        e.appliedMeanSpeed = fs * e.meanSpeed;
-        e.appliedFlowRate = fs * e.flowRate;
+        e.appliedMeanSpeed = fs * rm * e.rateFactor * e.meanSpeed;
+        e.appliedFlowRate = fs * rm * e.rateFactor * e.flowRate;
         e.activeLastStep = true;
         e.owed += fs * inc / Vp;
         const long long N = std::max(0LL, (long long)std::floor(e.owed + 1.0e-9));
@@ -716,7 +825,7 @@ inline void MACWater3D::emitAfterStep(double t0, double t1) {
         std::vector<long long> count(nf, 0);
         long long assigned = 0;
         for (std::size_t f = 0; f < nf; ++f) {
-            e.faces[f].carry += e.faces[f].flux * fs * on / Vp;
+            e.faces[f].carry += e.faces[f].flux * fs * on * rm * e.rateFactor / Vp;
             count[f] = std::max(0LL, (long long)std::floor(e.faces[f].carry));
             assigned += count[f];
         }
@@ -758,7 +867,8 @@ inline void MACWater3D::emitAfterStep(double t0, double t1) {
                 p[t2a] += ((double)n2 + (double)x2) / S * h;
                 const double te = ta + on * ((double)m + (double)x3) / (double)n;
                 const double tau = std::max(0.0, t1 - te);
-                const double sp = fs * (double)face.speed[idx];
+                const double ramp = em::rampAt(s, te);   // EmitterSpec::rampTime (1 without a ramp)
+                const double sp = fs * ramp * e.rateFactor * (double)face.speed[idx];
                 double pos[3] = {p[0] + e.dir.x * sp * tau, p[1] + e.dir.y * sp * tau + 0.5 * gy * tau * tau, p[2] + e.dir.z * sp * tau};
                 // Strictly in front of the face (a particle emitted at the end of the step).
                 const double ahead = (pos[ax] - p[ax]) * (double)face.sign;
@@ -775,12 +885,25 @@ inline void MACWater3D::emitAfterStep(double t0, double t1) {
                 P.u = (float)(e.dir.x * sp);
                 P.v = (float)(e.dir.y * sp + gy * tau);
                 P.w = (float)(e.dir.z * sp);
-                const double ga = fs * (double)face.gradA[idx], gb = fs * (double)face.gradB[idx];
+                const double ga = fs * ramp * e.rateFactor * (double)face.gradA[idx], gb = fs * ramp * e.rateFactor * (double)face.gradB[idx];
                 const double gx = ga * e.e1.x + gb * e.e2.x, gyv = ga * e.e1.y + gb * e.e2.y, gz = ga * e.e1.z + gb * e.e2.z;
                 P.c00 = (float)(e.dir.x * gx); P.c01 = (float)(e.dir.x * gyv); P.c02 = (float)(e.dir.x * gz);
                 P.c10 = (float)(e.dir.y * gx); P.c11 = (float)(e.dir.y * gyv); P.c12 = (float)(e.dir.y * gz);
                 P.c20 = (float)(e.dir.z * gx); P.c21 = (float)(e.dir.z * gyv); P.c22 = (float)(e.dir.z * gz);
                 P.phase = s.air ? kPhaseAir : kPhaseLiquid;
+                if (inkEnabled && !s.air) {
+                    // ink ports (plan step 9): the face point and the particle's own emission time
+                    for (const InkPort& ip : inkPorts) {
+                        if (ip.emitter != (int)q) continue;
+                        if (p[t1a] < (double)ip.lo[t1a] || p[t1a] >= (double)ip.hi[t1a] ||
+                            p[t2a] < (double)ip.lo[t2a] || p[t2a] >= (double)ip.hi[t2a] || !ip.openAt(te)) continue;
+                        if (ip.round && !ip.covers(t1a, t2a, (float)p[t1a], (float)p[t2a])) continue;   // a round port (2026-11-28)
+                        if (inkTestSkip && (added & 1)) break;
+                        if (ip.colour == 1) P.ink1 = 1.0f; else P.ink0 = 1.0f;
+                        inkEmitted[ip.colour == 1 ? 1 : 0] += 1.0;
+                        break;
+                    }
+                }
                 (s.air ? airNew : liquidNew).push_back(P);
                 ++added;
                 momentum += rho * Vp * sp;

@@ -80,7 +80,15 @@ constexpr int kFusedThreads = 1024;
 // single warp when it has at most kFusedWarpSolveMaxCells cells.
 constexpr int kFusedSharedPool = 4682;
 constexpr int kFusedWarpSolveMaxCells = 512;
-constexpr std::size_t kFusedDynamicSharedBytes = (std::size_t)kFusedSharedPool * (3 * sizeof(float) + sizeof(uint8_t));
+// x, b and r as floats, then the cell types as bytes (rounded up to whole floats).  After them, where the device
+// grants a block the room, the operator rows of the coarsest level (MACWater3DCudaBackend::fusedRowCells cells:
+// per cell the diagonal, six weights, six neighbour indices and a colour byte), see fusedBuildRow.
+constexpr int kFusedTypeFloats = (kFusedSharedPool + 3) / 4;
+constexpr std::size_t kFusedDynamicSharedBytes = (std::size_t)(3 * kFusedSharedPool + kFusedTypeFloats) * sizeof(float);
+constexpr int kFusedRowCells = kFusedWarpSolveMaxCells;
+constexpr std::size_t kFusedRowBytes = (std::size_t)kFusedRowCells * (7 * sizeof(float) + 6 * sizeof(short) + sizeof(uint8_t));
+// room left for the kernel's static shared data (the level table) when the row pool is checked against the device's limit
+constexpr int kFusedStaticSharedSlack = 2048;
 // Pre- and post-smoothing sweeps per V-cycle level (red + black each).
 constexpr int kMGSmoothSweeps = 2;
 // Relaxation kernels run a fixed grid of warps over the compacted cell list.
@@ -99,6 +107,7 @@ struct DevParticles {
     float4* cA = nullptr;
     float4* cB = nullptr;
     float* cC = nullptr;
+    float2* ink = nullptr;   // MACWater3D::Particle::ink0 / ink1 (plan step 9); the solver never reads it
 };
 
 __host__ __device__ inline float devPhaseTag(const MACWater3D::Particle& p) {
@@ -115,6 +124,7 @@ __device__ inline void devStoreParticle(const DevParticles& P, int idx, const MA
     P.cA[idx] = make_float4(p.c00, p.c01, p.c02, p.c10);
     P.cB[idx] = make_float4(p.c11, p.c12, p.c20, p.c21);
     P.cC[idx] = p.c22;
+    P.ink[idx] = make_float2(p.ink0, p.ink1);
 }
 
 __device__ inline MACWater3D::Particle devLoadParticle(const DevParticles& P, int idx) {
@@ -129,8 +139,18 @@ __device__ inline MACWater3D::Particle devLoadParticle(const DevParticles& P, in
     p.c00 = a.x; p.c01 = a.y; p.c02 = a.z; p.c10 = a.w;
     p.c11 = c.x; p.c12 = c.y; p.c20 = c.z; p.c21 = c.w;
     p.c22 = P.cC[idx];
+    const float2 ink = P.ink[idx];
+    p.ink0 = ink.x; p.ink1 = ink.y;
     p.phase = (pos.w > 0.5f) ? MACWater3D::kPhaseAir : MACWater3D::kPhaseLiquid;
     return p;
+}
+
+// A particle that leaves the domain takes its ink with it (the ink bookkeeping).
+__device__ inline void devCountInkLeft(const DevParticles& P, int idx, double* inkLeftOut) {
+    if (inkLeftOut == nullptr) return;
+    const float2 ink = P.ink[idx];
+    if (ink.x != 0.0f) atomicAdd(&inkLeftOut[0], (double)ink.x);
+    if (ink.y != 0.0f) atomicAdd(&inkLeftOut[1], (double)ink.y);
 }
 
 struct MGLevelDevice {
@@ -228,11 +248,25 @@ struct DeviceStats {
     double airSpeedSq = 0.0;               // two-phase: squared speeds of the air particles
     double liquidYSum = 0.0;               // sum of y over the live liquid particles (potential energy)
     double airYSum = 0.0;                  // two-phase: the same over the air particles
+    double inkLeft[2] = {0.0, 0.0};        // ink that left through the outlet / open top this step (plan step 9)
+    int reseedMoves = 0, reseedMovesInked = 0;   // ink on: reseeding moves, those whose deleted particle held ink
+    float sgsNuMax = 0.0f;                 // Params::subgridModel (2026-11-29): largest eddy viscosity this step (m^2/s)
+    double sgsNuSum = 0.0;                 // its sum over the cells where the model is on
+    int sgsCells = 0, sgsClamped = 0;      // those cells; cells held at subgridMaxCfl
 };
 
 }  // namespace
 
+struct W3DDyeDevice;   // the dye field on the card (water3d_cuda_dye.cuh)
+
 struct MACWater3DCudaBackend {
+    W3DDyeDevice* dye = nullptr;   // MACWater3D's dye (2026-11-27); null until the first dye step
+    // Params::subgridModel (2026-11-29, water3d_cuda_subgrid.cuh): eddy viscosity per cell, face increments; null while off
+    float* d_sgsNu = nullptr;
+    float* d_sgsDU = nullptr;
+    float* d_sgsDV = nullptr;
+    float* d_sgsDW = nullptr;
+    int sgsCells = 0;
     int nx = 0;
     int ny = 0;
     int nz = 0;
@@ -285,6 +319,39 @@ struct MACWater3DCudaBackend {
     float* d_faceOpenV = nullptr;
     float* d_faceOpenW = nullptr;
     bool hasFaceWeights = false;
+    // Wall friction of SDF solids (plan step 11, MACWater3D::FrictionLattice), per lattice u v w; null without.
+    uint8_t* d_fricMask[3] = {nullptr, nullptr, nullptr};
+    float* d_fricDiag[3] = {nullptr, nullptr, nullptr};
+    float* d_fricRhs[3] = {nullptr, nullptr, nullptr};
+    int* d_fricGhost[3] = {nullptr, nullptr, nullptr};
+    int* d_fricNbStart[3] = {nullptr, nullptr, nullptr};
+    int* d_fricNb[3] = {nullptr, nullptr, nullptr};
+    float* d_fricNbPhiSum[3] = {nullptr, nullptr, nullptr};
+    float* d_fricGhostPhi[3] = {nullptr, nullptr, nullptr};
+    float* d_fricS[3] = {nullptr, nullptr, nullptr};
+    float* d_fricCap[3] = {nullptr, nullptr, nullptr};
+    float* d_fricProj[3] = {nullptr, nullptr, nullptr};   // the projected field, for the normal part of the open faces in the solid
+    float* d_projField[3] = {nullptr, nullptr, nullptr};  // MACWater3D::keepProjectedField (plan step 15): the field before the face constraint
+    bool projFieldValid = false;
+    uint8_t* d_projType = nullptr;   // keepProjectedField (2026-11-30): the projection's cell types and target divergence
+    float* d_projTarget = nullptr;
+    // Params::pressureReflectionGravityMove (2026-11-30): gravity's projected push, the particles' move field, the
+    // gravity solve's pressure (its warm start) and a sink for its setup statistic
+    float* d_gravField[3] = {nullptr, nullptr, nullptr};
+    float* d_gravMove[3] = {nullptr, nullptr, nullptr};
+    float* d_phiGrav = nullptr;
+    float* d_gravPreDiv = nullptr;
+    uint8_t* d_nearAir = nullptr;      // Params::transferCompensationSurfaceBand (2026-11-30): cells within N of air
+    uint8_t* d_nearAirTmp = nullptr;
+    uint8_t* d_nearSolid = nullptr;    // Params::transferCompensationThinOnly: cells within N of a solid
+    std::vector<int> fricLayerStart[3];
+    bool fricMirrorOpen = true;   // !solidTest.frictionMirrorClosedOnly
+    bool friction = false;
+    unsigned frictionVersionUploaded = 0;
+    // Params::viscosityCheckSweeps (test): the start of the solve and the reference solve's two buffers per component
+    float* d_viscRefA[3] = {nullptr, nullptr, nullptr};
+    float* d_viscRefB[3] = {nullptr, nullptr, nullptr};
+    unsigned int* d_viscCheck = nullptr;
     // SDF solids (plan row 5, MACWater3D::SolidSpec): node SDF (grid metres)
     // and the open volume fraction of every cell; null without SDF solids.
     float* d_solidPhi = nullptr;
@@ -294,6 +361,7 @@ struct MACWater3DCudaBackend {
     bool sdf = false;            // an SDF solid is on the grid
     bool sdfPush = true;         // MACWater3D::SolidTestSwitches::noPush off
     bool sdfPath = true;         // ... noPath off: pushed back along the particle's path
+    bool frictionFreeMirror = false;   // ... frictionFreeMirror (plan step 11): the ghosts keep the free-slip value
     bool sdfConstrain = true;    // ... noConstraint off
     bool plainDivergenceField = false;   // solidTest.plainDivergenceField
     bool bumpSolidGuard = true;  // two-phase bumping stays outside SDF solids (solidTest.bumpThroughWalls off)
@@ -306,6 +374,9 @@ struct MACWater3DCudaBackend {
     float* d_sparseOut = nullptr;       // display only: positions of the particles the raster does not show (water3dCudaSparseParticles)
     int* d_sparseCount = nullptr;
     int sparseCap = 0;
+    float* d_inkOut = nullptr;          // display only: inked particles, x y z colour (water3dCudaInkParticles)
+    int* d_inkCount = nullptr;
+    int inkCap = 0;
     float* d_divergence = nullptr;
     float* d_speed = nullptr;
     float* d_mass = nullptr;
@@ -336,6 +407,12 @@ struct MACWater3DCudaBackend {
     int* d_bounds = nullptr;                // active bounds of the raster (6 ints)
     MGLevelDevice* d_levelPack = nullptr;   // device copy of `levels` for the fused coarse V-cycle
     int fusedFirstLevel = -1;               // first level the fused kernel handles (-1: none)
+    int fusedRowCells = 0;                  // cells of the coarsest level whose operator rows the fused kernel keeps in shared memory (0: none)
+    // MACWater3D::setWaitHook (the viewer's frame loop, 2026-11-28): while a step waits for the card the hook runs
+    // (coopWait); set for the length of MACWater3D::step only.  Null: plain blocking waits.
+    void (*waitHook)(void*) = nullptr;
+    void* waitHookUser = nullptr;
+    cudaEvent_t waitEvent = nullptr;
     const float* packedRho = nullptr;       // rho pointer the level pack was uploaded with
     bool levelPackValid = false;
     int memInfoCountdown = 0;               // cudaMemGetInfo is slow: refreshed after allocations and every 600 steps
@@ -347,6 +424,17 @@ struct MACWater3DCudaBackend {
     float* d_mgR0 = nullptr;
     uint8_t* d_liquid = nullptr;
     uint8_t* d_liquidTmp = nullptr;
+    float* d_filmDepth = nullptr;        // Params::filmFloorPressure / filmFloorFriction: water depth per (i, k) column (m)
+    uint8_t* d_solveLiquid = nullptr;    // Params::filmFloorPressure: the liquid mask of the pressure solve (film cells air)
+    uint8_t* d_outletClosed = nullptr;   // Params::outletPlusX: outlet cells closed for this solve (no backflow); lazily
+    float* d_outletU = nullptr; float* d_outletV = nullptr; float* d_outletW = nullptr;   // the field before the solve (re-solves)
+    bool outletKeep = false;             // a re-solve of the same step: the faces shut so far stay shut
+    float* d_refU = nullptr; float* d_refV = nullptr; float* d_refW = nullptr;   // Params::pressureReflection: the field before the solve
+    float* d_incU = nullptr; float* d_incV = nullptr; float* d_incW = nullptr;   // Params::viscosityPressurePredictor: the last step's pressure push
+    // Params::densityCorrectsPositions: the correction field (faces) and its potential (cells, warm start)
+    float* d_corrU = nullptr; float* d_corrV = nullptr; float* d_corrW = nullptr; float* d_psi = nullptr;
+    float incDt = 0.0f;                                                           // ... and its dt (0: none yet)
+    bool outletBackflow = false;         // solidTest.outletBackflow: no shutting (the outlet may draw water in)
     uint8_t* d_solid = nullptr;
     uint8_t* d_solidUser = nullptr;
     uint8_t* d_region = nullptr;
@@ -367,6 +455,7 @@ struct MACWater3DCudaBackend {
     // Particles (structure of arrays, double-buffered for the counting sort).
     DevParticles d_particles;
     DevParticles d_particlesAlt;
+    bool inkTestUnsorted = false;   // MACWater3D::inkTestUnsorted (gate break)
     int* d_particleCell = nullptr;  // sort keys of the particles: cell (-1 dead) and rank in the cell's phase run
     int* d_particleRank = nullptr;
     int particleCapacity = 0;
@@ -464,6 +553,12 @@ struct MACWater3DCudaBackend {
     int* d_emSrc = nullptr;   float* d_emSrcVal = nullptr;   int emSrcCount = 0;   int emSrcCap = 0;
     int* d_emVisc = nullptr;  float* d_emViscVal = nullptr;  int emViscCount = 0;  int emViscCap = 0;
     unsigned emVersion = 0xFFFFFFFFu;        // version of the uploaded lists
+    // Params::inflowParticlesToFace (MACWater3D::inflowSides): per-cell side
+    // bits of the cells in front of inflow faces on the box border; d_inflow
+    // is passed to the bounds only while inflowAny.
+    uint8_t* d_inflow = nullptr;
+    bool inflowAny = false;
+    unsigned inflowVersion = 0xFFFFFFFFu;
     float pocketHostMs = 0.0f;               // host bookkeeping of the last step (ms)
 
     cudaEvent_t events[kNumEvents] = {};
@@ -486,6 +581,8 @@ namespace {
 // the scaled values; in the reference box they are the numbers as written.
 inline void takeParams(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     b->params = sim.params;
+    b->inkTestUnsorted = sim.inkTestUnsorted;
+    b->frictionFreeMirror = sim.solidTest.frictionFreeMirror;   // plan step 11 (may change between steps)
     b->params.densityRelaxTime = sim.effectiveDensityRelaxTime();
     b->params.twoPhaseVolumeRefDt = sim.effectiveVolumeRefDt();
     b->params.twoPhasePocketRelaxTime = sim.effectivePocketRelaxTime();
@@ -518,8 +615,42 @@ bool cudaFail(MACWater3DCudaBackend* b, cudaError_t err, const char* what) {
     return true;
 }
 
+// Cooperative wait (MACWater3D::setWaitHook): before a call that blocks until the card has finished what is queued,
+// the card is polled here while the caller's hook runs (the viewer hands the thread's turn to a frame there), so the
+// blocking call that follows returns at once.  The same kernels in the same order: results are untouched.
+inline void coopWait(MACWater3DCudaBackend* b) {
+    if (b == nullptr || b->waitHook == nullptr) return;
+    if (b->waitEvent == nullptr && cudaEventCreateWithFlags(&b->waitEvent, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        b->waitEvent = nullptr;
+        return;
+    }
+    if (cudaEventRecord(b->waitEvent) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    bool waited = false;
+    for (;;) {
+        b->waitHook(b->waitHookUser);
+        const cudaError_t q = cudaEventQuery(b->waitEvent);
+        if (q == cudaSuccess) break;
+        waited = true;
+        if (q != cudaErrorNotReady) break;
+    }
+    // "not ready" is an answer, not an error: it must not be what the step's last error check finds
+    if (waited && cudaPeekAtLastError() == cudaErrorNotReady) (void)cudaGetLastError();
+}
+
+// A call that blocks until the card has caught up (a synchronous copy, a synchronise): W3D_CUDA_TRY waits
+// cooperatively before it.
+inline bool w3dBlockingCall(const char* expr) {
+    return std::strstr(expr, "cudaMemcpy(") != nullptr || std::strstr(expr, "cudaDeviceSynchronize(") != nullptr ||
+           std::strstr(expr, "cudaStreamSynchronize(") != nullptr;
+}
+
 #define W3D_CUDA_TRY(backend, expr) \
-    do { if (cudaFail((backend), (expr), #expr)) return false; } while (0)
+    do { \
+        static const bool w3dBlocks = w3dBlockingCall(#expr); \
+        if (w3dBlocks) coopWait(backend); \
+        if (cudaFail((backend), (expr), #expr)) return false; \
+    } while (0)
 
 inline unsigned int gridFor(int count) {
     return (unsigned int)((std::max(count, 1) + kThreads - 1) / kThreads);
@@ -554,6 +685,12 @@ bool allocArray(T*& ptr, std::size_t count, const char* what) {
     }
     return true;
 }
+
+// Wall friction of SDF solids (plan step 11), defined with the solid launches.
+void freeFriction(MACWater3DCudaBackend* b);
+// The dye's arrays (water3d_cuda_dye.cuh).
+void freeDyeDevice(MACWater3DCudaBackend* b);
+bool uploadFriction(MACWater3DCudaBackend* b, const MACWater3D& sim);
 
 // ---------------------------------------------------------------------------
 // Device math helpers (mirrors of water3d_common.h).
@@ -709,14 +846,14 @@ __global__ void scaleKernel(float* data, int count, float factor) {
 // Solids and velocity boundary conditions.
 // ---------------------------------------------------------------------------
 __global__ void rebuildSolidsKernel(const uint8_t* solidUser, uint8_t* solid,
-                                    int nx, int ny, int nz, int bt, bool openTop) {
+                                    int nx, int ny, int nz, int bt, bool openTop, bool outletX) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
     uint8_t s = solidUser[idx];
-    const bool wallX = (i < bt) || (i >= nx - bt);
+    const bool wallX = (i < bt) || (!outletX && i >= nx - bt);   // Params::outletPlusX: open in the cross-section
     const bool wallY = (j < bt) || (!openTop && j >= ny - bt);
     const bool wallZ = (k < bt) || (k >= nz - bt);
     if (wallX || wallY || wallZ) s = 1;
@@ -905,6 +1042,66 @@ __global__ void constrainSolidFacesKernel(float* u, float* v, float* w, const fl
     const float vel2 = (axis == 2) ? own : sampleFaceTrilinearDev(sw, nullptr, latticeW(nx, ny, nz), x, y, z, dx);
     const float vn = vel0 * n0 + vel1 * n1 + vel2 * n2;
     field[local] = own - vn * ((axis == 0) ? n0 : (axis == 1) ? n1 : n2);
+}
+
+// Wall friction (plan step 11, MACWater3D::mirrorFrictionGhosts): the ghost faces of one lattice, layer by layer.
+// Layer 1 (first): the shear of the outside neighbours, s = sum (u - u_wall) / sum phi; later layers the mean s of
+// their neighbours in the layer before; cap = the largest |u - u_wall| it came from.  The solids do not move: u_wall 0.
+__global__ void frictionGhostLayerKernel(const float* f, int begin, int end, bool first, const int* nbStart, const int* nb,
+                                         const float* nbPhiSum, float* sArr, float* capArr) {
+    const int q = begin + blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= end) return;
+    float sum = 0.0f, cap = 0.0f;
+    const int b0 = nbStart[q], e0 = nbStart[q + 1];
+    if (first) {
+        for (int m = b0; m < e0; ++m) { const float d = f[nb[m]]; sum += d; cap = fmaxf(cap, fabsf(d)); }
+        sArr[q] = nbPhiSum[q] > 0.0f ? sum / nbPhiSum[q] : 0.0f;
+    } else {
+        for (int m = b0; m < e0; ++m) { const int g = nb[m]; sum += sArr[g]; cap = fmaxf(cap, capArr[g]); }
+        sArr[q] = e0 > b0 ? sum / (float)(e0 - b0) : 0.0f;
+    }
+    capArr[q] = cap;
+}
+// Params::viscosityCheckSweeps (test): the largest |a - ref| and |ref| over the active faces, as float bits.
+__global__ void viscCheckDiffKernel(const float* a, const float* ref, const uint8_t* active, int count, unsigned int* out) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count || !active[idx]) return;
+    atomicMax(&out[0], __float_as_uint(fabsf(a[idx] - ref[idx])));
+    atomicMax(&out[1], __float_as_uint(fabsf(ref[idx])));
+}
+
+__global__ void frictionGhostWriteKernel(float* f, int count, const int* ghost, const float* ghostPhi, const float* sArr, const float* capArr) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) return;
+    f[ghost[q]] = fminf(capArr[q], fmaxf(-capArr[q], sArr[q] * ghostPhi[q]));
+}
+// The open ghost faces (centre in the solid, open part outside): the mirrored tangential part (from the mirrored
+// copies m*), the projection's normal part (from the copies p*), as MACWater3D::constrainSolidFaces.
+__global__ void frictionOpenGhostKernel(float* f, int axis, int count, const int* ghost, const float* wgt,
+                                        const float* mu, const float* mv, const float* mw, const float* pu, const float* pv, const float* pw,
+                                        const float* phiN, int nx, int ny, int nz, float dx) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) return;
+    const int id = ghost[q];
+    if (wgt == nullptr || wgt[id] <= 0.0f) return;
+    const int sx = (axis == 0) ? nx + 1 : nx, sy = (axis == 1) ? ny + 1 : ny;
+    const int i = id % sx, j = (id / sx) % sy, k = id / (sx * sy);
+    const float x = (i + (axis == 0 ? 0.0f : 0.5f)) * dx, y = (j + (axis == 1 ? 0.0f : 0.5f)) * dx, z = (k + (axis == 2 ? 0.0f : 0.5f)) * dx;
+    float gx, gy, gz;
+    (void)solidPhiDev(phiN, x, y, z, nx, ny, nz, dx, &gx, &gy, &gz);
+    const float gn = sqrtf(gx * gx + gy * gy + gz * gz);
+    if (gn < 1e-6f) return;
+    const float n0 = gx / gn, n1 = gy / gn, n2 = gz / gn;
+    const float m0 = (axis == 0) ? mu[id] : sampleFaceTrilinearDev(mu, nullptr, latticeU(nx, ny, nz), x, y, z, dx);
+    const float m1 = (axis == 1) ? mv[id] : sampleFaceTrilinearDev(mv, nullptr, latticeV(nx, ny, nz), x, y, z, dx);
+    const float m2 = (axis == 2) ? mw[id] : sampleFaceTrilinearDev(mw, nullptr, latticeW(nx, ny, nz), x, y, z, dx);
+    const float p0 = (axis == 0) ? pu[id] : sampleFaceTrilinearDev(pu, nullptr, latticeU(nx, ny, nz), x, y, z, dx);
+    const float p1 = (axis == 1) ? pv[id] : sampleFaceTrilinearDev(pv, nullptr, latticeV(nx, ny, nz), x, y, z, dx);
+    const float p2 = (axis == 2) ? pw[id] : sampleFaceTrilinearDev(pw, nullptr, latticeW(nx, ny, nz), x, y, z, dx);
+    const float na = (axis == 0) ? n0 : (axis == 1) ? n1 : n2;
+    const float ma = (axis == 0) ? m0 : (axis == 1) ? m1 : m2;
+    const float mn = m0 * n0 + m1 * n1 + m2 * n2, pn = p0 * n0 + p1 * n1 + p2 * n2;
+    f[id] = ma - mn * na + pn * na;
 }
 
 // No air is seeded in a cut cell (two-phase, MACWater3D::cutCellNextToLiquid)
@@ -1198,16 +1395,31 @@ __device__ inline bool resolveSolidParticleDev(MACWater3D::Particle& p, const ui
 // pinned to the ceiling, which made the transfers blow up.  Mirrors
 // MACWater3D::enforceParticleBounds.
 __device__ inline bool enforceParticleBoundsDev(MACWater3D::Particle& p, int nx, int ny, int nz,
-                                                float dx, int bt, bool openTop) {
-    const float minX = (bt + 0.5f) * dx;
-    const float maxX = (nx - bt - 0.5f) * dx;
-    const float minY = (bt + 0.5f) * dx;
-    const float maxY = (ny - bt - 0.5f) * dx;
+                                                float dx, int bt, bool openTop, bool outletX,
+                                                const uint8_t* inflow) {
+    float minX = (bt + 0.5f) * dx;
+    float maxX = (nx - bt - 0.5f) * dx;
+    float minY = (bt + 0.5f) * dx;
+    float maxY = (ny - bt - 0.5f) * dx;
     const float topY = (float)ny * dx;
-    const float minZ = (bt + 0.5f) * dx;
-    const float maxZ = (nz - bt - 0.5f) * dx;
+    float minZ = (bt + 0.5f) * dx;
+    float maxZ = (nz - bt - 0.5f) * dx;
+    // Params::inflowParticlesToFace: the bound on an inflow face's side is the face itself
+    if (inflow != nullptr) {
+        const int ci = water3d_internal::inflowCellAxis(p.x, dx, bt, nx);
+        const int cj = water3d_internal::inflowCellAxis(p.y, dx, bt, ny);
+        const int ck = water3d_internal::inflowCellAxis(p.z, dx, bt, nz);
+        const unsigned bits = inflow[ci + nx * (cj + ny * ck)];
+        water3d_internal::inflowAxisBounds(bits, 0, bt, nx, dx, minX, maxX);
+        water3d_internal::inflowAxisBounds(bits, 1, bt, ny, dx, minY, maxY);
+        water3d_internal::inflowAxisBounds(bits, 2, bt, nz, dx, minZ, maxZ);
+    }
     if (p.x < minX) { p.x = minX; if (p.u < 0.0f) p.u = 0.0f; }
-    if (p.x > maxX) { p.x = maxX; if (p.u > 0.0f) p.u = 0.0f; }
+    if (outletX) {   // Params::outletPlusX: no wall at x max; a particle past the outlet plane has left
+        if (p.x >= (float)(nx - bt) * dx) return false;
+    } else if (p.x > maxX) {
+        p.x = maxX; if (p.u > 0.0f) p.u = 0.0f;
+    }
     if (p.y < minY) { p.y = minY; if (p.v < 0.0f) p.v = 0.0f; }
     if (openTop) {
         if (p.y >= topY) return false;
@@ -1236,16 +1448,18 @@ __global__ void resolveSolidParticlesKernel(DevParticles P, int count,
 
 __global__ void enforceParticleBoundsKernel(DevParticles P, int count,
                                             int* deadCounter, int* leftCounter,
-                                            int nx, int ny, int nz, float dx, int bt, bool openTop) {
+                                            int nx, int ny, int nz, float dx, int bt, bool openTop, bool outletX,
+                                            double* inkLeftOut, const uint8_t* inflow) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     const float4 pos = P.pos[idx];
     if (!devLive(pos)) return;
     MACWater3D::Particle p = devLoadParticle(P, idx);
-    if (!enforceParticleBoundsDev(p, nx, ny, nz, dx, bt, openTop)) {
+    if (!enforceParticleBoundsDev(p, nx, ny, nz, dx, bt, openTop, outletX, inflow)) {
         devKill(P, idx);
         atomicAdd(deadCounter, 1);
         atomicAdd(leftCounter, 1);
+        if (pos.w < 0.5f) devCountInkLeft(P, idx, inkLeftOut);
         return;
     }
     P.pos[idx] = make_float4(p.x, p.y, p.z, pos.w);
@@ -1328,12 +1542,188 @@ __global__ void binScatterKernel(DevParticles src, int count, int oldCount,
     dst.cA[dest] = src.cA[idx];
     dst.cB[dest] = src.cB[idx];
     dst.cC[dest] = src.cC[idx];
+    dst.ink[dest] = src.ink[idx];
 }
 
 __global__ void liquidFromCountsKernel(const int* cellCounts, const uint8_t* solid, uint8_t* liquid, int cellCount) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= cellCount) return;
     liquid[idx] = (cellCounts[idx] > 0 && !solid[idx]) ? (uint8_t)1 : (uint8_t)0;
+}
+
+// Params::liquidSurfaceByFraction (2026-11-30, plan step 45): a liquid cell under half full (mass splat) that touches
+// air and touches a cell at least half full is air in the step, so the mask and the ghost-fluid theta put the
+// surface at the same place (the splat's 0.5 level).  Reads `liquid`, writes `out` (a separate buffer).
+__global__ void surfaceByFractionKernel(const uint8_t* liquid, const uint8_t* solid, const float* rho, uint8_t* out,
+                                        int nx, int ny, int nz, bool openTop) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * ny * nz) return;
+    out[idx] = liquid[idx];
+    if (!liquid[idx] || rho[idx] >= 0.5f) return;
+    const int i = idx % nx, j = (idx / nx) % ny, k = idx / (nx * ny);
+    bool air = false, resolved = false;
+    const int d[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+    for (int q = 0; q < 6; ++q) {
+        const int a = i + d[q][0], c = j + d[q][1], e = k + d[q][2];
+        if (a < 0 || c < 0 || e < 0 || a >= nx || c >= ny || e >= nz) {
+            if (openTop && c >= ny) air = true;
+            continue;
+        }
+        const int nid = idxCell3D(a, c, e, nx, ny);
+        if (solid[nid]) continue;
+        if (!liquid[nid]) air = true;
+        else if (rho[nid] >= 0.5f) resolved = true;
+    }
+    if (air && resolved) out[idx] = 0;
+}
+
+// Params::wallGhostMirror (2026-11-30, plan step 45): the first ghost layer of one face lattice behind every closed box
+// wall takes the mirror image of the open side (as mirrorBoxWallGhosts in Sim/mac_water3d.cpp).  In place: the
+// sources are open faces and wall faces, which this pass never writes.
+__global__ void mirrorWallGhostsKernel(float* f, int axis, int nx, int ny, int nz, int bt, bool openTop, bool outletX, bool freeSlip) {
+    const int s0 = nx + (axis == 0 ? 1 : 0), s1 = ny + (axis == 1 ? 1 : 0), s2 = nz + (axis == 2 ? 1 : 0);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= s0 * s1 * s2 || bt < 1) return;
+    const int n[3] = {nx, ny, nz};
+    const int s[3] = {s0, s1, s2};
+    const int c[3] = {idx % s0, (idx / s0) % s1, idx / (s0 * s1)};
+    int src[3] = {c[0], c[1], c[2]}, wall = -1;
+    float sign = 1.0f;
+    bool ghost = false;
+    for (int d = 0; d < 3; ++d) {
+        const bool highOpen = (d == 1 && openTop) || (d == 0 && outletX);
+        if (d == axis) {
+            if (c[d] == bt - 1) { src[d] = bt + 1; wall = bt; ghost = true; }
+            else if (!highOpen && c[d] == n[d] - bt + 1) { src[d] = n[d] - bt - 1; wall = n[d] - bt; ghost = true; }
+        } else {
+            if (c[d] == bt - 1) { src[d] = bt; ghost = true; if (!freeSlip) sign = -sign; }
+            else if (!highOpen && c[d] == n[d] - bt) { src[d] = n[d] - bt - 1; ghost = true; if (!freeSlip) sign = -sign; }
+        }
+    }
+    if (!ghost) return;
+    for (int d = 0; d < 3; ++d) if (src[d] < 0 || src[d] >= s[d]) return;
+    float value = f[src[0] + s0 * (src[1] + s1 * src[2])];
+    if (wall >= 0) {
+        int wc[3] = {src[0], src[1], src[2]};
+        wc[axis] = wall;
+        value = 2.0f * f[wc[0] + s0 * (wc[1] + s1 * wc[2])] - value;
+    }
+    f[idx] = sign * value;
+}
+
+// Params::filmFloorPressure / filmFloorFriction (2026-11-30, plan step 46): the water depth of each (i, k) column over
+// the box floor, from the particle counts up the column's water (cells with particles or counted liquid: an enclosed empty
+// cut cell does not end it) to the first air or solid cell (m).
+__global__ void filmDepthKernel(const int* counts, const uint8_t* solid, const uint8_t* liquid, float* depth, int nx, int ny, int nz, int bt,
+                                float metresPerParticle) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * nz) return;
+    const int i = idx % nx, k = idx / nx;
+    int n = 0;
+    for (int j = bt; j < ny; ++j) {
+        const int c = idxCell3D(i, j, k, nx, ny);
+        if (solid[c] || (counts[c] <= 0 && !liquid[c])) break;
+        n += counts[c];
+    }
+    depth[idx] = (float)n * metresPerParticle;
+}
+
+// Params::filmFloorPressure: the pressure solve's liquid mask, the floor row's film cells air: column under half a cell
+// and open air (not water, not a solid) directly above the cell.
+__global__ void filmSolveMaskKernel(const uint8_t* liquid, const uint8_t* solid, const float* depth, uint8_t* out, int nx, int ny, int nz, int bt,
+                                    float halfCell) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * ny * nz) return;
+    const int i = idx % nx, j = (idx / nx) % ny, k = idx / (nx * ny);
+    bool film = j == bt && j + 1 < ny && liquid[idx] && depth[i + nx * k] < halfCell;
+    if (film) { const int above = idxCell3D(i, j + 1, k, nx, ny); film = !liquid[above] && !solid[above]; }
+    out[idx] = film ? (uint8_t)0 : liquid[idx];
+}
+
+// Params::filmFloorPressure / filmFloorFriction: the floor row's horizontal faces (axis 0: u, axis 2: w).  Push: between
+// two columns both under half a cell (film or dry), -g dt dh / dx.  Friction: u /= 1 + 3 nu dt / (h min(h, dx)), h the
+// columns' mean depth (the wet one's at a film's edge).
+__global__ void filmFloorForcesKernel(float* f, int axis, const float* depth, const uint8_t* solid, int nx, int ny, int nz,
+                                      int bt, float dx, float dt, float g, float nu, bool push, bool friction, float spreadS) {
+    const int sx = nx + (axis == 0 ? 1 : 0), sz = nz + (axis == 2 ? 1 : 0);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= sx * sz || bt < 1 || bt >= ny) return;
+    const int i = idx % sx, k = idx / sx;
+    const int ia = (axis == 0) ? i - 1 : i, ka = (axis == 2) ? k - 1 : k;   // the cell behind the face
+    const int ib = i, kb = k;                                               // the cell ahead
+    if (ia < 0 || ka < 0 || ib >= nx || kb >= nz) return;
+    if (solid[idxCell3D(ia, bt, ka, nx, ny)] || solid[idxCell3D(ib, bt, kb, nx, ny)]) return;
+    const float hA = depth[ia + nx * ka], hB = depth[ib + nx * kb];
+    if (!(hA > 0.0f) && !(hB > 0.0f)) return;
+    const int face = (axis == 0) ? (i + (nx + 1) * (bt + ny * k)) : (i + nx * (bt + ny * k));
+    float value = f[face];
+    if (push && hA < 0.5f * dx && hB < 0.5f * dx) {
+        if (spreadS > 0.0f && (!(hA > 0.0f) || !(hB > 0.0f))) {
+            // Params::filmContactAngleDeg: a dry edge; the spreading force per unit length on the edge's water
+            // (g (hA^2 - hB^2) / 2 - S toward the dry side), never backwards (a pinned line)
+            const float h = fmaxf(hA, hB);
+            const float a = fmaxf(0.0f, (0.5f * g * h * h - spreadS) / (0.5f * h * dx));
+            value += (hA > hB ? a : -a) * dt;
+        } else {
+            value -= g * dt * (hB - hA) / dx;
+        }
+    }
+    if (friction) {
+        const float h = (hA > 0.0f && hB > 0.0f) ? 0.5f * (hA + hB) : fmaxf(hA, hB);
+        value /= 1.0f + 3.0f * nu * dt / (h * fminf(h, dx));
+    }
+    f[face] = value;
+}
+
+// Params::outletPlusX without backflow (before each pressure solve): an outlet face (between the last cell and
+// the first outlet cell) whose velocity points back into the box is set to 0 and its outlet cell is shut
+// (counted solid) for the solve; the others stay at p = 0.  The face opens again when the liquid next to it
+// moves outwards (the transfer gives the face a positive velocity).
+__global__ void outletBackflowKernel(float* u, uint8_t* closed, int nx, int ny, int nz, int bt, bool openTop, bool keep) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ny * nz) return;
+    const int j = idx % ny, k = idx / ny, i = nx - bt;
+    const int cell = idxCell3D(i, j, k, nx, ny);
+    const bool inside = j >= bt && (openTop || j < ny - bt) && k >= bt && k < nz - bt;
+    const int f = idxU3D(i, j, k, nx, ny);
+    if (inside && (u[f] < 0.0f || (keep && closed[cell]))) { u[f] = 0.0f; closed[cell] = 1; }
+    else closed[cell] = 0;
+}
+
+// After a solve: an open outlet face the solve turned inwards is shut too (counted); the step solves again from
+// the field it had before (MACWater3D Params::outletPlusX: the outlet never draws water in).
+__global__ void outletRecheckKernel(const float* u, uint8_t* closed, int nx, int ny, int nz, int bt, bool openTop, int* count) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ny * nz) return;
+    const int j = idx % ny, k = idx / ny, i = nx - bt;
+    const bool inside = j >= bt && (openTop || j < ny - bt) && k >= bt && k < nz - bt;
+    const int cell = idxCell3D(i, j, k, nx, ny);
+    if (inside && !closed[cell] && u[idxU3D(i, j, k, nx, ny)] < 0.0f) { closed[cell] = 1; atomicAdd(count, 1); }
+}
+
+// The faces outletBackflowKernel shut, at 0 again after the extrapolation (the transfer to the particles sees the
+// face the solve saw).
+__global__ void outletShutKernel(float* u, const uint8_t* closed, int nx, int ny, int nz, int bt) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ny * nz) return;
+    const int j = idx % ny, k = idx / ny, i = nx - bt;
+    if (closed[idxCell3D(i, j, k, nx, ny)]) u[idxU3D(i, j, k, nx, ny)] = 0.0f;
+}
+
+// Params::outletPlusX: the outlet cells (the open wall cells at x max) are air, p = 0.
+__global__ void outletAirKernel(uint8_t* liquid, int nx, int ny, int nz, int bt) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * ny * nz) return;
+    int i, j, k;
+    decode3(idx, nx, ny, i, j, k);
+    if (i >= nx - bt) liquid[idx] = 0;
+}
+
+// Params::liquidFillsBox: every open cell is liquid (MACWater3D::extendLiquidIntoCutCells).
+__global__ void openCellsLiquidKernel(const uint8_t* solid, uint8_t* liquid, int cellCount) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cellCount) return;
+    liquid[idx] = solid[idx] ? (uint8_t)0 : (uint8_t)1;
 }
 
 __global__ void markLiquidFromParticlesKernel(const float4* pos, int count,
@@ -1670,12 +2060,21 @@ __global__ void gridToParticlesAdvectKernel(DevParticles P, int count,
                                             const float* uA, const float* vA, const float* wA,
                                             const float* uDeltaA, const float* vDeltaA, const float* wDeltaA,
                                             double* airSpeedSqOut, bool twoPhase, const float* solidPhi, bool solidPath,
-                                            const uint8_t* solid, int* deadCounter, int* leftCounter,
-                                            int nx, int ny, int nz, float dx, float dt, int bt, bool openTop,
+                                            const uint8_t* solid, int* deadCounter, int* leftCounter, double* inkLeftOut,
+                                            int nx, int ny, int nz, float dx, float dt, int bt, bool openTop, bool outletX,
                                             float flipBlend, bool apic, double* speedSqOut,
                                             float keepProb, unsigned int dissipationSeed, int* dissipatedCounter,
                                             int* countL, int* countA, int* particleCell, int* particleRank,
-                                            double* ySumOut, double* airYSumOut, float* maxYOut) {
+                                            double* ySumOut, double* airYSumOut, float* maxYOut, const uint8_t* inflow,
+                                            const float* xferU, const float* xferV, const float* xferW,
+                                            const float* corrU, const float* corrV, const float* corrW,
+                                            float rimSpillY = 0.0f, int* spillCounter = nullptr) {
+    // rimSpillY / spillCounter (Params::rimSpillHeight, 0 / null = off): a liquid particle above rimSpillY within half a
+    // cell of the -x or a z wall, or above the open top, has gone over the rim: removed and counted there.
+    // corrU.. (Params::densityCorrectsPositions; null = off): the density correction field, added to the move of a
+    // liquid particle (not to its velocity).
+    // xferU.. (Params::pressureReflection / transferCompensation, single phase with APIC; null = off): the
+    // combined field the particle's velocity and affine matrix are read from; the move uses u, v, w.
     // Two-phase (twoPhase, air pointers set): an air particle reads the air
     // field and only liquid particles count towards the outflow and the
     // liquid RMS speed.  Single phase passes null air fields.
@@ -1709,11 +2108,24 @@ __global__ void gridToParticlesAdvectKernel(DevParticles P, int count,
 
         float picU, picV, picW, dU, dV, dW;
         float c00, c01, c02, c10, c11, c12, c20, c21, c22;
+        const bool xfer = xferU != nullptr && !air;
+        if (xfer) {
+            gatherComponentDev(p, latticeU(nx, ny, nz), xferU, gdU, fu, dx, true, false, invD, picU, dU, c00, c01, c02);
+            gatherComponentDev(p, latticeV(nx, ny, nz), xferV, gdV, fv, dx, true, false, invD, picV, dV, c10, c11, c12);
+            gatherComponentDev(p, latticeW(nx, ny, nz), xferW, gdW, fw, dx, true, false, invD, picW, dW, c20, c21, c22);
+            p.u = picU; p.v = picV; p.w = picW;
+            p.c00 = c00; p.c01 = c01; p.c02 = c02;
+            p.c10 = c10; p.c11 = c11; p.c12 = c12;
+            p.c20 = c20; p.c21 = c21; p.c22 = c22;
+        } else {
         gatherComponentDev(p, latticeU(nx, ny, nz), gu, gdU, fu, dx, apic, wantDelta, invD, picU, dU, c00, c01, c02);
         gatherComponentDev(p, latticeV(nx, ny, nz), gv, gdV, fv, dx, apic, wantDelta, invD, picV, dV, c10, c11, c12);
         gatherComponentDev(p, latticeW(nx, ny, nz), gw, gdW, fw, dx, apic, wantDelta, invD, picW, dW, c20, c21, c22);
+        }
 
-        if (wantDelta) {
+        if (xfer) {
+            // set above
+        } else if (wantDelta) {
             const float picWeight = 1.0f - blend;
             p.u = picWeight * picU + blend * (p.u + dU);
             p.v = picWeight * picV + blend * (p.v + dV);
@@ -1723,7 +2135,9 @@ __global__ void gridToParticlesAdvectKernel(DevParticles P, int count,
             p.v = picV;
             p.w = picW;
         }
-        if (apic) {
+        if (xfer) {
+            // set above
+        } else if (apic) {
             p.c00 = c00; p.c01 = c01; p.c02 = c02;
             p.c10 = c10; p.c11 = c11; p.c12 = c12;
             p.c20 = c20; p.c21 = c21; p.c22 = c22;
@@ -1745,6 +2159,16 @@ __global__ void gridToParticlesAdvectKernel(DevParticles P, int count,
         float u2, v2, w2;
         velAtDev(midX, midY, midZ, gu, gv, gw, fu, fv, fw, nx, ny, nz, dx, u2, v2, w2);
         const float x0 = p.x, y0 = p.y, z0 = p.z;
+        if (corrU != nullptr && !air) {
+            // a relocation, not a flow: the particle takes the velocity its own affine field has at the new place
+            float cu, cv, cw;
+            velAtDev(p.x, p.y, p.z, corrU, corrV, corrW, fu, fv, fw, nx, ny, nz, dx, cu, cv, cw);
+            u2 += cu; v2 += cv; w2 += cw;
+            const float sx = dt * cu, sy = dt * cv, sz = dt * cw;
+            p.u += p.c00 * sx + p.c01 * sy + p.c02 * sz;
+            p.v += p.c10 * sx + p.c11 * sy + p.c12 * sz;
+            p.w += p.c20 * sx + p.c21 * sy + p.c22 * sz;
+        }
         p.x += dt * u2;
         p.y += dt * v2;
         p.z += dt * w2;
@@ -1770,10 +2194,19 @@ __global__ void gridToParticlesAdvectKernel(DevParticles P, int count,
         p.age += dt;
 
         bool dead = false;
-        if (!enforceParticleBoundsDev(p, nx, ny, nz, dx, bt, openTop)) {
+        if (spillCounter != nullptr && !air && p.y > rimSpillY) {
+            const float lo = ((float)bt + 0.5f) * dx, hiZ = ((float)(nz - bt) - 0.5f) * dx;
+            if (p.x < lo || p.z < lo || p.z > hiZ || p.y >= (float)ny * dx) {
+                dead = true;
+                atomicAdd(deadCounter, 1);
+                atomicAdd(spillCounter, 1);
+            }
+        }
+        if (dead) {
+        } else if (!enforceParticleBoundsDev(p, nx, ny, nz, dx, bt, openTop, outletX, inflow)) {
             dead = true;
             atomicAdd(deadCounter, 1);
-            if (!air) atomicAdd(leftCounter, 1);
+            if (!air) { atomicAdd(leftCounter, 1); devCountInkLeft(P, idx, inkLeftOut); }
         } else if (!resolveSolidParticleDev(p, solid, nx, ny, nz, dx)) {
             dead = true;
             atomicAdd(deadCounter, 1);
@@ -1895,10 +2328,20 @@ __global__ void viscosityActiveKernel(const uint8_t* liquid, const uint8_t* soli
 // face a solid cell covers.  Each covered half adds half a neighbour to the
 // diagonal (the sample's mirror image), as rebuildDiffusionStencils does on
 // the CPU.  Off: the value zero one whole cell away.
+// Wall friction of SDF solids (plan step 11, MACWater3D::rebuildFrictionLinks) and a test switch, per lattice.
+struct ViscWallDev {
+    const uint8_t* fricMask = nullptr;   // per face: bit t (0..5 = -x +x -y +y -z +z) the neighbour is a friction link, bit 6 the face lies in a friction solid
+    const float* fricDiag = nullptr;     // per face: sum over its links of 1 / theta
+    const float* fricRhs = nullptr;      // per face: sum over its links of u_wall / theta (0: the solids do not move)
+    bool slipBoxOnly = false;            // MACWater3D::SolidTestSwitches::slipBoxWallsOnly
+    bool insideToWall = false;           // a face in a friction solid takes the wall velocity (0) instead of keeping its value
+};
+
 __global__ void diffuseJacobiKernel(const float* cur, const float* rhs, float* next,
                                     const uint8_t* solid, const uint8_t* active,
                                     int nx, int ny, int nz, float alpha, float omega,
-                                    int axis, bool openTop, bool wallOnFace, const float* closedW) {
+                                    int axis, bool openTop, bool wallOnFace, const float* closedW, bool slipWalls,
+                                    ViscWallDev vw) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int sx = (axis == 0) ? nx + 1 : nx;
     const int sy = (axis == 1) ? ny + 1 : ny;
@@ -1923,6 +2366,9 @@ __global__ void diffuseJacobiKernel(const float* cur, const float* rhs, float* n
     // SDF solids (closedW non-null): a face they close is a wall too
     if (closedW != nullptr && closedW[idx] <= 0.0f) fixed = true;
     if (fixed) { next[idx] = 0.0f; return; }
+    // wall friction (plan step 11): a face whose centre lies in a friction solid is no unknown
+    const uint8_t fm = (vw.fricMask != nullptr) ? vw.fricMask[idx] : (uint8_t)0;
+    if (fm & 64u) { next[idx] = vw.insideToWall ? 0.0f : cur[idx]; return; }
     if (!active[idx]) { next[idx] = cur[idx]; return; }
 
     auto nbrFixed = [&](int ni, int nj, int nk) -> bool {
@@ -1958,8 +2404,11 @@ __global__ void diffuseJacobiKernel(const float* cur, const float* rhs, float* n
         const int nj = j + offs[t][1];
         const int nk = k + offs[t][2];
         if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+        if ((fm >> t) & 1u) continue;                    // a friction link: the wall at theta dx (fricDiag, fricRhs below)
         const int nid = ni + sx * (nj + sy * nk);
         if (nbrFixed(ni, nj, nk)) {                      // Dirichlet 0 (no-slip)
+            // Params::viscositySlipWalls: zero shear stress at the wall (with slipBoxOnly not at an SDF solid's closed face)
+            if (slipWalls && (t >> 1) != axis && !(vw.slipBoxOnly && closedW != nullptr && closedW[nid] <= 0.0f)) continue;
             n += 1.0f;
             if (wallOnFace && (t >> 1) != axis) n += 0.5f * (float)nbrSolidCells(ni, nj, nk);
             continue;
@@ -1968,6 +2417,7 @@ __global__ void diffuseJacobiKernel(const float* cur, const float* rhs, float* n
         sum += cur[nid];
         n += 1.0f;
     }
+    if (vw.fricMask != nullptr) { n += vw.fricDiag[idx]; sum += vw.fricRhs[idx]; }   // the links: 1 / theta, u_wall / theta
     const float xNew = (rhs[idx] + alpha * sum) / (1.0f + alpha * n);
     next[idx] = (1.0f - omega) * cur[idx] + omega * xNew;
 }
@@ -2064,6 +2514,156 @@ __global__ void subtract3Kernel(const float* u, const float* v, const float* w,
     else { const int l = idx - uCount - vCount; dw[l] = w[l] - pw[l]; }
 }
 
+// Params::pressureReflection (fixes after plan step 14), as MACWater3D::stepCpu: the reflected change of the
+// step, d = r (u - u_before_projection).
+__global__ void reflectDeltaKernel(const float* u, const float* v, const float* w,
+                                   const float* ru, const float* rv, const float* rw,
+                                   float* du, float* dv, float* dw, float reflect,
+                                   int uCount, int vCount, int wCount) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= uCount + vCount + wCount) return;
+    if (idx < uCount) du[idx] = reflect * (u[idx] - ru[idx]);
+    else if (idx < uCount + vCount) { const int l = idx - uCount; dv[l] = reflect * (v[l] - rv[l]); }
+    else { const int l = idx - uCount - vCount; dw[l] = reflect * (w[l] - rw[l]); }
+}
+
+// Params::viscosityPressurePredictor: u += s a on the three lattices.
+__global__ void axpy3Kernel(float* u, float* v, float* w, const float* a, const float* bq, const float* c, float s,
+                            int uCount, int vCount, int wCount) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= uCount + vCount + wCount) return;
+    if (idx < uCount) u[idx] += s * a[idx];
+    else if (idx < uCount + vCount) { const int l = idx - uCount; v[l] += s * bq[l]; }
+    else { const int l = idx - uCount - vCount; w[l] += s * c[l]; }
+}
+
+// The field the particles read: d = u + d (after the extrapolation).
+__global__ void transferFieldKernel(const float* u, const float* v, const float* w,
+                                    float* du, float* dv, float* dw, int uCount, int vCount, int wCount) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= uCount + vCount + wCount) return;
+    if (idx < uCount) du[idx] += u[idx];
+    else if (idx < uCount + vCount) { const int l = idx - uCount; dv[l] += v[l]; }
+    else { const int l = idx - uCount - vCount; dw[l] += w[l]; }
+}
+
+// Params::transferCompensation (XPIC(2), MACWater3D::compensateTransfer): the particles' velocity and affine
+// matrix read from the field, into scratch arrays (the particles themselves are not changed).
+__global__ void xpicGatherKernel(const float4* pos, int count, const float* fu, const float* fv, const float* fw,
+                                 float4* vel, float4* cA, float4* cB, float* cC, int nx, int ny, int nz, float dx) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const float4 ps = pos[idx];
+    if (!devLive(ps)) return;
+    MACWater3D::Particle p;
+    p.x = ps.x; p.y = ps.y; p.z = ps.z;
+    const float invD = (dx > 0.0f) ? (4.0f / (dx * dx)) : 0.0f;
+    float picU, picV, picW, dU, dV, dW;
+    float c00, c01, c02, c10, c11, c12, c20, c21, c22;
+    gatherComponentDev(p, latticeU(nx, ny, nz), fu, fu, nullptr, dx, true, false, invD, picU, dU, c00, c01, c02);
+    gatherComponentDev(p, latticeV(nx, ny, nz), fv, fv, nullptr, dx, true, false, invD, picV, dV, c10, c11, c12);
+    gatherComponentDev(p, latticeW(nx, ny, nz), fw, fw, nullptr, dx, true, false, invD, picW, dW, c20, c21, c22);
+    vel[idx] = make_float4(picU, picV, picW, 0.0f);
+    cA[idx] = make_float4(c00, c01, c02, c10);
+    cB[idx] = make_float4(c11, c12, c20, c21);
+    cC[idx] = c22;
+}
+
+// f += c (f - T f) on the faces the projection defined (seedValidFusedKernel's rule) that received particles.
+// Params::transferCompensationSurfaceBand (2026-11-30): air cells (not liquid, not solid) and, `band` times, their
+// 26-neighbourhood.
+__global__ void airSeedKernel(const uint8_t* liquid, const uint8_t* solid, uint8_t* out, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    out[idx] = (!liquid[idx] && !solid[idx]) ? (uint8_t)1 : (uint8_t)0;
+}
+__global__ void copyMaskKernel(const uint8_t* in, uint8_t* out, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = in[idx] ? (uint8_t)1 : (uint8_t)0;
+}
+__global__ void andMaskKernel(uint8_t* a, const uint8_t* b, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) a[idx] = (a[idx] && b[idx]) ? (uint8_t)1 : (uint8_t)0;
+}
+__global__ void dilate26Kernel(const uint8_t* in, uint8_t* out, int nx, int ny, int nz) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nx * ny * nz) return;
+    int i, j, k;
+    decode3(idx, nx, ny, i, j, k);
+    uint8_t v = in[idx];
+    for (int dk = -1; dk <= 1 && !v; ++dk)
+        for (int dj = -1; dj <= 1 && !v; ++dj)
+            for (int di = -1; di <= 1 && !v; ++di) {
+                const int a = i + di, b = j + dj, c = k + dk;
+                if (a < 0 || b < 0 || c < 0 || a >= nx || b >= ny || c >= nz) continue;
+                v = in[idxCell3D(a, b, c, nx, ny)];
+            }
+    out[idx] = v;
+}
+
+__global__ void xpicCorrectKernel(float* fu, float* fv, float* fw, const float* tu, const float* tv, const float* tw,
+                                  const float* wu, const float* wv, const float* ww,
+                                  const uint8_t* liquid, const uint8_t* solid, int nx, int ny, int nz,
+                                  const float* sdfU, const float* sdfV, const float* sdfW, float c,
+                                  const float* gu, const float* gv, const float* gw, const float* cellOpen, float cutShare,
+                                  const uint8_t* nearAir = nullptr, float maxShare = 0.0f) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = (nx + 1) * ny * nz + nx * (ny + 1) * nz + nx * ny * (nz + 1);
+    if (idx >= total) return;
+    int axis, local, i, j, k;
+    faceOfConcat(idx, nx, ny, nz, axis, local, i, j, k);
+    const float* wgt = (axis == 0) ? wu : (axis == 1) ? wv : ww;
+    if (!(wgt[local] > 1e-6f)) return;
+    const float* sw = (axis == 0) ? sdfU : (axis == 1) ? sdfV : sdfW;
+    if (sw != nullptr && sw[local] <= 0.0f) return;
+    bool adjacent;
+    if (axis == 0) adjacent = liquidCellDev(liquid, solid, i - 1, j, k, nx, ny, nz) || liquidCellDev(liquid, solid, i, j, k, nx, ny, nz);
+    else if (axis == 1) adjacent = liquidCellDev(liquid, solid, i, j - 1, k, nx, ny, nz) || liquidCellDev(liquid, solid, i, j, k, nx, ny, nz);
+    else adjacent = liquidCellDev(liquid, solid, i, j, k - 1, nx, ny, nz) || liquidCellDev(liquid, solid, i, j, k, nx, ny, nz);
+    if (!adjacent) return;
+    if (nearAir != nullptr) {    // Params::transferCompensationSurfaceBand: not where the transfer's support is one-sided
+        int ai = i, aj = j, ak = k;
+        if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+        if ((ai >= 0 && aj >= 0 && ak >= 0 && nearAir[idxCell3D(ai, aj, ak, nx, ny)]) ||
+            (i < nx && j < ny && k < nz && nearAir[idxCell3D(i, j, k, nx, ny)])) return;
+    }
+    if (cellOpen != nullptr) {   // Params::transferCompensationCutCells: its share next to a cut cell
+        int ai = i, aj = j, ak = k;
+        if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+        if ((ai >= 0 && aj >= 0 && ak >= 0 && cellOpen[idxCell3D(ai, aj, ak, nx, ny)] < 1.0f) ||
+            (i < nx && j < ny && k < nz && cellOpen[idxCell3D(i, j, k, nx, ny)] < 1.0f)) c *= cutShare;
+    }
+    float* f = (axis == 0) ? fu : (axis == 1) ? fv : fw;
+    const float* t = (axis == 0) ? tu : (axis == 1) ? tv : tw;
+    const float* g = (axis == 0) ? gu : (axis == 1) ? gv : gw;   // the target (null: f itself, one round trip)
+    const float target = (g != nullptr) ? g[local] : f[local];
+    float corr = c * (target - t[local]);
+    if (maxShare > 0.0f) {   // Params::transferCompensationMaxShare: at most this share of the local speed
+        float spd2 = target * target;
+        if (g != nullptr) {   // the other two components of the target at this face (the copy: no race)
+            const int I = i, J = j, K = k;
+            auto vAt = [&](int a, int b, int cc) { a = max(0, min(nx - 1, a)); b = max(0, min(ny, b)); cc = max(0, min(nz - 1, cc)); return gv[idxV3D(a, b, cc, nx, ny)]; };
+            auto uAt = [&](int a, int b, int cc) { a = max(0, min(nx, a)); b = max(0, min(ny - 1, b)); cc = max(0, min(nz - 1, cc)); return gu[idxU3D(a, b, cc, nx, ny)]; };
+            auto wAt = [&](int a, int b, int cc) { a = max(0, min(nx - 1, a)); b = max(0, min(ny - 1, b)); cc = max(0, min(nz, cc)); return gw[idxW3D(a, b, cc, nx, ny)]; };
+            float p, q;
+            if (axis == 0) {
+                p = 0.25f * (vAt(I - 1, J, K) + vAt(I - 1, J + 1, K) + vAt(I, J, K) + vAt(I, J + 1, K));
+                q = 0.25f * (wAt(I - 1, J, K) + wAt(I - 1, J, K + 1) + wAt(I, J, K) + wAt(I, J, K + 1));
+            } else if (axis == 1) {
+                p = 0.25f * (uAt(I, J - 1, K) + uAt(I + 1, J - 1, K) + uAt(I, J, K) + uAt(I + 1, J, K));
+                q = 0.25f * (wAt(I, J - 1, K) + wAt(I, J - 1, K + 1) + wAt(I, J, K) + wAt(I, J, K + 1));
+            } else {
+                p = 0.25f * (uAt(I, J, K - 1) + uAt(I + 1, J, K - 1) + uAt(I, J, K) + uAt(I + 1, J, K));
+                q = 0.25f * (vAt(I, J, K - 1) + vAt(I, J + 1, K - 1) + vAt(I, J, K) + vAt(I, J + 1, K));
+            }
+            spd2 += p * p + q * q;
+        }
+        const float lim = maxShare * (sqrtf(spd2) + 1.0e-3f);
+        corr = fminf(fmaxf(corr, -lim), lim);
+    }
+    f[local] += corr;
+}
+
 }  // namespace
 
 namespace {
@@ -2084,14 +2684,14 @@ __global__ void buildCellTypeAndRhsKernel(const float* u, const float* v, const 
                                           const uint8_t* solid, const uint8_t* liquid,
                                           const float* fu, const float* fv, const float* fw,
                                           uint8_t* type, float* rhs, float* pressure,
-                                          int nx, int ny, int nz, float invDx, float invDt) {
+                                          int nx, int ny, int nz, float invDx, float invDt, const uint8_t* closed) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
 
-    if (solid[idx]) {
+    if (solid[idx] || (closed != nullptr && closed[idx])) {   // closed: an outlet cell shut for this solve (no backflow)
         type[idx] = kTypeSolid;
         rhs[idx] = 0.0f;
         pressure[idx] = 0.0f;
@@ -2329,17 +2929,21 @@ __global__ void emitterSourceKernel(const int* cell, const float* value, int cou
 __global__ void densityTargetKernel(const float2* dens, const uint8_t* type, float* rhs, float* target,
                                     int nx, int ny, int nz, float invTau, float invDt,
                                     float deadBand, float maxErr, const double* meanSum, const int* meanCount,
-                                    bool openTop, float* maxErrOut, const float* cellOpen, const float* openAll) {
+                                    bool openTop, float* maxErrOut, const float* cellOpen, const float* openAll,
+                                    float meanBand, const uint8_t* inflow) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
     if (type[idx] != kTypeFluid) { target[idx] = 0.0f; return; }
     const int cnt = *meanCount;
     const double s = *meanSum;
-    const float meanErr = (cnt > 0 && ::isfinite(s)) ? (float)(s / (double)cnt) : 0.0f;
+    // meanBand >= 0: Params::densityMeanWithOutlet off with an outlet, only the part beyond +-band (MACWater3D::buildDensityTarget)
+    float meanErr = (cnt > 0 && ::isfinite(s)) ? (float)(s / (double)cnt) : 0.0f;
+    if (meanBand >= 0.0f) meanErr = water3d_internal::softThreshold(meanErr, meanBand);
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
-    const bool surface = openTop && (j == ny - 1);   // the open top is air the blur cannot see
+    // the open top is air the blur cannot see; Params::inflowParticlesToFace: the cells just behind an inflow face (kInflowNearBit)
+    const bool surface = (openTop && (j == ny - 1)) || (inflow != nullptr && (inflow[idx] & water3d_internal::kInflowNearBit) != 0);
     float rawErr = 0.0f;
     const float2 d = dens[idx];
     // times the cell's open volume: the divergence is per whole cell (MACWater3D::buildDensityTarget)
@@ -2672,10 +3276,85 @@ __device__ inline void fusedProlongate(const MGLevelDevice& C, const MGLevelDevi
 // whole block otherwise.  The sweep count is capped by the level's width:
 // Gauss-Seidel on a grid a few cells wide converges in a few sweeps, and
 // a sweep more costs about as much as the whole rest of the V-cycle.
-__device__ inline void fusedCoarsestSolve(const MGLevelDevice& L, int coarseSweeps, bool openTop) {
+// The coarsest level's operator rows, formed once per V-cycle: what operatorRowDev finds at a cell (the diagonal as
+// it sums it, and for each of the six neighbours in its order the weight and the index, -1 where it adds nothing to
+// the neighbour sum).  A sweep over the rows does the arithmetic of fusedSmoothColorStride (the same sums in the
+// same order) without the walk over cell types, bounds and face weights, which one warp paid for every cell of
+// every sweep: 12.5 us a sweep on the channel's 16 x 4 x 4 level, 225 us of a V-cycle's 255 (2026-11-28).
+struct FusedRows {
+    float* diag = nullptr;    // [cells]
+    float* w = nullptr;       // [6 * cells]
+    short* n = nullptr;       // [6 * cells]
+    uint8_t* colour = nullptr;   // 0 red, 1 black, 2 not a fluid cell
+};
+
+__device__ inline void fusedBuildRow(const MGLevelDevice& L, int idx, bool openTop, const FusedRows& R) {
+    float* w6 = R.w + 6 * idx;
+    short* n6 = R.n + 6 * idx;
+    for (int q = 0; q < 6; ++q) { w6[q] = 0.0f; n6[q] = -1; }
+    R.diag[idx] = 0.0f;
+    if (L.type[idx] != kTypeFluid) { R.colour[idx] = 2; return; }
+    int i, j, k;
+    decode3(idx, L.nx, L.ny, i, j, k);
+    R.colour[idx] = (uint8_t)((i + j + k) & 1);
+    float diag = 0.0f;
+    auto visit = [&](int q, int ni, int nj, int nk, float wf, bool outsideDirichlet) {
+        if (wf <= 0.0f) return;
+        if (ni < 0 || nj < 0 || nk < 0 || ni >= L.nx || nj >= L.ny || nk >= L.nz) {
+            if (outsideDirichlet) diag += wf;
+            return;
+        }
+        const int nid = idxCell3D(ni, nj, nk, L.nx, L.ny);
+        const uint8_t t = L.type[nid];
+        if (t == kTypeSolid) return;
+        diag += wf;
+        if (t == kTypeFluid) { w6[q] = wf; n6[q] = (short)nid; }
+    };
+    const float wxm = (L.wu != nullptr) ? L.wu[idxU3D(i, j, k, L.nx, L.ny)] : 1.0f;
+    const float wxp = (L.wu != nullptr) ? L.wu[idxU3D(i + 1, j, k, L.nx, L.ny)] : 1.0f;
+    const float wym = (L.wv != nullptr) ? L.wv[idxV3D(i, j, k, L.nx, L.ny)] : 1.0f;
+    const float wyp = (L.wv != nullptr) ? L.wv[idxV3D(i, j + 1, k, L.nx, L.ny)] : 1.0f;
+    const float wzm = (L.ww != nullptr) ? L.ww[idxW3D(i, j, k, L.nx, L.ny)] : 1.0f;
+    const float wzp = (L.ww != nullptr) ? L.ww[idxW3D(i, j, k + 1, L.nx, L.ny)] : 1.0f;
+    visit(0, i - 1, j, k, wxm, false);
+    visit(1, i + 1, j, k, wxp, false);
+    visit(2, i, j - 1, k, wym, false);
+    visit(3, i, j + 1, k, wyp, openTop && (j + 1 >= L.ny));
+    visit(4, i, j, k - 1, wzm, false);
+    visit(5, i, j, k + 1, wzp, false);
+    R.diag[idx] = diag;
+}
+
+__device__ inline void fusedSmoothRowsStride(const MGLevelDevice& L, const FusedRows& R, int color, int start, int stride) {
+    const int count = L.nx * L.ny * L.nz;
+    for (int idx = start; idx < count; idx += stride) {
+        if (R.colour[idx] != color) continue;
+        const float* w6 = R.w + 6 * idx;
+        const short* n6 = R.n + 6 * idx;
+        float sum = 0.0f;
+        for (int q = 0; q < 6; ++q) {
+            const int nid = n6[q];
+            if (nid >= 0) sum += w6[q] * L.x[nid];
+        }
+        const float diag = R.diag[idx];
+        L.x[idx] = (diag <= 1.0e-12f) ? 0.0f : (L.b[idx] / L.invDx2 + sum) / diag;
+    }
+}
+
+__device__ inline void fusedCoarsestSolve(const MGLevelDevice& L, int coarseSweeps, bool openTop, const FusedRows* rows) {
     const int count = L.nx * L.ny * L.nz;
     const int maxDim = max(L.nx, max(L.ny, L.nz));
     const int sweeps = min(coarseSweeps, 2 + maxDim);
+    if (rows != nullptr) {   // one warp over the rows (count <= kFusedRowCells = kFusedWarpSolveMaxCells)
+        if (threadIdx.x < 32) {
+            for (int s = 0; s < sweeps; ++s) {
+                fusedSmoothRowsStride(L, *rows, 0, (int)threadIdx.x, 32); __syncwarp();
+                fusedSmoothRowsStride(L, *rows, 1, (int)threadIdx.x, 32); __syncwarp();
+            }
+        }
+        __syncthreads();
+        return;
+    }
     if (count <= kFusedWarpSolveMaxCells) {
         if (threadIdx.x < 32) {
             for (int s = 0; s < sweeps; ++s) {
@@ -2693,12 +3372,16 @@ __device__ inline void fusedCoarsestSolve(const MGLevelDevice& L, int coarseSwee
 }
 
 __global__ void __launch_bounds__(kFusedThreads)
-mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int coarseSweeps, bool openTop) {
-    // Level table in shared memory; every fused level (without cut-face
-    // weights or ghost fluid) gets its x, b, r and cell types from the
-    // dynamic shared pool for the whole kernel, so sweeps and transfers run
-    // at shared-memory latency.  The global arrays of those levels are
-    // scratch the host never reads.
+mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int coarseSweeps, bool openTop, int rowCells) {
+    // Level table in shared memory; every fused level (without ghost fluid)
+    // gets its x, b, r and cell types from the dynamic shared pool for the
+    // whole kernel, so sweeps and transfers run at shared-memory latency.
+    // The global arrays of those levels are scratch the host never reads.
+    // Cut-face weights (solids from distance fields) stay in global memory:
+    // a copy in the pool changed nothing measurable (255 us a V-cycle either
+    // way in the channel with plates, 2026-11-28); the coarsest level's
+    // sweeps were the cost, and those run over its operator rows (rowCells
+    // > 0: the rows fit the pool on this device, fusedBuildRow).
     extern __shared__ float fusedPool[];
     float* sX = fusedPool;
     float* sB = sX + kFusedSharedPool;
@@ -2712,7 +3395,7 @@ mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int 
             MGLevelDevice L = levels[lev];
             const int count = L.nx * L.ny * L.nz;
             sPoolBase[lev] = -1;
-            if (used + count <= kFusedSharedPool && L.wu == nullptr && L.rho == nullptr) {
+            if (used + count <= kFusedSharedPool && L.rho == nullptr) {
                 sPoolBase[lev] = used;
                 L.x = sX + used;
                 L.b = sB + used;
@@ -2739,6 +3422,22 @@ mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int 
         }
     }
     __syncthreads();
+    // The coarsest level's operator rows (the same decision in every thread: shared data and arguments only).
+    FusedRows rows;
+    bool rowsOn = false;
+    {
+        const MGLevelDevice& L = sLevels[levelCount - 1];
+        const int count = L.nx * L.ny * L.nz;
+        rowsOn = rowCells > 0 && count <= rowCells && count <= kFusedWarpSolveMaxCells && L.rho == nullptr;
+        if (rowsOn) {
+            rows.diag = sR + kFusedSharedPool + kFusedTypeFloats;
+            rows.w = rows.diag + rowCells;
+            rows.n = reinterpret_cast<short*>(rows.w + 6 * rowCells);
+            rows.colour = reinterpret_cast<uint8_t*>(rows.n + 6 * rowCells);
+            for (int idx = threadIdx.x; idx < count; idx += blockDim.x) fusedBuildRow(L, idx, openTop, rows);
+        }
+    }
+    __syncthreads();
 
     for (int lev = first; lev + 1 < levelCount; ++lev) {
         const MGLevelDevice& L = sLevels[lev];
@@ -2750,7 +3449,7 @@ mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int 
         fusedResidual(L, openTop); __syncthreads();
         fusedRestrict(L, C); __syncthreads();
     }
-    fusedCoarsestSolve(sLevels[levelCount - 1], coarseSweeps, openTop);
+    fusedCoarsestSolve(sLevels[levelCount - 1], coarseSweeps, openTop, rowsOn ? &rows : nullptr);
     for (int lev = levelCount - 2; lev >= first; --lev) {
         const MGLevelDevice& L = sLevels[lev];
         const MGLevelDevice& C = sLevels[lev + 1];
@@ -3115,7 +3814,11 @@ __global__ void spawnReseedKernel(DevParticles P, int base, int limit, int* spaw
                                   const float* fu, const float* fv, const float* fw,
                                   uint8_t* relaxMask,
                                   int nx, int ny, int nz, float dx, int ppc, int lowBand, int stepCounter,
-                                  int* outCell, int* outRank, const int* plan) {
+                                  int* outCell, int* outRank, const int* plan,
+                                  const int* cellOffsets, int inkMode, int* inkCounters,
+                                  const float* au, const float* av, const float* aw) {
+    // au.. (Params::reseedAffine; null = off): the field the created particle reads its velocity AND its affine
+    // matrix from, with the transfer's own kernel (off: the trilinear grid velocity and a zero matrix).
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int cellCount = nx * ny * nz;
     if (idx >= cellCount) return;
@@ -3126,6 +3829,25 @@ __global__ void spawnReseedKernel(DevParticles P, int base, int limit, int* spaw
     if (want <= 0) return;
     int i, j, k;
     decode3(idx, nx, ny, i, j, k);
+    // Ink (MACWater3D::inkMoved, plan step 9; inkMode < 0: off, the new
+    // particles hold none).  The donors that give to this cell, in direction
+    // order (the order reseedPlanKernel counted them): a donor drops the last
+    // particles of its run (reseedThinPlanKernel), the one for its bit of
+    // rank r is end - 1 - r.  Dropped particles keep their ink until the next
+    // sort, so it is read here.
+    int donor[6];
+    int donors = 0;
+    if (inkMode >= 0 && plan != nullptr && cellOffsets != nullptr) {
+        for (int d = 0; d < 6 && donors < want; ++d) {
+            const int ni = i + (d == 1) - (d == 0), nj = j + (d == 3) - (d == 2), nk = k + (d == 5) - (d == 4);
+            if (ni < 0 || nj < 0 || nk < 0 || ni >= nx || nj >= ny || nk >= nz) continue;
+            const int nid = idxCell3D(ni, nj, nk, nx, ny);
+            const unsigned int m = (unsigned int)reseedGiveMaskDev(nid, cellCounts, region, nx, ny, nz, lowBand, ppc);
+            const int bit = d ^ 1;
+            if (!((m >> bit) & 1u)) continue;
+            donor[donors++] = cellOffsets[nid] + cellCounts[nid] - 1 - __popc(m & ((1u << bit) - 1u));
+        }
+    }
     int made = 0;
     for (int n = have; n < have + want; ++n) {
         const int slot = atomicAdd(spawnCounter, 1);
@@ -3136,11 +3858,44 @@ __global__ void spawnReseedKernel(DevParticles P, int base, int limit, int* spaw
         p.x = (i + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
         p.y = (j + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
         p.z = (k + 0.1f + 0.8f * rand01FromSeed(seed)) * dx;
+        if (au != nullptr) {
+            const float invD = (dx > 0.0f) ? (4.0f / (dx * dx)) : 0.0f;
+            float dU, dV, dW;
+            gatherComponentDev(p, latticeU(nx, ny, nz), au, au, fu, dx, true, false, invD, p.u, dU, p.c00, p.c01, p.c02);
+            gatherComponentDev(p, latticeV(nx, ny, nz), av, av, fv, dx, true, false, invD, p.v, dV, p.c10, p.c11, p.c12);
+            gatherComponentDev(p, latticeW(nx, ny, nz), aw, aw, fw, dx, true, false, invD, p.w, dW, p.c20, p.c21, p.c22);
+        } else {
         velAtDev(p.x, p.y, p.z, u, v, w, fu, fv, fw, nx, ny, nz, dx, p.u, p.v, p.w);
-        p.age = 0.0f;
         p.c00 = p.c01 = p.c02 = 0.0f;
         p.c10 = p.c11 = p.c12 = 0.0f;
         p.c20 = p.c21 = p.c22 = 0.0f;
+        }
+        p.age = 0.0f;
+        if (made < donors) {
+            const float2 dk = P.ink[donor[made]];   // keep: the deleted particle's ink
+            float a0 = dk.x, a1 = dk.y;
+            if ((inkMode == 1 || inkMode == 3) && have > 0) {
+                // nearest / blend: the nearest particle already in this cell
+                float best = 1.0e30f, b0 = 0.0f, b1 = 0.0f;
+                const int s0 = cellOffsets[idx];
+                for (int q = s0; q < s0 + have; ++q) {
+                    const float4 qp = P.pos[q];
+                    if (!devLive(qp)) continue;
+                    const float ddx = qp.x - p.x, ddy = qp.y - p.y, ddz = qp.z - p.z;
+                    const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                    if (d2 < best) { best = d2; const float2 qk = P.ink[q]; b0 = qk.x; b1 = qk.y; }
+                }
+                if (best < 1.0e30f) {
+                    if (inkMode == 1) { a0 = b0; a1 = b1; } else { a0 = 0.5f * (a0 + b0); a1 = 0.5f * (a1 + b1); }
+                }
+            }
+            if (inkMode == 2) a0 = a1 = 0.0f;
+            p.ink0 = a0; p.ink1 = a1;
+            if (inkCounters != nullptr) {
+                atomicAdd(&inkCounters[0], 1);
+                if (dk.x != 0.0f || dk.y != 0.0f) atomicAdd(&inkCounters[1], 1);
+            }
+        }
         devStoreParticle(P, base + slot, p);
         if (outCell != nullptr) {
             outCell[base + slot] = idx;
@@ -3247,11 +4002,12 @@ __global__ void relaxDisplaceKernel(const float4* pos, const int* cellOffsets, c
 
 __global__ void relaxApplyKernel(float4* pos, const int* cellOffsets,
                                  const int* list, const int* listCount, const float4* scratch,
-                                 int nx, int ny, int nz, float dx, int bt, bool openTop) {
+                                 int nx, int ny, int nz, float dx, int bt, bool openTop, bool outletX,
+                                 const uint8_t* inflow) {
     const int warpsPerGrid = (int)((gridDim.x * blockDim.x) >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int n = *listCount;
-    const float minX = (bt + 0.5f) * dx, maxX = (nx - bt - 0.5f) * dx;
+    const float minX = (bt + 0.5f) * dx, maxX = outletX ? (float)(nx - bt) * dx : (nx - bt - 0.5f) * dx;   // Params::outletPlusX: up to the outlet plane
     const float minY = (bt + 0.5f) * dx, maxY = openTop ? (float)ny * dx : (ny - bt - 0.5f) * dx;
     const float minZ = (bt + 0.5f) * dx, maxZ = (nz - bt - 0.5f) * dx;
     for (int c = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5); c < n; c += warpsPerGrid) {
@@ -3260,13 +4016,21 @@ __global__ void relaxApplyKernel(float4* pos, const int* cellOffsets,
         const int end = cellOffsets[cell + 1];
         int i, j, k;
         decode3(cell, nx, ny, i, j, k);
+        // Params::inflowParticlesToFace: the inflow side's bound is the face (MACWater3D::relaxParticles)
+        float loX = minX, hiX = maxX, loY = minY, hiY = maxY, loZ = minZ, hiZ = maxZ;
+        if (inflow != nullptr) {
+            const unsigned bits = inflow[cell];
+            water3d_internal::inflowAxisBounds(bits, 0, bt, nx, dx, loX, hiX);
+            water3d_internal::inflowAxisBounds(bits, 1, bt, ny, dx, loY, hiY);
+            water3d_internal::inflowAxisBounds(bits, 2, bt, nz, dx, loZ, hiZ);
+        }
         for (int pIdx = begin + lane; pIdx < end; pIdx += 32) {
             float4 p = pos[pIdx];
             if (!devLive(p)) continue;
             const float4 m = scratch[pIdx];
-            p.x = water3d_internal::relaxClampAxis(p.x + m.x, i, dx, minX, maxX);
-            p.y = water3d_internal::relaxClampAxis(p.y + m.y, j, dx, minY, maxY);
-            p.z = water3d_internal::relaxClampAxis(p.z + m.z, k, dx, minZ, maxZ);
+            p.x = water3d_internal::relaxClampAxis(p.x + m.x, i, dx, loX, hiX);
+            p.y = water3d_internal::relaxClampAxis(p.y + m.y, j, dx, loY, hiY);
+            p.z = water3d_internal::relaxClampAxis(p.z + m.z, k, dx, loZ, hiZ);
             pos[pIdx] = p;
         }
     }
@@ -3694,6 +4458,103 @@ void debugPrintMaxSpeed(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     }
 }
 
+// ---- W3D_PROBE=V (2026-11-30, the step-60 blow-up; off unless the variable is set): a per-step probe.  The fastest
+// face after each stage of the step is recorded; when a liquid particle is faster than V m/s after the move, the records,
+// the particle and the 3 x 3 x 3 cells around it are printed (at most W3D_PROBE_MAX times, default 8).
+__global__ void argMaxParticleSpeedKernel(const float4* pos, const float4* vel, int count, unsigned long long* out) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const float4 p = pos[idx];
+    if (!devLive(p) || devAir(p)) return;
+    const float4 v = vel[idx];
+    const float s = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (!::isfinite(s)) return;
+    atomicMax(out, ((unsigned long long)__float_as_uint(s) << 32) | (unsigned int)idx);
+}
+
+struct ProbeRecord { const char* stage; int axis; float value; int i, j, k; };
+struct ProbeState { bool init = false, on = false; float threshold = 0.0f; int printed = 0, maxPrints = 8; std::vector<ProbeRecord> recs; };
+ProbeState g_probe;
+
+bool probeOn() {
+    if (!g_probe.init) {
+        g_probe.init = true;
+        if (const char* e = std::getenv("W3D_PROBE")) { g_probe.on = true; g_probe.threshold = (float)std::atof(e); }
+        if (const char* m = std::getenv("W3D_PROBE_MAX")) g_probe.maxPrints = std::atoi(m);
+    }
+    return g_probe.on;
+}
+
+void probeStage(MACWater3DCudaBackend* b, const char* name, const float* u, const float* v, const float* w) {
+    if (!probeOn() || g_probe.printed >= g_probe.maxPrints) return;
+    unsigned long long* d_packed = reinterpret_cast<unsigned long long*>(b->d_scalars);
+    const float* f[3] = {u, v, w};
+    const int cnt[3] = {b->uCount, b->vCount, b->wCount};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (f[axis] == nullptr) continue;
+        if (cudaMemset(d_packed, 0, sizeof(unsigned long long)) != cudaSuccess) return;
+        argMaxAbsKernel<<<gridFor(cnt[axis]), kThreads>>>(f[axis], cnt[axis], d_packed);
+        unsigned long long packed = 0;
+        if (cudaMemcpy(&packed, d_packed, sizeof(packed), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        const unsigned int bits = (unsigned int)(packed >> 32);
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(float));
+        const int idx = (int)(packed & 0xffffffffu);
+        const int sx = (axis == 0) ? b->nx + 1 : b->nx, sy = (axis == 1) ? b->ny + 1 : b->ny;
+        g_probe.recs.push_back(ProbeRecord{name, axis, value, idx % sx, (idx / sx) % sy, idx / (sx * sy)});
+    }
+}
+
+void probeParticles(MACWater3DCudaBackend* b, const MACWater3D& sim) {
+    if (!probeOn()) return;
+    if (g_probe.printed >= g_probe.maxPrints || b->particleCount <= 0) { g_probe.recs.clear(); return; }
+    unsigned long long* d_packed = reinterpret_cast<unsigned long long*>(b->d_scalars);
+    if (cudaMemset(d_packed, 0, sizeof(unsigned long long)) != cudaSuccess) return;
+    argMaxParticleSpeedKernel<<<gridFor(b->particleCount), kThreads>>>(b->d_particles.pos, b->d_particles.vel, b->particleCount, d_packed);
+    unsigned long long packed = 0;
+    if (cudaMemcpy(&packed, d_packed, sizeof(packed), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    const unsigned int bits = (unsigned int)(packed >> 32);
+    float speed = 0.0f;
+    std::memcpy(&speed, &bits, sizeof(float));
+    const int pidx = (int)(packed & 0xffffffffu);
+    if (!(speed > g_probe.threshold)) { g_probe.recs.clear(); return; }
+    ++g_probe.printed;
+    float4 p, v;
+    cudaMemcpy(&p, b->d_particles.pos + pidx, sizeof(float4), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&v, b->d_particles.vel + pidx, sizeof(float4), cudaMemcpyDeviceToHost);
+    const float dx = b->dx;
+    const int ci = (int)std::floor(p.x / dx), cj = (int)std::floor(p.y / dx), ck = (int)std::floor(p.z / dx);
+    std::fprintf(stderr, "[probe] step %d t=%.5f dt=%.6f particle %d speed %.3f m/s at (%.3f, %.3f, %.3f) mm cell (%d,%d,%d) vel (%.3f, %.3f, %.3f)\n",
+                 sim.stepCounter, sim.simulatedTime(), b->dt, pidx, speed, 1000.0f * p.x, 1000.0f * p.y, 1000.0f * p.z, ci, cj, ck, v.x, v.y, v.z);
+    static const char* axes = "uvw";
+    for (const ProbeRecord& r : g_probe.recs)
+        std::fprintf(stderr, "[probe]   %-11s max|%c| %8.3f at face (%d,%d,%d)\n", r.stage, axes[r.axis], r.value, r.i, r.j, r.k);
+    g_probe.recs.clear();
+    const int n = b->cellCount;
+    std::vector<uint8_t> solid(n), liquid(n), type0(n);
+    std::vector<float> rho(n, -1.0f), pres(n), open(n, 1.0f);
+    std::vector<int> counts(n);
+    cudaMemcpy(solid.data(), b->d_solid, n, cudaMemcpyDeviceToHost);
+    cudaMemcpy(liquid.data(), b->d_liquid, n, cudaMemcpyDeviceToHost);
+    cudaMemcpy(type0.data(), b->d_type0, n, cudaMemcpyDeviceToHost);
+    if (b->d_rho != nullptr) cudaMemcpy(rho.data(), b->d_rho, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(pres.data(), b->d_pressure, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(counts.data(), b->d_cellCounts, (std::size_t)n * sizeof(int), cudaMemcpyDeviceToHost);
+    if (b->sdf && b->d_cellOpen != nullptr) cudaMemcpy(open.data(), b->d_cellOpen, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int dk = -1; dk <= 1; ++dk)
+        for (int dj = 1; dj >= -1; --dj) {
+            std::fprintf(stderr, "[probe]   k%+d j%+d:", dk, dj);
+            for (int di = -1; di <= 1; ++di) {
+                const int i = ci + di, j = cj + dj, k = ck + dk;
+                if (i < 0 || j < 0 || k < 0 || i >= b->nx || j >= b->ny || k >= b->nz) { std::fprintf(stderr, " [out]"); continue; }
+                const int id = idxCell3D(i, j, k, b->nx, b->ny);
+                std::fprintf(stderr, " [%c%c t%d n%d rho%.2f p%.1f o%.2f]", solid[id] ? 'S' : '-', liquid[id] ? 'L' : 'a', (int)type0[id], counts[id],
+                             rho[id], pres[id], open[id]);
+            }
+            std::fprintf(stderr, "\n");
+        }
+}
+
 bool exclusiveScanCounts(MACWater3DCudaBackend* b, int n) {
     std::size_t bytes = 0;
     W3D_CUDA_TRY(b, cub::DeviceScan::ExclusiveSum(nullptr, bytes, b->d_cellCounts, b->d_cellOffsets, n));
@@ -3747,12 +4608,13 @@ std::size_t estimateParticleBytes(std::size_t capacity) {
 }
 
 void freeParticleArrays(DevParticles& P) {
-    freeArray(P.pos); freeArray(P.vel); freeArray(P.cA); freeArray(P.cB); freeArray(P.cC);
+    freeArray(P.pos); freeArray(P.vel); freeArray(P.cA); freeArray(P.cB); freeArray(P.cC); freeArray(P.ink);
 }
 
 bool allocParticleArrays(DevParticles& P, std::size_t count, const char* what) {
     if (allocArray(P.pos, count, what) && allocArray(P.vel, count, what) &&
-        allocArray(P.cA, count, what) && allocArray(P.cB, count, what) && allocArray(P.cC, count, what)) {
+        allocArray(P.cA, count, what) && allocArray(P.cB, count, what) && allocArray(P.cC, count, what) &&
+        allocArray(P.ink, count, what)) {
         return true;
     }
     freeParticleArrays(P);
@@ -3763,12 +4625,13 @@ bool allocParticleArrays(DevParticles& P, std::size_t count, const char* what) {
 bool copyParticleArrays(MACWater3DCudaBackend* b, const DevParticles& src, const DevParticles& dst, int count) {
     if (count <= 0) return true;
     const std::size_t n = (std::size_t)count;
-    const cudaError_t errs[5] = {
+    const cudaError_t errs[6] = {
         cudaMemcpy(dst.pos, src.pos, n * sizeof(float4), cudaMemcpyDeviceToDevice),
         cudaMemcpy(dst.vel, src.vel, n * sizeof(float4), cudaMemcpyDeviceToDevice),
         cudaMemcpy(dst.cA, src.cA, n * sizeof(float4), cudaMemcpyDeviceToDevice),
         cudaMemcpy(dst.cB, src.cB, n * sizeof(float4), cudaMemcpyDeviceToDevice),
-        cudaMemcpy(dst.cC, src.cC, n * sizeof(float), cudaMemcpyDeviceToDevice)};
+        cudaMemcpy(dst.cC, src.cC, n * sizeof(float), cudaMemcpyDeviceToDevice),
+        cudaMemcpy(dst.ink, src.ink, n * sizeof(float2), cudaMemcpyDeviceToDevice)};
     for (cudaError_t e : errs) {
         if (cudaFail(b, e, "particle copy")) return false;
     }
@@ -3776,6 +4639,7 @@ bool copyParticleArrays(MACWater3DCudaBackend* b, const DevParticles& src, const
 }
 
 void destroyBackendArrays(MACWater3DCudaBackend* b) {
+    freeDyeDevice(b);
     destroyLevels(b);
     unregisterGLTextures(b);
     freeTwoPhaseArrays(b);
@@ -3790,21 +4654,39 @@ void destroyBackendArrays(MACWater3DCudaBackend* b) {
     freeArray(b->d_viscU); freeArray(b->d_viscV); freeArray(b->d_viscW);
     freeArray(b->d_faceOpenU); freeArray(b->d_faceOpenV); freeArray(b->d_faceOpenW);
     b->hasFaceWeights = false;
+    freeFriction(b);
+    for (int a = 0; a < 3; ++a) { freeArray(b->d_viscRefA[a]); freeArray(b->d_viscRefB[a]); }
+    freeArray(b->d_viscCheck);
     freeArray(b->d_solidPhi); freeArray(b->d_cellOpen); freeArray(b->d_openBlur); freeArray(b->d_openDens);
     b->sdf = false;
     freeArray(b->d_pressure); freeArray(b->d_rhs); freeArray(b->d_water);
     freeArray(b->d_sparseOut); freeArray(b->d_sparseCount); b->sparseCap = 0;
+    freeArray(b->d_inkOut); freeArray(b->d_inkCount); b->inkCap = 0;
     freeArray(b->d_divergence); freeArray(b->d_speed); freeArray(b->d_mass); freeArray(b->d_blurTmp);
     freeArray(b->d_densA); freeArray(b->d_densB); freeArray(b->d_densityTarget); freeArray(b->d_rho);
     b->massValid = false;
     b->waterBlurPending = false;
     freeArray(b->d_cgR); freeArray(b->d_cgZ); freeArray(b->d_cgD); freeArray(b->d_cgQ); freeArray(b->d_mgR0);
-    freeArray(b->d_liquid); freeArray(b->d_liquidTmp); freeArray(b->d_solid); freeArray(b->d_solidUser);
+    freeArray(b->d_liquid); freeArray(b->d_liquidTmp); freeArray(b->d_solid); freeArray(b->d_solidUser); freeArray(b->d_outletClosed);
+    for (int a = 0; a < 3; ++a) freeArray(b->d_projField[a]);
+    freeArray(b->d_projType); freeArray(b->d_projTarget);
+    for (int a = 0; a < 3; ++a) { freeArray(b->d_gravField[a]); freeArray(b->d_gravMove[a]); }
+    freeArray(b->d_phiGrav); freeArray(b->d_gravPreDiv);
+    freeArray(b->d_nearAir); freeArray(b->d_nearAirTmp); freeArray(b->d_nearSolid);
+    freeArray(b->d_filmDepth); freeArray(b->d_solveLiquid);
+    b->projFieldValid = false;
+    freeArray(b->d_outletU); freeArray(b->d_outletV); freeArray(b->d_outletW);
+    freeArray(b->d_refU); freeArray(b->d_refV); freeArray(b->d_refW);
+    freeArray(b->d_incU); freeArray(b->d_incV); freeArray(b->d_incW);
+    freeArray(b->d_sgsNu); freeArray(b->d_sgsDU); freeArray(b->d_sgsDV); freeArray(b->d_sgsDW); b->sgsCells = 0;
+    freeArray(b->d_corrU); freeArray(b->d_corrV); freeArray(b->d_corrW); freeArray(b->d_psi);
+    b->incDt = 0.0f;
     freeArray(b->d_region); freeArray(b->d_relaxMask); freeArray(b->d_type0);
     freeArray(b->d_faceHeld); freeArray(b->d_relaxMaskDilated); freeArray(b->d_relaxCells);
     freeArray(b->d_pcg); freeArray(b->d_stats); freeArray(b->d_levelPack); freeArray(b->d_fluidList);
     freeArray(b->d_emFace); freeArray(b->d_emFaceVal); freeArray(b->d_emSrc); freeArray(b->d_emSrcVal);
     freeArray(b->d_emVisc); freeArray(b->d_emViscVal);
+    freeArray(b->d_inflow); b->inflowAny = false; b->inflowVersion = 0xFFFFFFFFu;
     b->emFaceCount = b->emFaceCap = b->emSrcCount = b->emSrcCap = b->emViscCount = b->emViscCap = 0;
     b->emVersion = 0xFFFFFFFFu;
     b->fluidRedCount = 0;
@@ -3967,14 +4849,33 @@ bool buildLevels(MACWater3DCudaBackend* b) {
     // First level small enough for the fused single-block V-cycle (every
     // level below it is smaller still).
     b->fusedFirstLevel = -1;
-    const cudaError_t attrErr = cudaFuncSetAttribute(mgFusedVCycleKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                     (int)kFusedDynamicSharedBytes);
-    if (attrErr != cudaSuccess) {
-        (void)cudaGetLastError();   // no fused coarse solve on this device: launched levels instead
-    } else {
-        for (std::size_t lev = 0; lev < b->levels.size(); ++lev) {
-            const MGLevelDevice& L = b->levels[lev];
-            if (L.nx * L.ny * L.nz <= kFusedMaxCells) { b->fusedFirstLevel = (int)lev; break; }
+    b->fusedRowCells = 0;
+    int firstFused = -1;
+    for (std::size_t lev = 0; lev < b->levels.size(); ++lev) {
+        const MGLevelDevice& L = b->levels[lev];
+        if (L.nx * L.ny * L.nz <= kFusedMaxCells) { firstFused = (int)lev; break; }
+    }
+    if (firstFused >= 0) {
+        // The coarsest level's operator rows go into the pool where the device grants a block the room.
+        int device = 0, optin = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            optin = 0;
+        }
+        int rowCells = ((long long)optin >= (long long)(kFusedDynamicSharedBytes + kFusedRowBytes) + kFusedStaticSharedSlack) ? kFusedRowCells : 0;
+        cudaError_t attrErr = cudaFuncSetAttribute(mgFusedVCycleKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   (int)(kFusedDynamicSharedBytes + (rowCells > 0 ? kFusedRowBytes : 0)));
+        if (attrErr != cudaSuccess && rowCells > 0) {
+            (void)cudaGetLastError();   // without the rows
+            rowCells = 0;
+            attrErr = cudaFuncSetAttribute(mgFusedVCycleKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kFusedDynamicSharedBytes);
+        }
+        if (attrErr != cudaSuccess) {
+            (void)cudaGetLastError();   // no fused coarse solve on this device: launched levels instead
+        } else {
+            b->fusedFirstLevel = firstFused;
+            b->fusedRowCells = rowCells;
         }
     }
     b->levelPackValid = false;
@@ -4087,7 +4988,9 @@ bool uploadSdfFields(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     b->sdfPush = !sim.solidTest.noPush;
     b->sdfPath = !sim.solidTest.noPath;
     b->sdfConstrain = !sim.solidTest.noConstraint;
+    b->frictionFreeMirror = sim.solidTest.frictionFreeMirror;
     b->liquidExtend = !sim.solidTest.noLiquidExtend;
+    b->outletBackflow = sim.solidTest.outletBackflow;
     b->bumpSolidGuard = !sim.solidTest.bumpThroughWalls;
     b->plainDivergenceField = sim.solidTest.plainDivergenceField;
     if (!want) {
@@ -4111,6 +5014,7 @@ bool uploadFaceWeights(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     if (!wantWeights) {
         freeArray(b->d_solidPhi); freeArray(b->d_cellOpen); freeArray(b->d_openBlur); freeArray(b->d_openDens);
         b->sdf = false;
+        freeFriction(b);
         if (b->hasFaceWeights) {
             freeArray(b->d_faceOpenU); freeArray(b->d_faceOpenV); freeArray(b->d_faceOpenW);
             b->hasFaceWeights = false;
@@ -4140,7 +5044,8 @@ bool uploadFaceWeights(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     if (!uploadMapped(sim.faceOpenU(), b->d_faceOpenU, b->uCount)) return false;
     if (!uploadMapped(sim.faceOpenV(), b->d_faceOpenV, b->vCount)) return false;
     if (!uploadMapped(sim.faceOpenW(), b->d_faceOpenW, b->wCount)) return false;
-    return uploadSdfFields(b, sim);
+    if (!uploadSdfFields(b, sim)) return false;
+    return uploadFriction(b, sim);   // plan step 11
 }
 
 // Host records -> the device arrays, into the slots [base, base + count).
@@ -4149,8 +5054,10 @@ bool uploadParticleRange(MACWater3DCudaBackend* b, int base, const MACWater3D::P
     const std::size_t n = (std::size_t)count;
     std::vector<float4> pos(n), vel(n), cA(n), cB(n);
     std::vector<float> cC(n);
+    std::vector<float2> ink(n);
     for (std::size_t i = 0; i < n; ++i) {
         const MACWater3D::Particle& p = src[i];
+        ink[i] = make_float2(p.ink0, p.ink1);
         pos[i] = make_float4(p.x, p.y, p.z, devPhaseTag(p));
         vel[i] = make_float4(p.u, p.v, p.w, p.age);
         cA[i] = make_float4(p.c00, p.c01, p.c02, p.c10);
@@ -4162,6 +5069,7 @@ bool uploadParticleRange(MACWater3DCudaBackend* b, int base, const MACWater3D::P
     W3D_CUDA_TRY(b, cudaMemcpy(b->d_particles.cA + base, cA.data(), n * sizeof(float4), cudaMemcpyHostToDevice));
     W3D_CUDA_TRY(b, cudaMemcpy(b->d_particles.cB + base, cB.data(), n * sizeof(float4), cudaMemcpyHostToDevice));
     W3D_CUDA_TRY(b, cudaMemcpy(b->d_particles.cC + base, cC.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    W3D_CUDA_TRY(b, cudaMemcpy(b->d_particles.ink + base, ink.data(), n * sizeof(float2), cudaMemcpyHostToDevice));
     return true;
 }
 
@@ -4212,6 +5120,17 @@ bool downloadDeviceStateToHost(MACWater3DCudaBackend* b, MACWater3D& sim) {
     W3D_CUDA_TRY(b, cudaMemcpy(sim.speed.data(), b->d_speed, (std::size_t)b->cellCount * sizeof(float), cudaMemcpyDeviceToHost));
     W3D_CUDA_TRY(b, cudaMemcpy(sim.liquid.data(), b->d_liquid, (std::size_t)b->cellCount * sizeof(uint8_t), cudaMemcpyDeviceToHost));
     W3D_CUDA_TRY(b, cudaMemcpy(sim.solid.data(), b->d_solid, (std::size_t)b->cellCount * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    if (sim.keepProjectedField && b->projFieldValid) {   // plan step 15
+        sim.projectedU.resize((std::size_t)b->uCount); sim.projectedV.resize((std::size_t)b->vCount); sim.projectedW.resize((std::size_t)b->wCount);
+        W3D_CUDA_TRY(b, cudaMemcpy(sim.projectedU.data(), b->d_projField[0], (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToHost));
+        W3D_CUDA_TRY(b, cudaMemcpy(sim.projectedV.data(), b->d_projField[1], (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToHost));
+        W3D_CUDA_TRY(b, cudaMemcpy(sim.projectedW.data(), b->d_projField[2], (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToHost));
+        if (b->d_projType != nullptr) {   // 2026-11-30: the projection's cell types and target
+            sim.projectedCellType.resize((std::size_t)b->cellCount); sim.projectedDivTarget.resize((std::size_t)b->cellCount);
+            W3D_CUDA_TRY(b, cudaMemcpy(sim.projectedCellType.data(), b->d_projType, (std::size_t)b->cellCount * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+            W3D_CUDA_TRY(b, cudaMemcpy(sim.projectedDivTarget.data(), b->d_projTarget, (std::size_t)b->cellCount * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+    }
     if (!downloadTwoPhaseHostFields(b, sim)) return false;
     return downloadParticlesToHost(b, sim);
 }
@@ -4250,6 +5169,8 @@ bool downloadParticlesToHost(MACWater3DCudaBackend* b, MACWater3D& sim) {
         W3D_CUDA_TRY(b, cudaMemcpy(cA.data(), b->d_particles.cA, n * sizeof(float4), cudaMemcpyDeviceToHost));
         W3D_CUDA_TRY(b, cudaMemcpy(cB.data(), b->d_particles.cB, n * sizeof(float4), cudaMemcpyDeviceToHost));
         W3D_CUDA_TRY(b, cudaMemcpy(cC.data(), b->d_particles.cC, n * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float2> ink(n);
+        W3D_CUDA_TRY(b, cudaMemcpy(ink.data(), b->d_particles.ink, n * sizeof(float2), cudaMemcpyDeviceToHost));
         sim.particles.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             if (pos[i].w < 0.0f) continue;
@@ -4260,6 +5181,7 @@ bool downloadParticlesToHost(MACWater3DCudaBackend* b, MACWater3D& sim) {
             p.c00 = cA[i].x; p.c01 = cA[i].y; p.c02 = cA[i].z; p.c10 = cA[i].w;
             p.c11 = cB[i].x; p.c12 = cB[i].y; p.c20 = cB[i].z; p.c21 = cB[i].w;
             p.c22 = cC[i];
+            p.ink0 = ink[i].x; p.ink1 = ink[i].y;
             p.phase = (pos[i].w > 0.5f) ? MACWater3D::kPhaseAir : MACWater3D::kPhaseLiquid;
             sim.particles.push_back(p);
         }
@@ -4293,15 +5215,125 @@ void launchBuildFaceHeld(MACWater3DCudaBackend* b) {
 // Inflow faces of the emitters on any MAC field triple (after the zeroing).
 // SDF solids: closed faces get the tangential part of the extrapolated
 // velocity (copies in the Tmp fields, free after the extrapolation).
+// The viscosity kernel's wall extras for one lattice (plan step 11): the friction links (none yet) and the
+// slot test's switch.
+ViscWallDev viscWallFor(MACWater3DCudaBackend* b, const MACWater3D& sim, int axis) {
+    ViscWallDev vw;
+    vw.slipBoxOnly = sim.solidTest.slipBoxWallsOnly;
+    if (b->friction && !b->params.twoPhase && b->d_fricMask[axis] != nullptr) {
+        vw.fricMask = b->d_fricMask[axis];
+        vw.fricDiag = b->d_fricDiag[axis];
+        vw.fricRhs = b->d_fricRhs[axis];
+        vw.insideToWall = sim.solidTest.frictionInsideToWall;
+    }
+    return vw;
+}
+
+void freeFriction(MACWater3DCudaBackend* b) {
+    for (int a = 0; a < 3; ++a) {
+        freeArray(b->d_fricMask[a]); freeArray(b->d_fricDiag[a]); freeArray(b->d_fricRhs[a]);
+        freeArray(b->d_fricGhost[a]); freeArray(b->d_fricNbStart[a]); freeArray(b->d_fricNb[a]); freeArray(b->d_fricNbPhiSum[a]);
+        freeArray(b->d_fricGhostPhi[a]); freeArray(b->d_fricS[a]); freeArray(b->d_fricCap[a]); freeArray(b->d_fricProj[a]);
+        b->fricLayerStart[a].clear();
+    }
+    b->friction = false;
+}
+
+// Wall friction (plan step 11): the host's links and ghost layers (MACWater3D::FrictionLattice) to the device.
+bool uploadFriction(MACWater3DCudaBackend* b, const MACWater3D& sim) {
+    b->frictionVersionUploaded = sim.frictionLinksVersion();
+    bool any = false;
+    for (int a = 0; a < 3; ++a) any = any || !sim.frictionLattice(a).mask.empty();
+    if (!any) { freeFriction(b); return true; }
+    const int counts[3] = {b->uCount, b->vCount, b->wCount};
+    for (int a = 0; a < 3; ++a) {
+        const MACWater3D::FrictionLattice& L = sim.frictionLattice(a);
+        if ((int)L.mask.size() != counts[a]) { freeFriction(b); return false; }
+        const std::size_t g = L.ghost.size();
+        std::vector<float> gphi(g);
+        for (std::size_t q = 0; q < g; ++q) gphi[q] = L.phi[(std::size_t)L.ghost[q]];
+        if (!allocArray(b->d_fricMask[a], (std::size_t)counts[a], "friction mask") ||
+            !allocArray(b->d_fricDiag[a], (std::size_t)counts[a], "friction diagonal") ||
+            !allocArray(b->d_fricRhs[a], (std::size_t)counts[a], "friction wall terms") ||
+            !allocArray(b->d_fricGhost[a], g, "friction ghosts") || !allocArray(b->d_fricNbStart[a], L.nbStart.size(), "friction ghost lists") ||
+            !allocArray(b->d_fricNb[a], L.nb.size(), "friction ghost neighbours") || !allocArray(b->d_fricNbPhiSum[a], g, "friction ghost phi sums") ||
+            !allocArray(b->d_fricGhostPhi[a], g, "friction ghost phi") || !allocArray(b->d_fricS[a], g, "friction ghost shear") ||
+            !allocArray(b->d_fricCap[a], g, "friction ghost caps") ||
+            !allocArray(b->d_fricProj[a], (std::size_t)counts[a], "friction projected copy")) { freeFriction(b); return false; }
+        W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricMask[a], L.mask.data(), L.mask.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricDiag[a], L.diag.data(), L.diag.size() * sizeof(float), cudaMemcpyHostToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricRhs[a], L.rhs.data(), L.rhs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        if (g > 0) {
+            W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricGhost[a], L.ghost.data(), g * sizeof(int), cudaMemcpyHostToDevice));
+            W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricNbPhiSum[a], L.nbPhiSum.data(), g * sizeof(float), cudaMemcpyHostToDevice));
+            W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricGhostPhi[a], gphi.data(), g * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        if (!L.nbStart.empty()) W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricNbStart[a], L.nbStart.data(), L.nbStart.size() * sizeof(int), cudaMemcpyHostToDevice));
+        if (!L.nb.empty()) W3D_CUDA_TRY(b, cudaMemcpy(b->d_fricNb[a], L.nb.data(), L.nb.size() * sizeof(int), cudaMemcpyHostToDevice));
+        b->fricLayerStart[a] = L.layerStart;
+    }
+    b->friction = true;
+    b->fricMirrorOpen = !sim.solidTest.frictionMirrorClosedOnly;
+    return true;
+}
+
+// Wall friction (plan step 11): the ghost faces of every lattice get the velocity mirrored through the surface, in
+// the copies the constraint reads (MACWater3D::mirrorFrictionGhosts).
+void launchFrictionMirror(MACWater3DCudaBackend* b) {
+    float* f[3] = {b->d_uTmp, b->d_vTmp, b->d_wTmp};
+    for (int a = 0; a < 3; ++a) {
+        const std::vector<int>& ls = b->fricLayerStart[a];
+        if (ls.size() < 2 || b->d_fricGhost[a] == nullptr) continue;
+        const int layers = (int)ls.size() - 1;
+        for (int lay = 0; lay < layers; ++lay) {
+            const int n = ls[(std::size_t)lay + 1] - ls[(std::size_t)lay];
+            if (n <= 0) continue;
+            frictionGhostLayerKernel<<<gridFor(n), kThreads>>>(f[a], ls[(std::size_t)lay], ls[(std::size_t)lay + 1], lay == 0, b->d_fricNbStart[a],
+                                                                 b->d_fricNb[a], b->d_fricNbPhiSum[a], b->d_fricS[a], b->d_fricCap[a]);
+        }
+        const int total = ls.back();
+        frictionGhostWriteKernel<<<gridFor(total), kThreads>>>(f[a], total, b->d_fricGhost[a], b->d_fricGhostPhi[a], b->d_fricS[a], b->d_fricCap[a]);
+    }
+}
+
 bool launchConstrainSolidFaces(MACWater3DCudaBackend* b, float* u, float* v, float* w) {
     if (!b->sdf) return true;
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_uTmp, u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_vTmp, v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_wTmp, w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+    const bool mirror = b->friction && !b->params.twoPhase && b->sdfConstrain && !b->frictionFreeMirror;
+    if (mirror && b->fricMirrorOpen) {   // the projected field, for the normal part of the open faces in the solid
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_fricProj[0], u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_fricProj[1], v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_fricProj[2], w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+    }
+    if (mirror) launchFrictionMirror(b);
     constrainSolidFacesKernel<<<gridFor(faceTotal(b)), kThreads>>>(
         u, v, w, b->d_uTmp, b->d_vTmp, b->d_wTmp, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, b->d_faceHeld,
         b->d_solidPhi, b->nx, b->ny, b->nz, b->dx, !b->sdfConstrain);
+    if (mirror && b->fricMirrorOpen) {
+        float* fld[3] = {u, v, w};
+        const float* wg[3] = {b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW};
+        for (int a = 0; a < 3; ++a) {
+            const int total = b->fricLayerStart[a].empty() ? 0 : b->fricLayerStart[a].back();
+            if (total <= 0) continue;
+            frictionOpenGhostKernel<<<gridFor(total), kThreads>>>(fld[a], a, total, b->d_fricGhost[a], wg[a], b->d_uTmp, b->d_vTmp, b->d_wTmp,
+                                                                  b->d_fricProj[0], b->d_fricProj[1], b->d_fricProj[2], b->d_solidPhi, b->nx, b->ny, b->nz, b->dx);
+        }
+    }
     return true;
+}
+
+// Params::outletPlusX (single phase only).
+bool outletOn(const MACWater3DCudaBackend* b) { return b->params.outletPlusX && !b->params.twoPhase; }
+// Params::inflowParticlesToFace: the side bits for the bounds, null when there is no inflow face on the border.
+const uint8_t* inflowFor(const MACWater3DCudaBackend* b) { return b->inflowAny ? b->d_inflow : nullptr; }
+int borderThicknessFor(const MACWater3DCudaBackend* b);
+
+// Params::outletPlusX: the outlet cells are air after any extension or dilation of the mask.
+void launchOutletAir(MACWater3DCudaBackend* b) {
+    if (!outletOn(b)) return;
+    outletAirKernel<<<gridFor(b->cellCount), kThreads>>>(b->d_liquid, b->nx, b->ny, b->nz, borderThicknessFor(b));
 }
 
 // SDF solids: the liquid mask extended into mostly covered cut cells.
@@ -4309,6 +5341,11 @@ void launchExtendLiquidCut(MACWater3DCudaBackend* b, const int* airCount = nullp
     // SDF solids: empty cut cells; single phase: empty cells enclosed by liquid
     const bool fillWhole = !b->params.twoPhase;
     if ((!b->sdf && !fillWhole) || !b->liquidExtend) return;
+    if (fillWhole && b->params.liquidFillsBox && airCount == nullptr) {
+        // Params::liquidFillsBox (single phase): no air in the box, every open cell is liquid
+        openCellsLiquidKernel<<<gridFor(b->cellCount), kThreads>>>(b->d_solid, b->d_liquid, b->cellCount);
+        return;
+    }
     const int passes = b->sdf ? 3 : 1;   // water3d_solid::kLiquidExtendPasses
     const float sliverBelow = b->sdf ? 1.0f / (float)std::max(1, b->params.particlesPerCell) : 0.0f;
     // the mask from the particles alone, for the retract passes (d_region is free here: the reseeding fills and uses it in one go)
@@ -4358,6 +5395,16 @@ void launchApplyBoundary(MACWater3DCudaBackend* b) {
 
 // The emitters' boundary lists of this step (MACWater3D::emitterBoundary),
 // uploaded when they changed.
+// Params::wallGhostMirror (2026-11-30, plan step 45): the ghost faces behind the box walls of one field.
+void launchMirrorWallGhosts(MACWater3DCudaBackend* b, float* u, float* v, float* w) {
+    const int bt = borderThicknessFor(b);
+    const bool outX = outletOn(b);
+    const bool fs = b->params.freeSlipWalls;
+    mirrorWallGhostsKernel<<<gridFor(b->uCount), kThreads>>>(u, 0, b->nx, b->ny, b->nz, bt, b->openTop, outX, fs);
+    mirrorWallGhostsKernel<<<gridFor(b->vCount), kThreads>>>(v, 1, b->nx, b->ny, b->nz, bt, b->openTop, outX, fs);
+    mirrorWallGhostsKernel<<<gridFor(b->wCount), kThreads>>>(w, 2, b->nx, b->ny, b->nz, bt, b->openTop, outX, fs);
+}
+
 bool syncEmitterBoundary(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     const MACWater3D::EmitterBoundary& bc = sim.emitterBoundary();
     if (bc.version == b->emVersion) return true;
@@ -4393,6 +5440,21 @@ bool syncEmitterBoundary(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     return true;
 }
 
+// Params::inflowParticlesToFace: the inflow side bits (MACWater3D::inflowSides),
+// uploaded when they changed (once per change of the inflow face set).
+bool syncInflowSides(MACWater3DCudaBackend* b, const MACWater3D& sim) {
+    if (sim.inflowSidesVersion() == b->inflowVersion) return true;
+    const std::vector<uint8_t>& m = sim.inflowSides();
+    b->inflowAny = false;
+    if (!m.empty() && (int)m.size() == b->cellCount) {
+        if (b->d_inflow == nullptr && !allocArray(b->d_inflow, (std::size_t)b->cellCount, "inflow sides")) return false;
+        W3D_CUDA_TRY(b, cudaMemcpy(b->d_inflow, m.data(), m.size(), cudaMemcpyHostToDevice));
+        b->inflowAny = true;
+    }
+    b->inflowVersion = sim.inflowSidesVersion();
+    return true;
+}
+
 // The viscosity's Dirichlet values of the faces downstream of inflow faces,
 // into the right-hand side (d_uDelta etc. hold it during the sweeps).
 void launchEmitterViscosityRhs(MACWater3DCudaBackend* b, float alpha) {
@@ -4408,7 +5470,7 @@ int borderThicknessFor(const MACWater3DCudaBackend* b) {
 
 void launchRebuildSolids(MACWater3DCudaBackend* b) {
     rebuildSolidsKernel<<<gridFor(b->cellCount), kThreads>>>(
-        b->d_solidUser, b->d_solid, b->nx, b->ny, b->nz, borderThicknessFor(b), b->openTop);
+        b->d_solidUser, b->d_solid, b->nx, b->ny, b->nz, borderThicknessFor(b), b->openTop, outletOn(b));
 }
 
 // Counting sort of the live particles by cell and phase.  Afterwards
@@ -4467,6 +5529,7 @@ bool binParticlesCounted(MACWater3DCudaBackend* b, int oldCount, const int* kill
     int totals[2] = {0, 0};
     W3D_CUDA_TRY(b, cudaMemcpy(totals, b->d_counters + 13, 2 * sizeof(int), cudaMemcpyDeviceToHost));
     std::swap(b->d_particles, b->d_particlesAlt);
+    if (b->inkTestUnsorted) std::swap(b->d_particles.ink, b->d_particlesAlt.ink);   // deliberate error: the ink stays where it was
     b->particleCount = total;
     b->binLiquidTotal = totals[0];
     b->binAirTotal = totals[1];
@@ -4489,11 +5552,13 @@ void launchBuildLiquid(MACWater3DCudaBackend* b, bool applyDilations, bool binsC
         }
     }
     launchExtendLiquidCut(b);   // SDF solids only
+    launchOutletAir(b);
     if (!applyDilations) return;
     for (int it = 0; it < std::max(0, b->params.maskDilations); ++it) {
         dilateLiquidKernel<<<gridFor(b->cellCount), kThreads>>>(b->d_solid, b->d_liquid, b->d_liquidTmp, b->nx, b->ny, b->nz);
         std::swap(b->d_liquid, b->d_liquidTmp);
     }
+    if (b->params.maskDilations > 0) launchOutletAir(b);
 }
 
 // Mass splat (also the ghost-fluid liquid fraction of the next solve) and
@@ -4586,7 +5651,8 @@ void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
     const bool openTop = b->openTop;
     if (b->fusedFirstLevel >= 0 && lev >= b->fusedFirstLevel && b->d_levelPack != nullptr) {
         // The remaining levels fit one thread block each (mgFusedVCycleKernel).
-        mgFusedVCycleKernel<<<1, kFusedThreads, kFusedDynamicSharedBytes>>>(b->d_levelPack, lev, (int)b->levels.size(), coarseSweeps, openTop);
+        mgFusedVCycleKernel<<<1, kFusedThreads, kFusedDynamicSharedBytes + (b->fusedRowCells > 0 ? kFusedRowBytes : 0)>>>(
+            b->d_levelPack, lev, (int)b->levels.size(), coarseSweeps, openTop, b->fusedRowCells);
         return;
     }
     MGLevelDevice& L = b->levels[(std::size_t)lev];
@@ -4689,12 +5755,16 @@ bool uploadLevelPack(MACWater3DCudaBackend* b) {
     return true;
 }
 
-bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
+// mode (Params::densityCorrectsPositions): 0 = the one solve with the density target in it (before), 1 = the plain
+// projection (no density target), 2 = the density target alone on the zero field the caller put in d_u.. (the
+// correction field comes out there, its potential in d_pressure; no emitter sources, the outlet as the projection
+// left it, the step statistics of the projection kept).
+bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0) {
     (void)sim;
     const auto solveStart = std::chrono::high_resolution_clock::now();
     const int n = b->cellCount;
     const float dxSafe = std::max(1.0e-6f, b->dx);
-    const float dtSafe = std::max(1.0e-8f, b->dt);
+    const float dtSafe = std::max(1.0e-8f, sim.projectionDt());   // Params::pressureReflection: dt / (1 + r), else dt
     const float invDx = 1.0f / dxSafe;
     const float invDt = 1.0f / dtSafe;
     const bool openTop = b->openTop;
@@ -4705,10 +5775,22 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
     float* pcgRInf = devField<float>(pcg, offsetof(PcgScalars, rInf));
     DeviceStats* st = b->d_stats;
 
+    // Params::outletPlusX: an outlet face whose velocity points back into the box is shut for this solve (u = 0,
+    // its outlet cell counted solid), so the outlet lets water leave and never draws any in.
+    const uint8_t* closedOutlet = nullptr;
+    if (outletOn(b) && !b->outletBackflow) {
+        if (b->d_outletClosed == nullptr) {
+            if (!allocArray(b->d_outletClosed, (std::size_t)n, "outlet closed")) return false;
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_outletClosed, 0, (std::size_t)n));
+        }
+        outletBackflowKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_u, b->d_outletClosed, b->nx, b->ny, b->nz,
+                                                                    borderThicknessFor(b), b->openTop, b->outletKeep || mode == 2 || mode == 3);
+        closedOutlet = b->d_outletClosed;
+    }
     buildCellTypeAndRhsKernel<<<gridFor(n), kThreads>>>(
         b->d_u, b->d_v, b->d_w, b->d_solid, b->d_liquid,
         b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
-        b->d_type0, b->d_rhs, b->d_pressure, b->nx, b->ny, b->nz, invDx, invDt);
+        b->d_type0, b->d_rhs, b->d_pressure, b->nx, b->ny, b->nz, invDx, invDt, closedOutlet);
 
     // Ghost-fluid free surface: liquid fraction from the mass splat of the
     // current particle positions (the end-of-step raster unless particles
@@ -4746,7 +5828,8 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
 
     // Density projection source term (see water3d_common.h).  Uses the bins
     // of the current particle positions (d_cellCounts) and the liquid mask.
-    const bool densityOn = b->params.densityProjection && b->params.particlesPerCell > 0;
+    // mode 3 (Params::pressureReflectionGravityMove): gravity's push alone, no density target, no emitter sources
+    const bool densityOn = b->params.densityProjection && b->params.particlesPerCell > 0 && mode != 1 && mode != 3;
     if (densityOn) {
         const float invPpc = 1.0f / (float)std::max(1, b->params.particlesPerCell);
         densityFromCountsKernel<<<gridFor(n), kThreads>>>(b->d_cellCounts, b->d_liquid, b->d_solid, b->d_densA, b->nx, b->ny, b->nz, invPpc,
@@ -4754,7 +5837,7 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densA, b->d_densB, b->d_solid, b->nx, b->ny, b->nz, 0);
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densB, b->d_densA, b->d_solid, b->nx, b->ny, b->nz, 1);
         blurDensityAxisKernel<<<gridFor(n), kThreads>>>(b->d_densA, b->d_densB, b->d_solid, b->nx, b->ny, b->nz, 2);
-        const float tau = std::max(b->params.densityRelaxTime, 4.0f * dtSafe);   // scaled with the box (takeParams)
+        const float tau = std::max(b->params.densityRelaxTime, 4.0f * std::max(1.0e-8f, b->dt));   // scaled with the box (takeParams)
         // Mean interior error (noise-free) so a uniform offset is corrected
         // too; it stays on the device and feeds densityTargetKernel directly.
         double* meanSum = devField<double>(st, offsetof(DeviceStats, densMeanSum));
@@ -4769,14 +5852,15 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
             b->d_densB, b->d_type0, b->d_rhs, b->d_densityTarget, b->nx, b->ny, b->nz,
             1.0f / tau, invDt, std::max(0.0f, b->params.densityDeadBand), std::max(0.0f, b->params.densityMaxError),
             meanSum, meanCount, openTop, devField<float>(st, offsetof(DeviceStats, maxDensityErr)),
-            b->sdf ? b->d_cellOpen : nullptr, b->sdf ? b->d_openDens : nullptr);
-    } else {
+            b->sdf ? b->d_cellOpen : nullptr, b->sdf ? b->d_openDens : nullptr,
+            (b->params.densityMeanWithOutlet || !outletOn(b)) ? -1.0f : b->params.densityMeanOutletBand, inflowFor(b));
+    } else if (mode != 3) {   // mode 3 leaves the projection's target as it is
         W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_densityTarget, 0, (std::size_t)n * sizeof(float)));
     }
     // Emitter inflow (MACWater3D::emitterBoundary): the cells in front of an
     // opening receive the flux its faces prescribe (the divergence above sees
     // those solid faces as zero).
-    const bool emitterSources = b->emSrcCount > 0;
+    const bool emitterSources = b->emSrcCount > 0 && mode != 2 && mode != 3;
     if (emitterSources) {
         emitterSourceKernel<<<gridFor(b->emSrcCount), kThreads>>>(b->d_emSrc, b->d_emSrcVal, b->emSrcCount, b->d_solid,
                                                                  b->d_type0, b->d_densityTarget, b->d_rhs, invDt);
@@ -4789,7 +5873,7 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
     pressureSetupKernel<<<gridFor(n), kThreads>>>(
         b->d_type0, b->d_u, b->d_v, b->d_w, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
         b->nx, b->ny, b->nz, invDx, openTop, b->d_counters + 8, b->d_counters + 9,
-        devField<float>(st, offsetof(DeviceStats, preDiv)));
+        (mode == 3 && b->d_gravPreDiv != nullptr) ? b->d_gravPreDiv : devField<float>(st, offsetof(DeviceStats, preDiv)));
     compactFluidCellsKernel<<<gridFor(n), kThreads>>>(b->d_type0, b->nx, b->ny, b->nz, b->d_fluidList,
                                                       b->d_counters + 13, b->d_counters + 14);
     int setup[7] = {0, 0, 0, 0, 0, 0, 0};
@@ -4871,11 +5955,18 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim) {
         }
     }
     if (sealed && !removeMeanFluid(b, b->d_pressure, fluidCount)) return false;
-
     const float scale = dtSafe / dxSafe;
     applyPressureFusedKernel<<<gridFor(faceTotal(b)), kThreads>>>(
         b->d_u, b->d_v, b->d_w, b->d_pressure, b->d_type0, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW, rhoPtr,
         b->nx, b->ny, b->nz, scale, openTop);
+    if (mode == 2 || mode == 3) {
+        // the correction field (2) / gravity's push (3): closed faces at 0, no inflow values; the projection's statistics stay
+        applyBoundaryFusedKernel<<<gridFor(faceTotal(b)), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_faceHeld,
+                                                                      b->uCount, b->vCount, b->wCount);
+        const auto solveEnd = std::chrono::high_resolution_clock::now();
+        b->lastPressureMs += std::chrono::duration<float, std::milli>(solveEnd - solveStart).count();
+        return true;
+    }
     launchApplyBoundary(b);
 
     // Post-projection divergence (minus the density target) into the step statistics.
@@ -4915,7 +6006,7 @@ bool relaxSeededParticles(MACWater3DCudaBackend* b, int bt) {
                 b->nx, b->ny, b->nz, radius, b->params.reseedRelaxStrength, b->coincidentDistSq);
             relaxApplyKernel<<<kRelaxBlocks, kThreads>>>(
                 b->d_particles.pos, b->d_cellOffsets, b->d_relaxCells, b->d_counters + 12, b->d_particlesAlt.pos,
-                b->nx, b->ny, b->nz, b->dx, bt, b->openTop);
+                b->nx, b->ny, b->nz, b->dx, bt, b->openTop, outletOn(b), inflowFor(b));
         }
         b->massValid = false;   // positions changed: the ghost-fluid splat is redone
     }
@@ -4928,6 +6019,8 @@ bool relaxSeededParticles(MACWater3DCudaBackend* b, int bt) {
 
 // MultiFLIP two-phase step on the device (same translation unit).
 #include "water3d_cuda_twophase.cuh"
+#include "water3d_cuda_dye.cuh"
+#include "water3d_cuda_subgrid.cuh"
 
 namespace {
 
@@ -4937,6 +6030,7 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
     takeParams(b, sim);
     b->openTop = sim.params.openTop;
     if (!syncEmitterBoundary(b, sim)) return false;
+    if (!syncInflowSides(b, sim)) return false;
     if (b->params.twoPhase) return runCudaStepTwoPhase(b, sim);
     const int n = b->cellCount;
     const int bt = borderThicknessFor(b);
@@ -4992,12 +6086,27 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
     normalizeKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vWeight, b->vCount);
     normalizeKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wWeight, b->wCount);
     launchApplyBoundary(b);
+    probeStage(b, "p2g", b->d_u, b->d_v, b->d_w);   // W3D_PROBE (off unless set)
 
     // 2. Liquid mask (from the bins) and FLIP baseline.
     liquidFromCountsKernel<<<gridFor(n), kThreads>>>(b->d_cellCounts, b->d_solid, b->d_liquid, n);
     launchExtendLiquidCut(b);   // SDF solids only
     for (int it = 0; it < std::max(0, b->params.maskDilations); ++it) {
         dilateLiquidKernel<<<gridFor(n), kThreads>>>(b->d_solid, b->d_liquid, b->d_liquidTmp, b->nx, b->ny, b->nz);
+        std::swap(b->d_liquid, b->d_liquidTmp);
+    }
+    launchOutletAir(b);
+    if (b->params.liquidSurfaceByFraction && b->params.ghostFluidSurface && b->params.particlesPerCell > 0) {
+        // Params::liquidSurfaceByFraction (2026-11-30): the surface cells under half full are air in this step
+        if (!b->massValid) {
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_mass, 0, (std::size_t)n * sizeof(float)));
+            scatterMassKernel<<<gridFor(b->particleCount), kThreads>>>(
+                b->d_particles.pos, b->particleCount, b->d_solid, b->d_mass, b->nx, b->ny, b->nz, b->dx, b->params.twoPhase);
+            b->massValid = true;
+        }
+        const float invPpc = 1.0f / (float)std::max(1, b->params.particlesPerCell);
+        liquidFractionKernel<<<gridFor(n), kThreads>>>(b->d_mass, b->d_solid, b->d_rho, n, invPpc, b->sdf ? b->d_cellOpen : nullptr);
+        surfaceByFractionKernel<<<gridFor(n), kThreads>>>(b->d_liquid, b->d_solid, b->d_rho, b->d_liquidTmp, b->nx, b->ny, b->nz, b->openTop);
         std::swap(b->d_liquid, b->d_liquidTmp);
     }
     W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_uPrev, b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -5009,6 +6118,13 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
     // Viscosity acts on the transferred (projected last step) velocity:
     // solving it after adding gravity let the no-slip wall faces damp the
     // uniform g*dt increment, a creeping flow that slowly stirred still liquid.
+    if (b->friction || sim.frictionOn()) {   // plan step 11: Params::frictionThetaMin changed since the links were built
+        sim.refreshFrictionWeights();
+        if (b->frictionVersionUploaded != sim.frictionLinksVersion() && !uploadFriction(b, sim)) return false;
+    }
+    const bool keepPush = sim.pressurePredictorOn();
+    const bool predictor = keepPush && b->incDt > 0.0f && b->d_incU != nullptr;
+    const float incScale = predictor ? b->dt / b->incDt : 0.0f;
     if (b->params.viscosity > 0.0f && b->params.diffuseIters > 0) {
         const float alpha = (b->params.viscosity * b->dt) / (b->dx * b->dx);
         // Sweep count from the error bound of weighted Jacobi on (I - alpha L)
@@ -5018,25 +6134,112 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
         if (alpha > 1.0e-7f) {
             const int maxFaces = std::max({b->uCount, b->vCount, b->wCount});
             viscosityActiveKernel<<<gridFor(maxFaces), kThreads>>>(b->d_liquid, b->d_solid, b->d_viscU, b->d_viscV, b->d_viscW, b->nx, b->ny, b->nz);
+            // Params::viscosityPressurePredictor (MACWater3D::stepCpu): the last step's pressure push in the field the viscosity sees
+            if (predictor) axpy3Kernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_incU, b->d_incV, b->d_incW, incScale,
+                                                                      b->uCount, b->vCount, b->wCount);
             W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_uDelta, b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
             W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_vDelta, b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
             W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_wDelta, b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
             launchEmitterViscosityRhs(b, alpha);
             const float omega = clampf3D(b->params.diffuseOmega, 0.1f, 1.0f);
+            const int checkSweeps = b->params.viscosityCheckSweeps;   // test (plan step 11)
+            if (checkSweeps > 0) {
+                const int cnt[3] = {b->uCount, b->vCount, b->wCount};
+                float* src[3] = {b->d_u, b->d_v, b->d_w};
+                for (int a = 0; a < 3; ++a) {
+                    if (b->d_viscRefA[a] == nullptr && (!allocArray(b->d_viscRefA[a], (std::size_t)cnt[a], "viscosity check") ||
+                                                        !allocArray(b->d_viscRefB[a], (std::size_t)cnt[a], "viscosity check"))) return false;
+                    W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_viscRefA[a], src[a], (std::size_t)cnt[a] * sizeof(float), cudaMemcpyDeviceToDevice));
+                }
+                if (b->d_viscCheck == nullptr && !allocArray(b->d_viscCheck, 2, "viscosity check")) return false;
+            }
             for (int it = 0; it < sweeps; ++it) {
-                diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenU : nullptr);
-                diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenV : nullptr);
-                diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenW : nullptr);
+                diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenU : nullptr, b->params.viscositySlipWalls, viscWallFor(b, sim, 0));
+                diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenV : nullptr, b->params.viscositySlipWalls, viscWallFor(b, sim, 1));
+                diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenW : nullptr, b->params.viscositySlipWalls, viscWallFor(b, sim, 2));
                 std::swap(b->d_u, b->d_uTmp);
                 std::swap(b->d_v, b->d_vTmp);
                 std::swap(b->d_w, b->d_wTmp);
             }
+            if (checkSweeps > 0) {   // the same solve with checkSweeps sweeps, from the same start, against this one
+                const uint8_t* act[3] = {b->d_viscU, b->d_viscV, b->d_viscW};
+                const float* rhs3[3] = {b->d_uDelta, b->d_vDelta, b->d_wDelta};
+                const float* open3[3] = {b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW};
+                const int cnt[3] = {b->uCount, b->vCount, b->wCount};
+                for (int it = 0; it < checkSweeps; ++it)
+                    for (int a = 0; a < 3; ++a) {
+                        diffuseJacobiKernel<<<gridFor(cnt[a]), kThreads>>>(b->d_viscRefA[a], rhs3[a], b->d_viscRefB[a], b->d_solid, act[a], b->nx, b->ny, b->nz,
+                                                                           alpha, omega, a, b->openTop, b->params.viscosityWallOnFace, b->sdf ? open3[a] : nullptr,
+                                                                           b->params.viscositySlipWalls, viscWallFor(b, sim, a));
+                        std::swap(b->d_viscRefA[a], b->d_viscRefB[a]);
+                    }
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_viscCheck, 0, 2 * sizeof(unsigned int)));
+                const float* res3[3] = {b->d_u, b->d_v, b->d_w};
+                for (int a = 0; a < 3; ++a) viscCheckDiffKernel<<<gridFor(cnt[a]), kThreads>>>(res3[a], b->d_viscRefA[a], act[a], cnt[a], b->d_viscCheck);
+                unsigned int hv[2] = {0u, 0u};
+                W3D_CUDA_TRY(b, cudaMemcpy(hv, b->d_viscCheck, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+                float fe, fs;
+                std::memcpy(&fe, &hv[0], 4); std::memcpy(&fs, &hv[1], 4);
+                sim.viscosityCheckError = std::max(sim.viscosityCheckError, fe);
+                sim.viscosityCheckSpeed = std::max(sim.viscosityCheckSpeed, fs);
+            }
+            if (predictor) axpy3Kernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_incU, b->d_incV, b->d_incW, -incScale,
+                                                                      b->uCount, b->vCount, b->wCount);
             launchApplyBoundary(b);
         }
     }
+    // Params::subgridModel (2026-11-29, off by default): the subgrid eddy viscosity's stress, explicit, after the water's
+    // own viscosity and before gravity, the reflection's reference copy and the projection (water3d_cuda_subgrid.cuh)
+    if (b->params.subgridModel == 1 || b->params.subgridModel == 2) {
+        if (!water3dCudaSubgridStep(b)) return false;
+        launchApplyBoundary(b);
+    }
+    probeStage(b, "viscosity", b->d_u, b->d_v, b->d_w);
+    // Params::filmFloorPressure / filmFloorFriction (2026-11-30, plan step 46): the floor's film, after the viscosity and
+    // before gravity and the reflection's reference copy (its forces are not reflected)
+    const bool filmPressure = b->params.filmFloorPressure && !b->params.twoPhase && b->params.particlesPerCell > 0;
+    const bool filmFriction = b->params.filmFloorFriction && !b->params.twoPhase && b->params.particlesPerCell > 0;
+    if (filmPressure || filmFriction) {
+        if (b->d_filmDepth == nullptr && (!allocArray(b->d_filmDepth, (std::size_t)b->nx * b->nz, "film depth") ||
+                                          !allocArray(b->d_solveLiquid, (std::size_t)n, "solve liquid"))) return false;
+        const float metresPerParticle = b->dx / (float)std::max(1, b->params.particlesPerCell);   // V_p / dx^2
+        filmDepthKernel<<<gridFor(b->nx * b->nz), kThreads>>>(b->d_cellCounts, b->d_solid, b->d_liquid, b->d_filmDepth, b->nx, b->ny, b->nz, bt,
+                                                               metresPerParticle);
+        const float gAbs = std::fabs(b->params.gravity);
+        const float nu = std::max(0.0f, b->params.viscosity);
+        // Params::filmContactAngleDeg: S = sigma (1 - cos theta) / rho (m^3/s^2)
+        float spreadS = 0.0f;
+        if (filmPressure && b->params.filmContactAngleDeg > 0.0f) {
+            const float sigma = b->params.surfaceTension > 0.0f ? b->params.surfaceTension : 0.072f;
+            const float rho = b->params.liquidDensity > 0.0f ? b->params.liquidDensity : 1000.0f;
+            spreadS = sigma * (1.0f - std::cos(b->params.filmContactAngleDeg * 3.14159265f / 180.0f)) / rho;
+        }
+        filmFloorForcesKernel<<<gridFor((b->nx + 1) * b->nz), kThreads>>>(b->d_u, 0, b->d_filmDepth, b->d_solid, b->nx, b->ny, b->nz, bt,
+                                                                          b->dx, b->dt, gAbs, nu, filmPressure, filmFriction, spreadS);
+        filmFloorForcesKernel<<<gridFor(b->nx * (b->nz + 1)), kThreads>>>(b->d_w, 2, b->d_filmDepth, b->d_solid, b->nx, b->ny, b->nz, bt,
+                                                                          b->dx, b->dt, gAbs, nu, filmPressure, filmFriction, spreadS);
+        if (filmPressure)
+            filmSolveMaskKernel<<<gridFor(n), kThreads>>>(b->d_liquid, b->d_solid, b->d_filmDepth, b->d_solveLiquid, b->nx, b->ny, b->nz, bt, 0.5f * b->dx);
+    }
+    // Params::pressureReflection r / transferCompensation (fixes after plan step 14), as MACWater3D::stepCpu
+    const float reflect = sim.pressureReflectionInUse();
+    const float compensate = sim.transferCompensationInUse();
+    const bool transferFix = sim.transferFixOn();
+    if (reflect > 0.0f || keepPush) {
+        // the field before gravity and the projection: the reflected change is gravity's and the pressure's together
+        // (at rest they cancel), as MACWater3D::stepCpu
+        if (b->d_refU == nullptr && (!allocArray(b->d_refU, (std::size_t)b->uCount, "reflection u") ||
+                                     !allocArray(b->d_refV, (std::size_t)b->vCount, "reflection v") ||
+                                     !allocArray(b->d_refW, (std::size_t)b->wCount, "reflection w"))) return false;
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refU, b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refV, b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refW, b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+    }
     if (b->params.gravity != 0.0f) {
+        // with the reflection the grid adds dt g / (1 + r), the particles get the rest with the reflected change
+        const float dtGravity = (reflect > 0.0f) ? b->dt * b->params.gravity / (1.0f + reflect) : b->dt * b->params.gravity;
         applyGravityKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_liquid, b->d_solid, b->nx, b->ny, b->nz,
-                                                              b->dt * b->params.gravity, b->openTop, nullptr);
+                                                              dtGravity, b->openTop, nullptr);
     }
     if (b->params.velDamping > 0.0f) {
         const float damp = expf(-b->params.velDamping * b->dt);
@@ -5045,16 +6248,101 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
         scaleKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->wCount, damp);
     }
     launchApplyBoundary(b);
+    probeStage(b, "gravity", b->d_u, b->d_v, b->d_w);
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[2]));
 
-    // 4. Pressure projection.
-    if (!solvePressureMGPCG(b, sim)) return false;
+    // 4. Pressure projection.  With an outlet (Params::outletPlusX) the outlet faces are unilateral: the faces
+    // that point inwards before the solve are shut (outletBackflowKernel); an open face the solve turns inwards
+    // is shut as well and the step solves again from the same field (at most 3 more solves; usually 0-1).
+    const bool unilateral = outletOn(b) && !b->outletBackflow;
+    if (filmPressure) std::swap(b->d_liquid, b->d_solveLiquid);   // Params::filmFloorPressure: the film cells are air in the solves
+    if (unilateral) {
+        if (b->d_outletU == nullptr && (!allocArray(b->d_outletU, (std::size_t)b->uCount, "outlet u") ||
+                                        !allocArray(b->d_outletV, (std::size_t)b->vCount, "outlet v") ||
+                                        !allocArray(b->d_outletW, (std::size_t)b->wCount, "outlet w"))) return false;
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_outletU, b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_outletV, b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_outletW, b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        b->outletKeep = false;
+    }
+    // Params::densityCorrectsPositions: the plain projection here, the density target in its own solve below
+    const bool densSeparate = sim.densitySeparateOn();
+    const int solveMode = densSeparate ? 1 : 0;
+    if (!solvePressureMGPCG(b, sim, solveMode)) return false;
+    for (int pass = 0; unilateral && pass < 3; ++pass) {
+        if (!resetCounter(b, 15)) return false;
+        outletRecheckKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_u, b->d_outletClosed, b->nx, b->ny, b->nz,
+                                                                   borderThicknessFor(b), b->openTop, b->d_counters + 15);
+        int shut = 0;
+        if (!readCounter(b, 15, shut)) return false;
+        if (shut == 0) break;
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_u, b->d_outletU, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_v, b->d_outletV, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_w, b->d_outletW, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        b->outletKeep = true;
+        if (!solvePressureMGPCG(b, sim, solveMode)) return false;
+    }
+    b->outletKeep = false;
+    if (sim.keepProjectedField) {   // 2026-11-30 (value files): the solve's own cell types and target, before anything rebuilds them
+        if (b->d_projType == nullptr && (!allocArray(b->d_projType, (std::size_t)n, "projected types") ||
+                                         !allocArray(b->d_projTarget, (std::size_t)n, "projected target"))) return false;
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_projType, b->d_type0, (std::size_t)n * sizeof(uint8_t), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_projTarget, b->d_densityTarget, (std::size_t)n * sizeof(float), cudaMemcpyDeviceToDevice));
+    }
+    if (densSeparate) {
+        if (b->d_corrU == nullptr) {
+            if (!allocArray(b->d_corrU, (std::size_t)b->uCount, "density correction u") ||
+                !allocArray(b->d_corrV, (std::size_t)b->vCount, "density correction v") ||
+                !allocArray(b->d_corrW, (std::size_t)b->wCount, "density correction w") ||
+                !allocArray(b->d_psi, (std::size_t)n, "density correction potential")) return false;
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_psi, 0, (std::size_t)n * sizeof(float)));
+        }
+        W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_corrU, 0, (std::size_t)b->uCount * sizeof(float)));
+        W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_corrV, 0, (std::size_t)b->vCount * sizeof(float)));
+        W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_corrW, 0, (std::size_t)b->wCount * sizeof(float)));
+        const int itersKeep = b->lastPressureIters;
+        const float resKeep = b->lastPressureResidual;
+        std::swap(b->d_u, b->d_corrU); std::swap(b->d_v, b->d_corrV); std::swap(b->d_w, b->d_corrW); std::swap(b->d_pressure, b->d_psi);
+        const bool ok = solvePressureMGPCG(b, sim, 2);
+        std::swap(b->d_u, b->d_corrU); std::swap(b->d_v, b->d_corrV); std::swap(b->d_w, b->d_corrW); std::swap(b->d_pressure, b->d_psi);
+        if (!ok) return false;
+        b->lastPressureIters = itersKeep;
+        b->lastPressureResidual = resKeep;
+    }
+    if (filmPressure) std::swap(b->d_liquid, b->d_solveLiquid);   // the step's own mask again (film cells liquid)
+    probeStage(b, "projection", b->d_u, b->d_v, b->d_w);
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[3]));
 
     // 5. FLIP delta and extrapolation into air (one launch per layer for the
     // three lattices).
+    if ((reflect > 0.0f || keepPush) && unilateral && b->d_outletClosed != nullptr) {
+        // a shut outlet face is a wall, not a pressure push
+        outletShutKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_refU, b->d_outletClosed, b->nx, b->ny, b->nz, borderThicknessFor(b));
+    }
+    if (keepPush) {   // the pressure push of this step, for the next step's viscosity solve
+        if (b->d_incU == nullptr && (!allocArray(b->d_incU, (std::size_t)b->uCount, "pressure push u") ||
+                                     !allocArray(b->d_incV, (std::size_t)b->vCount, "pressure push v") ||
+                                     !allocArray(b->d_incW, (std::size_t)b->wCount, "pressure push w"))) return false;
+        reflectDeltaKernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_refU, b->d_refV, b->d_refW,
+                                                          b->d_incU, b->d_incV, b->d_incW, 1.0f, b->uCount, b->vCount, b->wCount);
+        b->incDt = b->dt;
+    } else {
+        b->incDt = 0.0f;
+    }
+    if (transferFix) {
+        if (reflect > 0.0f) {
+            reflectDeltaKernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_refU, b->d_refV, b->d_refW,
+                                                              b->d_uDelta, b->d_vDelta, b->d_wDelta, reflect,
+                                                              b->uCount, b->vCount, b->wCount);
+        } else {
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_uDelta, 0, (std::size_t)b->uCount * sizeof(float)));
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_vDelta, 0, (std::size_t)b->vCount * sizeof(float)));
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_wDelta, 0, (std::size_t)b->wCount * sizeof(float)));
+        }
+    } else {
     subtract3Kernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_uPrev, b->d_vPrev, b->d_wPrev,
                                                    b->d_uDelta, b->d_vDelta, b->d_wDelta, b->uCount, b->vCount, b->wCount);
+    }
     seedValidFusedKernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_validU, b->d_validV, b->d_validW,
                                                         b->d_faceHeld, b->d_liquid, b->d_solid, b->nx, b->ny, b->nz,
                                                         b->sdf ? b->d_faceOpenU : nullptr, b->sdf ? b->d_faceOpenV : nullptr,
@@ -5068,29 +6356,229 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
         std::swap(b->d_v, b->d_vTmp); std::swap(b->d_validV, b->d_validVTmp);
         std::swap(b->d_w, b->d_wTmp); std::swap(b->d_validW, b->d_validWTmp);
     }
+    if (sim.keepProjectedField) {   // plan step 15: the field as the projection left it, before the face constraint
+        if (b->d_projField[0] == nullptr &&
+            (!allocArray(b->d_projField[0], (std::size_t)b->uCount, "projected u") || !allocArray(b->d_projField[1], (std::size_t)b->vCount, "projected v") ||
+             !allocArray(b->d_projField[2], (std::size_t)b->wCount, "projected w"))) return false;
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_projField[0], b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_projField[1], b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_projField[2], b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        b->projFieldValid = true;
+    }
+    if (sim.dyeCaptureThisStep && !dyeCaptureField(b)) return false;   // the dye's field (2026-11-27): the same copy
     if (!launchConstrainSolidFaces(b, b->d_u, b->d_v, b->d_w)) return false;
     launchApplyBoundary(b);
+    if (outletOn(b) && !b->outletBackflow && b->d_outletClosed != nullptr) {
+        // the shut outlet faces stay shut for the transfer back (the extrapolation filled them from inside)
+        outletShutKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_u, b->d_outletClosed, b->nx, b->ny, b->nz, borderThicknessFor(b));
+        if (sim.keepProjectedField)   // and in the kept copy (as the CPU step: a shut face is a wall)
+            outletShutKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_projField[0], b->d_outletClosed, b->nx, b->ny, b->nz, borderThicknessFor(b));
+        if (sim.dyeCaptureThisStep) dyeShutOutlet(b);   // and in the dye's copy
+    }
+    const bool ghostMirror = b->params.wallGhostMirror && !b->params.twoPhase;   // Params::wallGhostMirror (2026-11-30)
+    if (ghostMirror) launchMirrorWallGhosts(b, b->d_u, b->d_v, b->d_w);
+    probeStage(b, "extrapolate", b->d_u, b->d_v, b->d_w);
+    if (reflect > 0.0f) {
+        // The reflected change continues into the faces behind a wall the way the velocity does (MACWater3D::
+        // extrapolateReflectedChange): left at zero there, the particles next to a FREE-SLIP wall got less of every
+        // push than the rest and the wall dragged (the first face row of an inviscid uniform channel ran at 0.77 of
+        // the mean).  Held faces stay 0 (no-slip box walls: as before); SDF solids with wall friction keep 0 on
+        // their closed faces (as before), free-slip ones take the free-slip constraint.
+        seedValidFusedKernel<<<gridFor(faces), kThreads>>>(b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_validU, b->d_validV, b->d_validW,
+                                                            b->d_faceHeld, b->d_liquid, b->d_solid, b->nx, b->ny, b->nz,
+                                                            b->sdf ? b->d_faceOpenU : nullptr, b->sdf ? b->d_faceOpenV : nullptr,
+                                                            b->sdf ? b->d_faceOpenW : nullptr);
+        for (int it = 0; it < std::max(0, b->params.extrapolationIters); ++it) {
+            extrapolateFusedKernel<<<gridFor(faces), kThreads>>>(
+                b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_uTmp, b->d_vTmp, b->d_wTmp,
+                b->d_validU, b->d_validV, b->d_validW, b->d_validUTmp, b->d_validVTmp, b->d_validWTmp,
+                b->d_faceHeld, b->nx, b->ny, b->nz);
+            std::swap(b->d_uDelta, b->d_uTmp); std::swap(b->d_validU, b->d_validUTmp);
+            std::swap(b->d_vDelta, b->d_vTmp); std::swap(b->d_validV, b->d_validVTmp);
+            std::swap(b->d_wDelta, b->d_wTmp); std::swap(b->d_validW, b->d_validWTmp);
+        }
+        if (b->sdf) {
+            if (b->friction || sim.frictionOn()) {
+                constrainSolidFacesKernel<<<gridFor(faces), kThreads>>>(
+                    b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_faceOpenU, b->d_faceOpenV, b->d_faceOpenW,
+                    b->d_faceHeld, b->d_solidPhi, b->nx, b->ny, b->nz, b->dx, true);
+            } else if (!launchConstrainSolidFaces(b, b->d_uDelta, b->d_vDelta, b->d_wDelta)) {
+                return false;
+            }
+        }
+        applyBoundaryFusedKernel<<<gridFor(faces), kThreads>>>(b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_faceHeld,
+                                                                b->uCount, b->vCount, b->wCount);
+        if (unilateral && b->d_outletClosed != nullptr) {
+            outletShutKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_uDelta, b->d_outletClosed, b->nx, b->ny, b->nz, borderThicknessFor(b));
+        }
+    }
+    if (transferFix) {
+        transferFieldKernel<<<gridFor(faces), kThreads>>>(b->d_u, b->d_v, b->d_w, b->d_uDelta, b->d_vDelta, b->d_wDelta,
+                                                           b->uCount, b->vCount, b->wCount);
+        if (ghostMirror) launchMirrorWallGhosts(b, b->d_uDelta, b->d_vDelta, b->d_wDelta);
+        if (compensate > 0.0f) {
+            // XPIC(2), as MACWater3D::compensateTransfer: the round trip of the field through the particles at their
+            // places (scratch: the sort's second particle buffer, the extrapolation's spare grids, the P2G weights).
+            DevParticles scratch = b->d_particles;
+            scratch.vel = b->d_particlesAlt.vel; scratch.cA = b->d_particlesAlt.cA;
+            scratch.cB = b->d_particlesAlt.cB; scratch.cC = b->d_particlesAlt.cC;
+            const int iters = std::max(1, b->params.transferCompensationIters);
+            const bool more = iters > 1;   // the target of the later round trips: the field as it is now (d_ref.. are free)
+            const int band = std::max(0, b->params.transferCompensationSurfaceBand);
+            if (band > 0) {   // Params::transferCompensationSurfaceBand (2026-11-30): the cells within `band` of air
+                if (b->d_nearAir == nullptr && (!allocArray(b->d_nearAir, (std::size_t)n, "near air") ||
+                                                !allocArray(b->d_nearAirTmp, (std::size_t)n, "near air tmp"))) return false;
+                airSeedKernel<<<gridFor(n), kThreads>>>(b->d_liquid, b->d_solid, b->d_nearAir, n);
+                for (int d = 0; d < band; ++d) {
+                    dilate26Kernel<<<gridFor(n), kThreads>>>(b->d_nearAir, b->d_nearAirTmp, b->nx, b->ny, b->nz);
+                    std::swap(b->d_nearAir, b->d_nearAirTmp);
+                }
+                if (b->params.transferCompensationThinOnly) {   // only where a solid is as near: thin water
+                    if (b->d_nearSolid == nullptr && !allocArray(b->d_nearSolid, (std::size_t)n, "near solid")) return false;
+                    copyMaskKernel<<<gridFor(n), kThreads>>>(b->d_solid, b->d_nearSolid, n);
+                    for (int d = 0; d < band; ++d) {
+                        dilate26Kernel<<<gridFor(n), kThreads>>>(b->d_nearSolid, b->d_nearAirTmp, b->nx, b->ny, b->nz);
+                        std::swap(b->d_nearSolid, b->d_nearAirTmp);
+                    }
+                    andMaskKernel<<<gridFor(n), kThreads>>>(b->d_nearAir, b->d_nearSolid, n);
+                }
+            }
+            if (more) {
+                if (b->d_refU == nullptr && (!allocArray(b->d_refU, (std::size_t)b->uCount, "reflection u") ||
+                                             !allocArray(b->d_refV, (std::size_t)b->vCount, "reflection v") ||
+                                             !allocArray(b->d_refW, (std::size_t)b->wCount, "reflection w"))) return false;
+                W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refU, b->d_uDelta, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+                W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refV, b->d_vDelta, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+                W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_refW, b->d_wDelta, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
+            for (int it = 0; it < iters; ++it) {
+                xpicGatherKernel<<<gridFor(b->particleCount), kThreads>>>(b->d_particles.pos, b->particleCount,
+                                                                           b->d_uDelta, b->d_vDelta, b->d_wDelta,
+                                                                           scratch.vel, scratch.cA, scratch.cB, scratch.cC,
+                                                                           b->nx, b->ny, b->nz, b->dx);
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_uTmp, 0, (std::size_t)b->uCount * sizeof(float)));
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_vTmp, 0, (std::size_t)b->vCount * sizeof(float)));
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_wTmp, 0, (std::size_t)b->wCount * sizeof(float)));
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_uWeight, 0, (std::size_t)b->uCount * sizeof(float)));
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_vWeight, 0, (std::size_t)b->vCount * sizeof(float)));
+                W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_wWeight, 0, (std::size_t)b->wCount * sizeof(float)));
+                particleToGridCellKernel<<<p2gBlocksFor(b->nx, b->ny, b->nz), kP2GWarpsPerBlock * 32>>>(
+                    scratch, b->d_cellOffsets, b->d_uTmp, b->d_vTmp, b->d_wTmp, b->d_uWeight, b->d_vWeight, b->d_wWeight,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, b->nx, b->ny, b->nz, b->dx, true);
+                normalizeKernel<<<gridFor(b->uCount), kThreads>>>(b->d_uTmp, b->d_uWeight, b->uCount);
+                normalizeKernel<<<gridFor(b->vCount), kThreads>>>(b->d_vTmp, b->d_vWeight, b->vCount);
+                normalizeKernel<<<gridFor(b->wCount), kThreads>>>(b->d_wTmp, b->d_wWeight, b->wCount);
+                // the boundary faces of the round trip hold their boundary values (launchApplyBoundary works on d_u..)
+                std::swap(b->d_u, b->d_uTmp); std::swap(b->d_v, b->d_vTmp); std::swap(b->d_w, b->d_wTmp);
+                launchApplyBoundary(b);
+                std::swap(b->d_u, b->d_uTmp); std::swap(b->d_v, b->d_vTmp); std::swap(b->d_w, b->d_wTmp);
+                xpicCorrectKernel<<<gridFor(faces), kThreads>>>(b->d_uDelta, b->d_vDelta, b->d_wDelta, b->d_uTmp, b->d_vTmp, b->d_wTmp,
+                                                                 b->d_uWeight, b->d_vWeight, b->d_wWeight, b->d_liquid, b->d_solid,
+                                                                 b->nx, b->ny, b->nz, b->sdf ? b->d_faceOpenU : nullptr,
+                                                                 b->sdf ? b->d_faceOpenV : nullptr, b->sdf ? b->d_faceOpenW : nullptr, compensate,
+                                                                 more ? b->d_refU : nullptr, more ? b->d_refV : nullptr, more ? b->d_refW : nullptr,
+                                                                 (b->sdf && b->params.transferCompensationCutCells < 1.0f) ? b->d_cellOpen : nullptr,
+                                                                 std::max(0.0f, std::min(1.0f, b->params.transferCompensationCutCells)),
+                                                                 band > 0 ? b->d_nearAir : nullptr, std::max(0.0f, b->params.transferCompensationMaxShare));
+                // the faces inside SDF solids (the wall-friction mirror, the closed faces) follow the corrected field
+                if (b->params.transferCompensationGhosts && !launchConstrainSolidFaces(b, b->d_uDelta, b->d_vDelta, b->d_wDelta)) return false;
+            }
+        }
+    }
+    if (ghostMirror && transferFix && compensate > 0.0f) launchMirrorWallGhosts(b, b->d_uDelta, b->d_vDelta, b->d_wDelta);   // after the round trips
+    if (transferFix) probeStage(b, "transfer", b->d_uDelta, b->d_vDelta, b->d_wDelta);
+    // Params::pressureReflectionGravityMove (2026-11-30, plan step 45): the particles MOVE through the projected field
+    // plus r times gravity's projected push (a second solve of that push alone), i.e. with gravity's full response
+    // for the step; their velocity (the transfer field above) is unchanged.
+    const bool gravityMove = reflect > 0.0f && transferFix && b->params.pressureReflectionGravityMove && b->params.gravity != 0.0f;
+    if (gravityMove) {
+        const int cnt[3] = {b->uCount, b->vCount, b->wCount};
+        if (b->d_gravField[0] == nullptr) {
+            for (int a = 0; a < 3; ++a)
+                if (!allocArray(b->d_gravField[a], (std::size_t)cnt[a], "gravity push") || !allocArray(b->d_gravMove[a], (std::size_t)cnt[a], "move field")) return false;
+            if (!allocArray(b->d_phiGrav, (std::size_t)n, "gravity pressure") || !allocArray(b->d_gravPreDiv, 1, "gravity setup")) return false;
+            W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_phiGrav, 0, (std::size_t)n * sizeof(float)));
+        }
+        for (int a = 0; a < 3; ++a) W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_gravField[a], 0, (std::size_t)cnt[a] * sizeof(float)));
+        W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_gravPreDiv, 0, sizeof(float)));
+        // the push the grid got this step (as above: dt g / (1 + r), the faces next to liquid), alone
+        applyGravityKernel<<<gridFor(b->vCount), kThreads>>>(b->d_gravField[1], b->d_liquid, b->d_solid, b->nx, b->ny, b->nz,
+                                                              b->dt * b->params.gravity / (1.0f + reflect), b->openTop, nullptr);
+        const int itersKeep = b->lastPressureIters;
+        const float resKeep = b->lastPressureResidual;
+        std::swap(b->d_u, b->d_gravField[0]); std::swap(b->d_v, b->d_gravField[1]); std::swap(b->d_w, b->d_gravField[2]);
+        std::swap(b->d_pressure, b->d_phiGrav);
+        if (filmPressure) std::swap(b->d_liquid, b->d_solveLiquid);
+        const bool okG = solvePressureMGPCG(b, sim, 3);
+        if (filmPressure) std::swap(b->d_liquid, b->d_solveLiquid);
+        std::swap(b->d_u, b->d_gravField[0]); std::swap(b->d_v, b->d_gravField[1]); std::swap(b->d_w, b->d_gravField[2]);
+        std::swap(b->d_pressure, b->d_phiGrav);
+        if (!okG) return false;
+        b->lastPressureIters = itersKeep;
+        b->lastPressureResidual = resKeep;
+        // into the air faces as the velocity (the particles at the surface read them)
+        seedValidFusedKernel<<<gridFor(faces), kThreads>>>(b->d_gravField[0], b->d_gravField[1], b->d_gravField[2], b->d_validU, b->d_validV, b->d_validW,
+                                                            b->d_faceHeld, b->d_liquid, b->d_solid, b->nx, b->ny, b->nz,
+                                                            b->sdf ? b->d_faceOpenU : nullptr, b->sdf ? b->d_faceOpenV : nullptr,
+                                                            b->sdf ? b->d_faceOpenW : nullptr);
+        for (int it = 0; it < std::max(0, b->params.extrapolationIters); ++it) {
+            extrapolateFusedKernel<<<gridFor(faces), kThreads>>>(
+                b->d_gravField[0], b->d_gravField[1], b->d_gravField[2], b->d_uTmp, b->d_vTmp, b->d_wTmp,
+                b->d_validU, b->d_validV, b->d_validW, b->d_validUTmp, b->d_validVTmp, b->d_validWTmp,
+                b->d_faceHeld, b->nx, b->ny, b->nz);
+            std::swap(b->d_gravField[0], b->d_uTmp); std::swap(b->d_validU, b->d_validUTmp);
+            std::swap(b->d_gravField[1], b->d_vTmp); std::swap(b->d_validV, b->d_validVTmp);
+            std::swap(b->d_gravField[2], b->d_wTmp); std::swap(b->d_validW, b->d_validWTmp);
+        }
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_gravMove[0], b->d_u, (std::size_t)b->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_gravMove[1], b->d_v, (std::size_t)b->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        W3D_CUDA_TRY(b, cudaMemcpyAsync(b->d_gravMove[2], b->d_w, (std::size_t)b->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
+        axpy3Kernel<<<gridFor(faces), kThreads>>>(b->d_gravMove[0], b->d_gravMove[1], b->d_gravMove[2],
+                                                   b->d_gravField[0], b->d_gravField[1], b->d_gravField[2], reflect,
+                                                   b->uCount, b->vCount, b->wCount);
+        if (!launchConstrainSolidFaces(b, b->d_gravMove[0], b->d_gravMove[1], b->d_gravMove[2])) return false;
+        if (unilateral && b->d_outletClosed != nullptr)
+            outletShutKernel<<<gridFor(b->ny * b->nz), kThreads>>>(b->d_gravMove[0], b->d_outletClosed, b->nx, b->ny, b->nz, borderThicknessFor(b));
+        if (ghostMirror) launchMirrorWallGhosts(b, b->d_gravMove[0], b->d_gravMove[1], b->d_gravMove[2]);
+        probeStage(b, "move", b->d_gravMove[0], b->d_gravMove[1], b->d_gravMove[2]);
+    }
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[4]));
 
     // 6. Grid -> particle + advection + bounds + solid check + dissipation
     // (one pass); the pass also counts the particles per cell, so the re-sort
     // needs only the scan and the scatter.
     if (!resetBinCounts(b)) return false;
+    const bool rimSpill = b->params.rimSpillHeight > 0.0f && !b->params.twoPhase;   // Params::rimSpillHeight (2026-11-30)
     const bool dissipating = b->params.waterDissipation < 0.999999f;
     const float keepProb = dissipating
         ? powf(clamp013D(b->params.waterDissipation), b->dt / std::max(1e-6f, b->dissipationRefDt)) : 1.0f;
     gridToParticlesAdvectKernel<<<gridFor(b->particleCount), kThreads>>>(
-        b->d_particles, b->particleCount, b->d_u, b->d_v, b->d_w, b->d_uDelta, b->d_vDelta, b->d_wDelta,
+        b->d_particles, b->particleCount,
+        gravityMove ? b->d_gravMove[0] : b->d_u, gravityMove ? b->d_gravMove[1] : b->d_v, gravityMove ? b->d_gravMove[2] : b->d_w,   // the move field
+        b->d_uDelta, b->d_vDelta, b->d_wDelta,
         nullptr, nullptr, nullptr,   // sampling ignores cut-face fractions (plan row 5)
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, (b->sdf && b->sdfPush) ? b->d_solidPhi : nullptr, b->sdfPath,
-        b->d_solid, b->d_counters + 1, b->d_counters + 6,
-        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, flipBlendForStep(b), b->params.useAPIC,
+        b->d_solid, b->d_counters + 1, b->d_counters + 6, devField<double>(st, offsetof(DeviceStats, inkLeft)),
+        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, outletOn(b), flipBlendForStep(b), b->params.useAPIC,
         devField<double>(st, offsetof(DeviceStats, particleSpeedSq)),
         keepProb, (unsigned int)(sim.stepCounter * 9781 + 17), b->d_counters + 3,
         b->d_binCountL, b->d_binCountA, b->d_particleCell, b->d_particleRank,
         devField<double>(st, offsetof(DeviceStats, liquidYSum)), nullptr,
-        devField<float>(st, offsetof(DeviceStats, maxLiquidY)));
+        devField<float>(st, offsetof(DeviceStats, maxLiquidY)), inflowFor(b),
+        transferFix ? b->d_uDelta : nullptr, transferFix ? b->d_vDelta : nullptr, transferFix ? b->d_wDelta : nullptr,
+        densSeparate ? b->d_corrU : nullptr, densSeparate ? b->d_corrV : nullptr, densSeparate ? b->d_corrW : nullptr,
+        rimSpill ? (float)bt * b->dx + b->params.rimSpillHeight : 0.0f, rimSpill ? b->d_counters + 10 : nullptr);
+    probeParticles(b, sim);   // W3D_PROBE (off unless set)
     if (!binParticlesCounted(b)) return false;
+    if (rimSpill) {   // Params::rimSpillHeight: counter 10 = liquid particles over the rim this step
+        int spilled = 0;
+        if (!readCounter(b, 10, spilled)) return false;
+        if (spilled > 0) {
+            sim.particlesSpilledRim += spilled;
+            if (sim.desiredMass >= 0.0f) sim.desiredMass = std::max(0.0f, sim.desiredMass - (float)spilled);
+        }
+    }
     W3D_CUDA_TRY(b, cudaEventRecord(b->events[5]));
     if (dissipating) {
         // Dissipated particles reduce the injected mass (same as the CPU path),
@@ -5117,6 +6605,7 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
     sim.thinnedLastStep = 0;
     const bool reseedThisStep = b->params.reseedInterval <= 1 ||
                                 (sim.stepCounter % std::max(1, b->params.reseedInterval)) == 0;
+    const bool reseedAffine = b->params.reseedAffine && b->params.useAPIC && !b->params.twoPhase;
     if (b->params.particlesPerCell > 0 && b->particleCount > 0 && reseedThisStep) {
         const int ppc = std::max(1, b->params.particlesPerCell);
         const int lowBand = water3d_internal::reseedLowBand(ppc);
@@ -5143,7 +6632,11 @@ bool runCudaStepInternal(MACWater3DCudaBackend* b, MACWater3D& sim) {
                 b->d_particles, b->particleCount, moves, b->d_counters,
                 b->d_region, b->d_solid, b->d_cellCounts, b->d_u, b->d_v, b->d_w,
                 nullptr, nullptr, nullptr, b->d_relaxMask,
-                b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, nullptr, nullptr, b->d_reseedPlan);
+                b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, nullptr, nullptr, b->d_reseedPlan,
+                b->d_cellOffsets, sim.inkEnabled ? (int)sim.inkMoved : -1,
+                sim.inkEnabled ? devField<int>(st, offsetof(DeviceStats, reseedMoves)) : nullptr,
+                reseedAffine ? (transferFix ? b->d_uDelta : b->d_u) : nullptr, reseedAffine ? (transferFix ? b->d_vDelta : b->d_v) : nullptr,
+                reseedAffine ? (transferFix ? b->d_wDelta : b->d_w) : nullptr);
             b->particleCount += moves;
             b->appendedSinceBin += moves;
             sim.reseededLastStep = moves;
@@ -5219,6 +6712,17 @@ bool applyCudaStats(MACWater3DCudaBackend* b, MACWater3D& sim, float stepMs, boo
     }
     DeviceStats h;
     W3D_CUDA_TRY(b, cudaMemcpy(&h, st, sizeof(DeviceStats), cudaMemcpyDeviceToHost));
+    sim.inkLeft[0] += h.inkLeft[0];
+    sim.inkLeft[1] += h.inkLeft[1];
+    sim.reseedMovesTotal += h.reseedMoves;
+    sim.reseedMovesInked += h.reseedMovesInked;
+    if (b->params.subgridModel == 1 || b->params.subgridModel == 2) {   // Params::subgridModel (2026-11-29): the caller reads and clears these
+        sim.subgridNuMax = std::max(sim.subgridNuMax, (double)h.sgsNuMax);
+        sim.subgridNuSum += h.sgsNuSum;
+        sim.subgridCells += h.sgsCells;
+        sim.subgridClamped += h.sgsClamped;
+        ++sim.subgridSteps;
+    }
 
     // cudaMemGetInfo blocks the host for 16-80 ms on this driver (measured
     // 2026-11-04 at 90^3): refreshed after allocations and every 600 steps.
@@ -5227,7 +6731,8 @@ bool applyCudaStats(MACWater3DCudaBackend* b, MACWater3D& sim, float stepMs, boo
         if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess && totalBytes > 0) {
             b->lastMemFraction = 1.0f - (float)((double)freeBytes / (double)totalBytes);
         }
-        b->memInfoCountdown = 600;
+        // under the viewer's wait hook the call is a stall of the whole frame (10 ms, 2026-11-28): five times rarer
+        b->memInfoCountdown = (b->waitHook != nullptr) ? 3000 : 600;
     } else {
         --b->memInfoCountdown;
     }
@@ -5344,6 +6849,7 @@ namespace {
 
 // Device-side refresh after a host-driven change (params, solids, sources).
 bool refreshAfterEdit(MACWater3DCudaBackend* b, MACWater3D& sim) {
+    if (!syncInflowSides(b, sim)) return false;
     const int bt = borderThicknessFor(b);
     launchRebuildSolids(b);
     launchBuildFaceHeld(b);
@@ -5354,10 +6860,11 @@ bool refreshAfterEdit(MACWater3DCudaBackend* b, MACWater3D& sim) {
             b->d_particles, b->particleCount, b->d_solid, b->d_counters + 1, b->nx, b->ny, b->nz, b->dx);
         enforceParticleBoundsKernel<<<gridFor(b->particleCount), kThreads>>>(
             b->d_particles, b->particleCount, b->d_counters + 1, b->d_counters + 6,
-            b->nx, b->ny, b->nz, b->dx, bt, b->openTop);
+            b->nx, b->ny, b->nz, b->dx, bt, b->openTop, outletOn(b),
+            devField<double>(b->d_stats, offsetof(DeviceStats, inkLeft)), inflowFor(b));
         int left = 0;
         if (!readCounter(b, 6, left)) return false;
-        if (left > 0) {
+        if (left > 0) {   // (their ink is added from the stats block by applyCudaStats below)
             sim.particlesLeftDomain += left;
             if (sim.desiredMass >= 0.0f) sim.desiredMass = std::max(0.0f, sim.desiredMass - (float)left);
         }
@@ -5395,6 +6902,7 @@ void water3dDestroyCudaBackend(MACWater3DCudaBackend* backend) {
         for (int e = 0; e < kNumEvents; ++e) (void)cudaEventDestroy(backend->events[e]);
         backend->eventsCreated = false;
     }
+    if (backend->waitEvent != nullptr) { (void)cudaEventDestroy(backend->waitEvent); backend->waitEvent = nullptr; }
     delete backend;
 }
 
@@ -5403,6 +6911,7 @@ bool water3dCudaIsHealthy(const MACWater3DCudaBackend* backend) {
 }
 
 bool water3dCudaReset(MACWater3DCudaBackend* backend, MACWater3D& sim) {
+    if (backend != nullptr) backend->incDt = 0.0f;   // Params::viscosityPressurePredictor
     if (backend == nullptr || !backend->healthy) return false;
     if (!uploadHostStateToDevice(backend, sim)) {
         // Leave the device empty so the next reset starts clean.
@@ -5723,6 +7232,12 @@ void water3dCudaReplaceParticles(MACWater3DCudaBackend* backend, MACWater3D& sim
     sim.lastStats.particleCount = n;
 }
 
+void water3dCudaSetWaitHook(MACWater3DCudaBackend* backend, void (*hook)(void*), void* user) {
+    if (backend == nullptr) return;
+    backend->waitHook = hook;
+    backend->waitHookUser = user;
+}
+
 void water3dCudaStep(MACWater3DCudaBackend* backend, MACWater3D& sim) {
     if (backend == nullptr || !backend->healthy || !backend->allocated) return;
     const auto start = std::chrono::high_resolution_clock::now();
@@ -5796,6 +7311,43 @@ __global__ void sparseParticlesKernel(const float4* pos, int count, const float*
 }
 
 }  // namespace
+
+namespace {
+// Display only (the viewer's ink): the live liquid particles holding ink in a z range, x y z colour each.
+__global__ void inkParticlesKernel(const float4* pos, const float2* ink, int count, float zLo, float zHi, float* out, int cap, int* found) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const float4 p = pos[idx];
+    if (!devLive(p) || devAir(p) || p.z < zLo || p.z > zHi) return;
+    const float2 c = ink[idx];
+    if (!(c.x > 0.5f || c.y > 0.5f)) return;
+    const int slot = atomicAdd(found, 1);
+    if (slot < cap) { out[4 * slot] = p.x; out[4 * slot + 1] = p.y; out[4 * slot + 2] = p.z; out[4 * slot + 3] = (c.y > c.x) ? 1.0f : 0.0f; }
+}
+}  // namespace
+
+int water3dCudaInkParticles(MACWater3DCudaBackend* b, MACWater3D& sim, float zLo, float zHi, int cap, std::vector<float>& out) {
+    (void)sim;
+    out.clear();
+    if (b == nullptr || !b->healthy || !b->allocated) return -1;
+    if (cap <= 0 || b->particleCount <= 0) return 0;
+    if (b->inkCap < cap) {
+        freeArray(b->d_inkOut);
+        b->inkCap = 0;
+        if (!allocArray(b->d_inkOut, (std::size_t)cap * 4u, "ink particles")) return -1;
+        b->inkCap = cap;
+    }
+    if (b->d_inkCount == nullptr && !allocArray(b->d_inkCount, 1, "ink particle count")) return -1;
+    if (cudaMemset(b->d_inkCount, 0, sizeof(int)) != cudaSuccess) return -1;
+    inkParticlesKernel<<<gridFor(b->particleCount), kThreads>>>(b->d_particles.pos, b->d_particles.ink, b->particleCount, zLo, zHi,
+                                                                b->d_inkOut, cap, b->d_inkCount);
+    int found = 0;
+    if (cudaMemcpy(&found, b->d_inkCount, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    const int n = std::min(found, cap);
+    out.resize((std::size_t)n * 4u);
+    if (n > 0 && cudaMemcpy(out.data(), b->d_inkOut, (std::size_t)n * 4u * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { out.clear(); return -1; }
+    return found;
+}
 
 int water3dCudaSparseParticles(MACWater3DCudaBackend* b, MACWater3D& sim, float iso, const float* eye, int cap, std::vector<float>& out) {
     (void)sim;

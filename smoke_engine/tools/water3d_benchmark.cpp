@@ -417,6 +417,7 @@ struct Options {
     // Closed air pockets (-1 = the solver default): Params::twoPhasePocketVolume,
     // twoPhasePocketRelaxTime (s, reference box), twoPhasePocketMinCells.
     int pocketVolume = -1;
+    int solverFixes = -1;   // --solver-fixes 1 (2026-11-30): the fixes after plan step 14 in every solver the tool builds
     float pocketTau = -1.0f;
     float pocketMinCells = -1.0f;
     // Plan row 3 (2026-11-11): --units-test runs the units tests instead of
@@ -599,6 +600,7 @@ bool g_viscousSweepsOff = false;
 // --no-liquid-extend 1 sets MACWater3D::solidTest.noLiquidExtend (an empty cell is never counted liquid).
 int g_reseedInterval = -1;
 bool g_noLiquidExtend = false;
+std::vector<std::pair<std::string, std::string>> g_fixParams;   // --fix-param NAME=VALUE (2026-11-30)
 
 struct Session {
     std::unique_ptr<MACWater3D> sim;
@@ -633,6 +635,44 @@ Session openSession(const RunSpec& r, const Options& opt) {
     if (opt.pocketMinCells >= 0.0f) p.twoPhasePocketMinCells = opt.pocketMinCells;
     if (g_viscousSweepsOff) p.viscosityConverge = false;
     if (g_reseedInterval > 0) p.reseedInterval = g_reseedInterval;
+    if (opt.solverFixes == 1 && !r.twoPhase) {
+        // the eight settings of Water3DSetup::applySolverFixes (src/water3d_setup.cpp, not linked into this tool)
+        p.pressureReflection = 0.9f;
+        p.transferCompensation = 0.8f;
+        p.transferCompensationIters = 2;
+        p.transferCompensationCutCells = 0.0f;
+        p.particlesToWalls = true;
+        p.viscosityPressurePredictor = true;
+        p.densityCorrectsPositions = true;
+        p.reseedAffine = true;
+    }
+    for (const auto& kv : g_fixParams) {   // --fix-param NAME=VALUE (2026-11-30): one of them by name, after --solver-fixes
+        const float x = std::strtof(kv.second.c_str(), nullptr);
+        if (kv.first == "pressureReflection") p.pressureReflection = x;
+        else if (kv.first == "transferCompensation") p.transferCompensation = x;
+        else if (kv.first == "transferCompensationIters") p.transferCompensationIters = (int)x;
+        else if (kv.first == "particlesToWalls") p.particlesToWalls = x != 0.0f;
+        else if (kv.first == "viscosityPressurePredictor") p.viscosityPressurePredictor = x != 0.0f;
+        else if (kv.first == "densityCorrectsPositions") p.densityCorrectsPositions = x != 0.0f;
+        else if (kv.first == "reseedAffine") p.reseedAffine = x != 0.0f;
+        else if (kv.first == "pressureReflectionGravityMove") p.pressureReflectionGravityMove = x != 0.0f;
+        else if (kv.first == "transferCompensationSurfaceBand") p.transferCompensationSurfaceBand = (int)x;
+        else if (kv.first == "transferCompensationMaxShare") p.transferCompensationMaxShare = x;
+        else if (kv.first == "transferCompensationThinOnly") p.transferCompensationThinOnly = x != 0.0f;
+        else if (kv.first == "densityProjection") p.densityProjection = x != 0.0f;
+        else if (kv.first == "useAPIC") p.useAPIC = x != 0.0f;
+        else if (kv.first == "liquidSurfaceByFraction") p.liquidSurfaceByFraction = x != 0.0f;   // 2026-11-30, plan step 45
+        else if (kv.first == "wallGhostMirror") p.wallGhostMirror = x != 0.0f;                   // 2026-11-30, plan step 45
+        else if (kv.first == "filmFloorPressure") p.filmFloorPressure = x != 0.0f;               // 2026-11-30, plan step 46
+        else if (kv.first == "filmFloorFriction") p.filmFloorFriction = x != 0.0f;               // 2026-11-30, plan step 46
+        else if (kv.first == "freeSlipWalls") p.freeSlipWalls = x != 0.0f;
+        else if (kv.first == "filmContactAngleDeg") p.filmContactAngleDeg = x;
+        else if (kv.first == "ghostFluidSurface") p.ghostFluidSurface = x != 0.0f;
+        else if (kv.first == "extrapolationIters") p.extrapolationIters = (int)x;
+        else if (kv.first == "densityDeadBand") p.densityDeadBand = x;
+        else if (kv.first == "flipBlend") p.flipBlend = x;
+        else { std::fprintf(stderr, "--fix-param %s: not known here\n", kv.first.c_str()); std::exit(2); }
+    }
     sim.solidTest.noLiquidExtend = g_noLiquidExtend;
     if (r.twoPhase) {
         // The air fills the box when the mode turns on: the cap must already
@@ -4066,7 +4106,7 @@ void printUsage(const char* argv0) {
         << "       [--emitter-test [--emitter-break NAME]]\n"
         << "       [--solid-test [--solid-break NAME]]\n"
         << "       [--thin-test [--thin-break NAME]] [--thin-explore --thin-case default|2mm|1mm --thin-depth CELLS ...]\n"
-        << "       [--pocket-volume 0|1] [--pocket-tau S] [--pocket-min-cells N]\n"
+        << "       [--pocket-volume 0|1] [--pocket-tau S] [--pocket-min-cells N] [--solver-fixes 0|1] [--fix-param NAME=VALUE]\n"
         << "  Scorecard of the 3D water solver: dam break (Martin & Moyce 1952), sloshing period and decay\n"
         << "  (linear theory), bubble rise speed (Davies & Taylor 1950).  One table at the end plus BENCH lines.\n"
         << "  --quick     one grid per case on the GPU (regression check, half a minute).\n"
@@ -4081,6 +4121,10 @@ void printUsage(const char* argv0) {
         << "  --pocket-volume 0|1  Params::twoPhasePocketVolume: closed air pockets keep their volume (default 1;\n"
         << "              0 = the solver before 2026-11-11 evening); --pocket-tau S its relaxation time in the 1 m box\n"
         << "              (default 0.02), --pocket-min-cells N the smallest pocket held (cells of volume, default 32).\n"
+        << "  --solver-fixes 1  the fixes after plan step 14 (Water3DSetup::applySolverFixes: pressure reflection 0.9,\n"
+        << "              transfer compensation 0.8 x 2, particles to the walls, viscosity pressure predictor, density\n"
+        << "              correction on the positions, affine reseeding) in every single-phase solver; default off (2026-11-30).\n"
+        << "              --fix-param NAME=VALUE changes one of them (or densityProjection, useAPIC) after that.\n"
         << "  --only      run only the runs whose label contains TEXT; --list prints the labels.\n"
         << "  --dump      directory (must exist) that receives the time series of every run as CSV.\n"
         << "  --verbose   per-point comparison with the Martin & Moyce tables.\n"
@@ -4157,6 +4201,14 @@ int main(int argc, char** argv) {
         if (stringArg(argc, argv, "--ptol", text)) opt.pressureTol = std::max(0.0f, std::strtof(text.c_str(), nullptr));
         if (stringArg(argc, argv, "--gravity-limit", text)) opt.gravityStepLimit = std::max(0.0f, std::strtof(text.c_str(), nullptr));
         if (stringArg(argc, argv, "--pocket-volume", text)) opt.pocketVolume = std::atoi(text.c_str()) != 0 ? 1 : 0;
+        if (stringArg(argc, argv, "--solver-fixes", text)) opt.solverFixes = std::atoi(text.c_str()) != 0 ? 1 : 0;
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::string(argv[i]) == "--fix-param") {
+                const std::string kv = argv[i + 1];
+                const std::size_t eq = kv.find('=');
+                if (eq == std::string::npos) { std::fprintf(stderr, "--fix-param wants NAME=VALUE\n"); return 2; }
+                g_fixParams.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
+            }
         if (stringArg(argc, argv, "--emitter-covered", text)) opt.emitterCovered = std::atoi(text.c_str()) != 0 ? 1 : 0;
         if (stringArg(argc, argv, "--pocket-tau", text)) opt.pocketTau = std::max(0.0f, std::strtof(text.c_str(), nullptr));
         if (stringArg(argc, argv, "--pocket-min-cells", text)) opt.pocketMinCells = std::max(0.0f, std::strtof(text.c_str(), nullptr));

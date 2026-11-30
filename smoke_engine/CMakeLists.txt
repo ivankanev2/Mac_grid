@@ -121,6 +121,12 @@ if(SMOKE_BUILD_TOOLS)
   )
   target_link_libraries(Water3DBenchmark PRIVATE smoke_sim)
 
+  # Known-answer advection tests for the dye code alone (2026-11-28): the shared per-cell / per-tracer rules of
+  # Sim/Water3D/water3d_dye_core.h with a prescribed velocity (rotation, LeVeque's swirl): build/Water3DDyeTest.
+  add_executable(Water3DDyeTest
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/water3d_dye_test.cpp
+  )
+
   # A run from the command line with no window (plan step 7): the workspace as set up, frames at exact
   # simulated times, particle state files and check pictures: build/Water3DRun --help.  It shares the
   # viewer's set-up code (src/water3d_setup.cpp) and settings helpers (UI/water3d_settings.cpp, no ImGui).
@@ -130,6 +136,8 @@ if(SMOKE_BUILD_TOOLS)
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/water3d_settings.cpp
   )
   target_link_libraries(Water3DRun PRIVATE smoke_sim)
+  # plan step 15: run.json records the source tree's git state (HEAD, changed files, a hash of the difference)
+  target_compile_definitions(Water3DRun PRIVATE W3DRUN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(ZLIB QUIET)
   if(ZLIB_FOUND)   # compressed check pictures; without zlib they are written uncompressed
     target_link_libraries(Water3DRun PRIVATE ZLIB::ZLIB)
@@ -222,6 +230,7 @@ if(SMOKE_BUILD_GUI)
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/water3d_settings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/smoke_renderer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/water_volume_gpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Renderer/dye_volume_gpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/panels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_widgets.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/UI/ui_inspector.cpp

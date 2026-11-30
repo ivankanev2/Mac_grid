@@ -29,6 +29,7 @@ class MACWater3DBackend;
 //   7. interior-only reseeding, optional relaxation, density raster
 // -----------------------------------------------------------------------------
 namespace water3d_sdf { struct V3; }
+namespace water3d_dye { struct WallBox; }
 
 struct MACWater3D {
     struct Vec3 {
@@ -56,6 +57,13 @@ struct MACWater3D {
         uint8_t phase = 0;
         uint8_t reserved0 = 0;
         uint16_t reserved1 = 0;
+
+        // Ink (plan step 9): two colours, each 0..1, carried with the particle.
+        // The solver never reads them (the flow is the same with and without
+        // ink); they are copied when the particle is sorted or moved
+        // (Params::inkMoved) and set by the ink ports of the emitters.
+        float ink0 = 0.0f;
+        float ink1 = 0.0f;
     };
 
     static constexpr uint8_t kPhaseLiquid = 0;
@@ -155,6 +163,22 @@ struct MACWater3D {
         // Full scorecard of 2026-11-11: 109 of 148 rows pass with it on, 102
         // with it off; the seven rows that change are viscous decay rows.
         bool viscosityWallOnFace = true;
+        // The viscosity solve holds every wall no-slip (a tangential neighbour
+        // in a wall is a zero velocity), whatever freeSlipWalls says: "free
+        // slip" walls are free slip for the transport and the pressure only.
+        // On: the viscosity solve treats every wall as free slip too (zero
+        // shear stress), so a wall has no friction at all (plan step 10: the
+        // Taylor-Green box, whose exact decay needs walls without friction).
+        // Default off: unchanged.
+        bool viscositySlipWalls = false;
+        // Wall friction of SDF solids with SolidSpec::wallFriction (plan step 11, 2026-11-24; single phase only):
+        // the viscosity solve puts the no-slip wall at the solid's true surface (Gibou, Fedkiw, Cheng, Kang 2002,
+        // J. Comput. Phys. 176): a velocity sample whose stencil neighbour lies across the surface takes, instead of
+        // that neighbour, the wall's velocity at the distance theta dx (theta from the exact SDF at the two samples)
+        // with the weight 1 / theta.  NUMERICAL DEVICE: theta is held at least frictionThetaMin, so a sample very
+        // close to the surface does not get a weight of thousands; the wall of such a sample sits at most that far
+        // (in cells) further out.  Chosen by measurement (plan step 11 report).
+        float frictionThetaMin = 0.1f;
         // Convergence of the viscosity solve (2026-11-11).  On (default):
         // the CUDA backend's weighted Jacobi solve takes as many sweeps as
         // its error bound needs for the given alpha = viscosity dt / dx^2
@@ -174,6 +198,9 @@ struct MACWater3D {
         float viscosityRelTol = 1.0e-3f;   // of the step's viscous change, per mode
         float viscosityAbsTol = 1.0e-4f;   // of the velocity
         int viscosityMaxIters = 2000;
+        // Test (plan step 11): the CUDA backend also solves the viscosity with this many sweeps from the same start
+        // and records the largest difference to its own result (MACWater3D::viscosityCheckError).  0: off.
+        int viscosityCheckSweeps = 0;
         // PIC/FLIP blend used only when useAPIC == false (1 = pure FLIP).
         // NUMERICAL DEVICE: the PIC part (1 - blend) pulls each particle's
         // velocity towards the grid's every step, a numerical damping of
@@ -187,6 +214,169 @@ struct MACWater3D {
         // step cap: a step of exactly that size uses flipBlend as written.
         float flipBlend = 0.95f;
         float flipBlendRefTime = 0.01f;
+        // The solver's own damping (fixes after plan step 14, 2026-11-25; single phase with APIC only).
+        // Measured in the Taylor-Green box it has two parts:
+        //  (a) the pressure step after the transport: the particles carry their velocity along a straight
+        //      step and the projection then removes the part the turn made non-solenoidal.  First order in
+        //      time, an energy loss of dt/2 <|(u.grad)u|^2> per second (viscosity dt U^2 / 8 in the box).
+        //      pressureReflection r > 0 hands the particles u + r (u - u_before_projection): with r = 1 half of
+        //      the pressure push acts before the move and half after it (a leapfrog; advection-reflection,
+        //      Zehnder et al. 2018, Narain et al. 2019), second order in time.  The change handed on is gravity's
+        //      and the pressure's together (u before gravity is the reference), so the grid adds dt g / (1 + r)
+        //      and projects with dt / (1 + r): the pressure field stays the physical one and a particle at rest
+        //      carries no velocity.  The particle velocities stored between steps lead the grid's by r / (1 + r)
+        //      of a step's push.
+        //  (b) the transfer itself: APIC's grid -> particle -> grid round trip T filters the velocity every
+        //      step (about 0.02 (k dx)^4 per axis for a wave number k), so the loss per second grows as the
+        //      step shrinks and is large for anything a few cells wide (wall layers, shear layers).
+        //      transferCompensation c > 0 lets the particles read u + c (u - T u) instead of u: one extra
+        //      round trip at the particles' places measures what the transfer will lose and adds it back
+        //      (XPIC(2), Hammerquist & Nairn 2017, at c = 1; the loss becomes its square).  Only on faces the
+        //      projection defined.  Below 1 a share (1 - c) of the loss stays as a margin against the noise
+        //      the correction itself scatters.
+        // NUMERICAL DEVICES both (time integration, transfer); 0 / 0 = the solver before 2026-11-25 to the bit.
+        float pressureReflection = 0.0f;
+        float transferCompensation = 0.0f;
+        // pressureReflectionGravityMove (2026-11-30, plan step 45): the reflection at a FREE SURFACE.  The projection
+        // holds 1 / (1 + r) of the step's gravity (projectionDt) and the particles' velocity gets the rest through the
+        // reflected change, but their MOVE goes through the projected field, which then has only 1 / (1 + r) of
+        // gravity's pressure response: the surface (the particles) lags its own velocity, and a surface wave gains
+        // energy like an oscillator whose position update lags (first slosh mode at 2 mm, r 0.9, 5 ms steps: +12 %
+        // energy per period; the gain is proportional to the step).  On: a second pressure solve of the gravity push
+        // alone, P(g dt / (1 + r)), warm-started from its own last solution, and the particles MOVE through
+        // u + r P(g dt / (1 + r)) = P(u_ref) + P(g dt): divergence-free, with gravity's full response; the velocity
+        // they carry is unchanged.  Needs gravity, the reflection and APIC, single phase.  CUDA backend only (the
+        // CPU step ignores it).  Off by default: the step as before, to the bit.  NUMERICAL DEVICE (time integration).
+        bool pressureReflectionGravityMove = false;
+        // Round trips of the compensation: f_0 = u, f_(n+1) = f_n + c (u - T f_n); 1 = XPIC(2), 2 = XPIC(3), ...
+        // (the loss left is about the (n+1)-th power of the transfer's own at c = 1).  Each costs one transfer
+        // to the particles and back.
+        int transferCompensationIters = 1;
+        // After each round trip the faces inside SDF solids (the wall-friction mirror values the particles next to
+        // a plate read) are rebuilt from the corrected field; off, they keep the uncorrected field's values.
+        // Measured 2026-11-25 and left OFF: the steady profile at tilted plates improves (2.9 -> 1.6 %), but the
+        // wall layer's start-up gets worse (60 deg 1.4 -> 2.0 x water at 20 ms, 5 x at 5 ms; 0 deg 0.8 x, below water).
+        bool transferCompensationGhosts = false;
+        // The share of the compensation that faces touching a cell an SDF solid cuts take (0 = they keep the plain
+        // field, 1 = like every other face).  Measured 2026-11-25 at tilted plates (2 mm, water, 20 ms), share 0 / 1:
+        // steady profile between the plates 1.4 % / 3.0 % off (with 1 the effective wall sits about 0.1 cell in the
+        // water; at 5 ms 2.9 % / 6.0 %, at 4 mm cells 3.9 % / 9.3 %), the wall layer's start-up 2.0 / 1.4 x water,
+        // the dataset piece's fields against 1 mm within 3-9 % of each other.  0 is the default: the wall stays where
+        // the wall-friction links put it (reports/fixes-after-step14-2026-11-25.md).
+        float transferCompensationCutCells = 0.0f;
+        // transferCompensationSurfaceBand N (2026-11-30, the rig's impact rebound): no compensation on faces within N cells
+        // (26-neighbourhood) of an air cell.  The round trip T measures the transfer's filtering only where the kernel's
+        // particles surround the face; at a free surface, in a thin sheet or where a jet meets the water the support is
+        // one-sided, T f - f is a sampling artefact, and c (f - T f) sharpens it into overshoots: with the pressure
+        // reflection the jets' impact threw particles at up to 2 m/s (bound about 1.05) and on its own it let a loose
+        // film run ahead on a dry floor.  0 = off (compensation on every face the projection defined, as before).
+        // NUMERICAL DEVICE (transfer).
+        int transferCompensationSurfaceBand = 0;
+        // transferCompensationThinOnly (2026-11-30): the band only where water is thin, i.e. a cell within the band of air
+        // AND within the band of a solid (a sheet on the floor, the waterline at a wall); a deep pool's surface keeps the
+        // compensation.  Needs transferCompensationSurfaceBand > 0.  Off: the band near all air.
+        bool transferCompensationThinOnly = false;
+        // transferCompensationMaxShare L (2026-11-30, the rig's impact rebound): each round trip's correction on a face is
+        // bounded to L times the local speed (the target field's three components at the face; one round trip: its own
+        // component).  The compensation exists to restore the transfer's filtering of a resolved field, about
+        // 0.02 (k dx)^4 per axis per step; a correction as large as the velocity itself (a jet meeting the floor or the
+        // pool, a sheet thinner than a cell) is sharpening, not compensation, and fed the impact rebound.  The grid's
+        // projected motion is not touched.  0 = no bound (as before).  NUMERICAL DEVICE (transfer).
+        float transferCompensationMaxShare = 0.0f;
+        // Particles are held half a cell off every box wall (a particle on the plane loses its speed towards
+        // the wall each step, the first half cell stays empty and the transfer there is one-sided: in the
+        // Taylor-Green box that band was the whole remaining loss per step once the two devices above were on).
+        // particlesToWalls: the bound at a closed box wall is the wall itself (0.01 cell off it, as in front of
+        // an inflow face since step 13).  NUMERICAL DEVICE (where the particle sampling ends).  Off = before.
+        bool particlesToWalls = false;
+        // liquidSurfaceByFraction (2026-11-30, plan step 45: the loss at a free surface).  The liquid mask marks every
+        // cell that holds a particle, but the ghost-fluid surface (ghostFluidTheta) puts the surface where the mass
+        // splat's liquid fraction crosses 0.5.  A surface cell under half full is then a liquid cell with theta
+        // clamped to its minimum: the surface the pressure sees jumps half a cell up when the first particle enters
+        // the cell above and stays there until that cell is half full.  On: a cell under half full that touches
+        // air and touches a cell at least half full is air in the step (pressure, gravity, viscosity, the
+        // extrapolation that its particles read), so the mask and theta agree on one surface, the splat's 0.5
+        // level.  Sparse water away from resolved water (drops, films) keeps the old rule.  Single phase, needs
+        // ghostFluidSurface.  NUMERICAL DEVICE (where the free surface is).  Off = before, to the bit.
+        bool liquidSurfaceByFraction = false;
+        // wallGhostMirror (2026-11-30, plan step 45: why particlesToWalls blew up in the rig).  A particle on a box wall
+        // reads (quadratic kernel) the first layer of velocity faces inside the wall with weight up to 0.5 per axis.
+        // Those faces hold the extrapolated value, or 0 where they are "deep" (the edge where two walls meet, held at
+        // zero even with free-slip walls).  A particle at a dry floor-side-wall edge then saw a one-sided field, its
+        // APIC gradient grew (du/dz -1,100 1/s), its own transfer pushed larger values onto the open faces and it
+        // sped up every step (1.7 -> 4.2 m/s in 8 steps; with the pressure reflection the gain was larger: 4,000 m/s).
+        // On: before the particles read the field, the first ghost layer behind every closed box wall is the mirror
+        // image of the open side: the tangential components even (free-slip walls) or odd (no-slip walls), the wall-
+        // normal component odd about the wall face (2 u_wall - u_mirror, so an inflow face keeps its value).  Corners
+        // combine the mirrors.  The open top and the outlet side (Params::openTop, outletPlusX) have no ghosts.
+        // Single phase.  NUMERICAL DEVICE (the wall's ghost values, i.e. where a particle's sampling ends); meant with
+        // particlesToWalls.  Off = before, to the bit.
+        bool wallGhostMirror = false;
+        // Water thinner than half a cell on the floor (2026-11-30, plan step 46; plan row 17 "film pressure").  At 2 mm
+        // cells the sheet the jets throw on the dry floor is 0.1-1 mm deep.  The pressure solve counts its cells as liquid
+        // whose surface (ghost theta) sits at the clamp 0.05 of a cell: every rim and dry hole of such a sheet is pushed
+        // at about g, whatever its depth (shallow water: g h / dx), so the sheet runs ahead and never rests; and a
+        // one-cell no-slip floor (freeSlipWalls off) brakes the 2-4 mm body as hard as the sheet (the rig's body front
+        // ran at ~0.2 m/s; a real fed front at this flow runs 0.4-0.7 m/s).
+        // filmFloorPressure: a cell of the first open row over the box floor whose column holds less than half a cell
+        // of water (counted from the particles: depth h = N V_p / dx^2 up the column to the first empty cell) is air in
+        // the pressure solve; the faces between such cells (or a dry cell) get the shallow-water push -g dh/dx instead.
+        // filmFloorFriction: the floor's friction on the first row of faces over the box floor from a laminar film,
+        // tau = 3 mu u / h (the half-parabola of a fully developed film of depth h; Nusselt), applied implicitly to that
+        // row as a force on min(h, dx) of water: u /= 1 + 3 nu dt / (h min(h, dx)).  A 0.3 mm sheet is braked at 33 1/s,
+        // a 3 mm layer at 0.3 1/s.  Meant with free-slip box walls (the model is the floor's friction).
+        // Single phase, CUDA backend only (Water3DRun refuses them on the CPU).  PHYSICS (shallow water, laminar film
+        // friction) applied with a NUMERICAL DEVICE (the depth from the particle count; fully developed profile assumed:
+        // a film younger than h^2 / nu has more friction than this).  No surface tension or contact line: a sheet
+        // thinner than a puddle (2 l_c sin(theta / 2), ~3 mm on glass) still spreads, slowly.  Off = before, to the bit.
+        bool filmFloorPressure = false;
+        bool filmFloorFriction = false;
+        // filmContactAngleDeg (2026-11-30, plan step 46; with filmFloorPressure): the smallest contact-line rule.  At a
+        // film's dry edge the push is the spreading force per unit length, rho g h^2 / 2 - sigma (1 - cos theta), on the
+        // edge's water (theta: the advancing contact angle; sigma: Params::surfaceTension, or 0.072 N/m if that is 0), and
+        // never backwards (the line is pinned, not pulled back): a sheet thinner than the puddle depth
+        // 2 l_c sin(theta / 2) does not spread by its own weight.  0 = no capillary term (the plain shallow-water push).
+        // PHYSICS (the puddle balance; de Gennes, Brochard-Wyart & Quere 2004, ch. 2) with an ASSUMED angle (not measured).
+        float filmContactAngleDeg = 0.0f;
+        // rimSpillHeight (2026-11-30, plan step 60: open air above the rig's rim): the box's -x and both z walls are the
+        // trough's glass only up to this height above the box's inner floor (m); above it the grid goes on as open air.
+        // A liquid particle above that height that reaches half a cell from one of those walls has gone over the glass:
+        // it is removed and counted in particlesSpilledRim (not in particlesLeftDomain), as is one that leaves through
+        // the open top.  The +x side is the outlet (Params::outletPlusX) as before.  Single phase, CUDA backend only.
+        // MODEL CHOICE (the spilled water is not followed outside the trough).  0 = off (as before).
+        float rimSpillHeight = 0.0f;
+        // Reseeding moves a particle from a crowded interior cell to a sparse neighbour; the created particle
+        // took the trilinear grid velocity and a zero affine matrix: a PIC-like reset of that particle, a small
+        // damping wherever particles are moved (0.07 x water in the Taylor-Green box once the rest was fixed).
+        // reseedAffine: it reads its velocity and its affine matrix from the field every other particle read
+        // this step, with the transfer's own kernel.  NUMERICAL DEVICE.  Single phase with APIC.  Off = before.
+        bool reseedAffine = false;
+        // The viscosity is solved before the pressure, so a no-slip wall the viscosity holds at rest ends
+        // the step with a slip of (the step's pressure push along the wall): 1.4 % of the gap speed at the
+        // channel's plates, 7.4 % in the worst places (step 12).  viscosityPressurePredictor: the last
+        // step's pressure push (scaled to this step's dt) is added before the viscosity solve and taken out
+        // again after it, so the viscosity holds the wall for the field the projection is about to make;
+        // the slip left is the change of the push from one step to the next (incremental pressure
+        // correction, Goda 1979 / van Kan 1986, written so the pressure solve itself is untouched).
+        // NUMERICAL DEVICE (time splitting).  Single phase.  Off = before.
+        bool viscosityPressurePredictor = false;
+        // Subgrid turbulence model (2026-11-29; 0 = off, the default: the solver before, to the bit).  An eddy
+        // viscosity nu_t = (C dx)^2 D(g), g = grad u, added as the stress 2 nu_t S, S = (g + g^T) / 2 (full tensor,
+        // explicit) after the viscosity solve, before the projection.  A PHYSICAL MODEL of the eddies smaller than a
+        // cell (the effect of motion the grid cannot hold), not resolved physics.  Single phase, card only (the CPU
+        // step ignores it).  No model in a cell next to a wall, a plate or a cut cell (the grid's velocity there mixes
+        // the walls' mirror values; both operators below go to zero at a resolved wall anyway).
+        //   1 = WALE (Nicoud & Ducros 1999, Flow Turbul. Combust. 62:183-200; written as in Ducros, Nicoud &
+        //       Poinsot 1998, eqs. 3.1 and 5.2): D = (Sd:Sd)^(3/2) / ((S:S)^(5/2) + (Sd:Sd)^(5/4)),
+        //       Sd = (g g + (g g)^T) / 2 - tr(g g) I / 3; C = 0.5.  Zero for pure shear, NOT zero for solid-body
+        //       rotation (about 0.9 x the rotation rate: Baya Toda et al. 2010, table 1), so it damps laminar vortices.
+        //   2 = sigma model (Baya Toda, Cabrit, Balarac, Bose, Lee, Choi & Nicoud 2010, CTR Summer Program, eq. 2.3;
+        //       Nicoud et al. 2011, Phys. Fluids 23:085106): D = s3 (s1 - s2)(s2 - s3) / s1^2 with s1 >= s2 >= s3 the
+        //       singular values of g; C = 1.5.  Zero for any two-dimensional flow, pure shear, solid-body rotation and
+        //       axisymmetric or isotropic expansion; cubic in the wall distance.
+        int subgridModel = 0;
+        float subgridConstant = 0.0f;    // the model's C; 0 = the published one (WALE 0.5, sigma 1.5)
+        float subgridMaxCfl = 0.1f;      // NUMERICAL DEVICE: nu_t dt / dx^2 is held at or below this (explicit step; counted)
 
         // Zhu & Bridson recommend 8 particles per cell (2x2x2) in 3D.
         int particlesPerCell = 8;
@@ -239,6 +429,27 @@ struct MACWater3D {
         // pressure solve and particles that cross it leave the domain
         // (counted in Stats::particlesLeftDomain).  Closed = ceiling wall.
         bool openTop = false;
+        // The liquid fills the box (single phase): a closed box completely
+        // full of water, or a closed conduit with an inlet and an outlet.
+        // Every open cell is liquid, also one that holds no particle: with
+        // no air in the box such a cell is a gap in the particle sampling,
+        // not a cavity.  Off, a gap of more than kEnclosedVoidCells cells is
+        // an air cell, p = 0 inside the water: a strained full box opened
+        // slabs of empty cells through its depth (lattice seeding, 2026-11-23)
+        // and the liquid around them ran at 1-4 m/s (step 7 channel).
+        // solidTest.noLiquidExtend switches it off too.
+        bool liquidFillsBox = false;
+        // Outlet on the +x side of the box (single phase; plan step 8,
+        // 2026-11-23): the wall cells at x max inside the box's cross-section
+        // are open cells at fixed pressure (p = 0, air cells in the solve) and
+        // a particle that reaches them leaves (counted in
+        // Stats::particlesLeftDomain, like the open top).  With
+        // ghostFluidSurface on, the p = 0 plane follows the particle count of
+        // the last cell (theta); off, it sits at the outlet cells' centres.
+        // Gravity is not balanced there (p = 0 at every height): a conduit
+        // with an outlet runs with gravity folded into the pressure (gravity
+        // 0, uniform water, no free surface).
+        bool outletPlusX = false;
         bool useAPIC = true;
         // Free-slip walls: faces running along a solid wall carry the
         // extrapolated fluid velocity (see water3d_internal::classifyFace).
@@ -259,6 +470,37 @@ struct MACWater3D {
         float densityRelaxTime = 0.08f;   // s in the reference box (referenceBoxSize); the error decays with this time constant (floored at 4 dt)
         float densityDeadBand = 0.10f;    // relative error ignored (particle count noise)
         float densityMaxError = 1.0f;     // clamp of the relative error fed to the solve
+        // Inlets and the density projection (plan step 13, 2026-11-25; step
+        // 12 found the device moving the flow along a conduit: 0.93 Q behind
+        // the inlet rising to 1.015 Q at the outlet).  Both on by default;
+        // both off = the behaviour before, to the bit.
+        // inflowParticlesToFace: in front of an emitter's inflow face on the
+        // box border, particles may sit between the face and the half cell
+        // the walls otherwise keep them from (water3d_common.h,
+        // inflowAxisBounds), so the inlet's first cell fills.
+        bool inflowParticlesToFace = true;
+        // The density projection as a second solve whose push moves the PARTICLES only (fixes after plan
+        // step 14, 2026-11-25; the position form of Kugelstadt et al. 2021).  Off: the target divergence is
+        // part of the one pressure solve, so the grid velocity carries the correction: it is not
+        // divergence-free, the flow through a conduit's sections changes along it (pipe scene 0.972 Q, slot
+        // with a plenum +3.7 %), the pressure carries the correction's noise, and the particles' velocities
+        // take the push too.  On: the pressure solve is the plain projection (the velocity field is
+        // divergence-free to its tolerance), a second solve on the same matrix gives the correction field
+        // from the density target alone, and the particles' positions are moved through velocity +
+        // correction while their velocities are read from the velocity only.  Costs one more solve per step.
+        // NUMERICAL DEVICE.  Single phase.
+        bool densityCorrectsPositions = false;
+        // densityMeanWithOutlet: the global mean-error term of the density
+        // target (densityTargetDivergence: meanErr) in full also when the box
+        // has an outlet (Params::outletPlusX).  Off (the default): with an
+        // outlet only the part of the mean error beyond +-densityMeanOutletBand
+        // acts.  A uniform expansion at the noise level (the duct: |mean| under
+        // 5e-5) only pushes water out of the outlet and put its pressure (about
+        // 0.2 Pa over 0.5 m, 10 x the laminar drop at water) into the field;
+        // a real offset (the slot with a plenum: one-sided corrections at the
+        // cut cells drift the mean to -0.5 %) is still taken back.
+        bool densityMeanWithOutlet = false;
+        float densityMeanOutletBand = 5.0e-4f;   // relative; the dead band of the global term with an outlet
 
         // MultiFLIP two-phase mode (Boyd & Bridson 2012, Water3D/water3d_twophase.h):
         // the air is a second incompressible fluid with its own particles and
@@ -652,11 +894,220 @@ struct MACWater3D {
 
     std::vector<Particle> particles;
 
+    // Plan step 15 (ground truth, Water3DRun --truth): keep a copy of the face velocity as the projection left it
+    // (boundary values set, extrapolated into the faces no liquid cell defines), taken just before the SDF solids'
+    // face constraint writes into u, v, w the closed faces' tangential velocity and, with wall friction, the
+    // velocity mirrored through the solid's surface on open faces whose centre lies in the solid (constrainSolidFaces:
+    // the field the particles read there, not the divergence-free one).  Single-phase steps of both backends; the
+    // card's copy comes to the host with syncHostAll.  Off by default: nothing is kept, the step is unchanged.
+    // Empty until a step ran with the switch on.
+    bool keepProjectedField = false;
+    std::vector<float> projectedU, projectedV, projectedW;
+    // With keepProjectedField (2026-11-30, value files): the projection's own cell types (0 air, 1 fluid, 2 solid or an
+    // outlet cell shut for that solve) and its target divergence [1/s] (density projection + emitter sources; 0 without
+    // them), taken right after the projection's last solve.  The divergence the solver reports
+    // (Stats::postProjectionMaxDivergence) is |div - target| over these fluid cells, faces next to a type-2 cell counted 0.
+    std::vector<uint8_t> projectedCellType;
+    std::vector<float> projectedDivTarget;
+
     float targetMass = 0.0f;
     float desiredMass = -1.0f;
     int particlesLeftDomain = 0;   // outflow through the open top since the last reset
+    int particlesSpilledRim = 0;   // Params::rimSpillHeight: liquid particles removed over the rim (and through the open top)
     int reseededLastStep = 0;      // particles spawned / deleted by the last reseeding pass
     int thinnedLastStep = 0;
+
+    // Ink (plan step 9).  A port is a rectangle on an emitter's face: a
+    // particle that emitter creates with its face point inside the rectangle,
+    // at an emission time when the port is open, gets ink 1 of the port's
+    // colour.  The time is the particle's own emission time inside the step,
+    // so a pulse edge falls between two particles, not on a step boundary
+    // (the step itself is never split: the flow stays what it is without ink).
+    struct InkPort {
+        int emitter = 0;          // index into the emitters
+        float lo[3] = {0, 0, 0};  // grid metres; only the two axes in the face are tested
+        float hi[3] = {0, 0, 0};
+        int colour = 0;           // 0 or 1 (ink); 0, 1 or 2 for the dye's ports (its channel)
+        float start = 0.0f;       // s (simulated, emitter clock)
+        float on = 0.0f, off = 0.0f;   // s; off <= 0: continuous from start
+        // Round (2026-11-28): the port is the ellipse inside the rectangle lo..hi (a circle when it is square)
+        // instead of the whole rectangle: the dye's "jets" layout.  The ink's ports honour it too.
+        bool round = false;
+        // The point (a, b) of the face (the two axes of the face, grid metres) lies in the port.
+        bool covers(int axisA, int axisB, float a, float b) const {
+            if (a < lo[axisA] || a >= hi[axisA] || b < lo[axisB] || b >= hi[axisB]) return false;
+            if (!round) return true;
+            const float ra = 0.5f * (hi[axisA] - lo[axisA]), rb = 0.5f * (hi[axisB] - lo[axisB]);
+            if (!(ra > 0.0f) || !(rb > 0.0f)) return false;
+            const float da = (a - 0.5f * (lo[axisA] + hi[axisA])) / ra, db = (b - 0.5f * (lo[axisB] + hi[axisB])) / rb;
+            return da * da + db * db <= 1.0f;
+        }
+        bool openAt(double t) const {
+            if (t < (double)start) return false;
+            if (!(off > 0.0f)) return true;
+            const double period = (double)on + (double)off;
+            return std::fmod(t - (double)start, period) < (double)on;
+        }
+    };
+    std::vector<InkPort> inkPorts;
+    // How a particle the reseeding moves gets its ink (the deleted particle
+    // sits one cell away from the new one): keep = the deleted particle's ink
+    // (exact bookkeeping, the ink jumps up to one cell); nearest = the ink of
+    // the nearest particle already in the new cell (sharp edges, not exact;
+    // the deleted one's when the cell is empty).  Deliberate errors for the
+    // gate: zero = the moved particle loses its ink; blend = the mean of the
+    // two (mixes colours).  Default nearest (2026-11-24): in the channel the
+    // reseeding moves every particle about 3 times in 30 s, inked ones as
+    // often as the rest, and keep then spreads the ink by a cell per move
+    // (14 % more inked cells after 30 s); nearest misses the bookkeeping by
+    // 1.2-1.8 % of the ink put in over 30 s.
+    enum class InkMoved : int { Keep = 0, Nearest = 1, Zero = 2, Blend = 3 };
+    InkMoved inkMoved = InkMoved::Nearest;
+    bool inkEnabled = false;       // ink work on (ports set): reseeding passes ink, the counters run
+    bool inkTestUnsorted = false;  // deliberate error (CUDA): the sort leaves the ink where it was
+    bool inkTestSkip = false;      // deliberate error: a port inks only every other particle it creates (holes)
+    // Bookkeeping since the last reset, per colour (particles x ink): put in
+    // by the ports, left through the outlet or the open top, and the
+    // reseeding's moves (all, and those whose deleted particle held ink).
+    double inkEmitted[2] = {0.0, 0.0};
+    double inkLeft[2] = {0.0, 0.0};
+    long long reseedMovesTotal = 0, reseedMovesInked = 0;
+    // Params::subgridModel (2026-11-29): the eddy viscosity since the caller last cleared these (card steps): the
+    // largest value, the sum over the cells where the model is on and their count, the cells held at subgridMaxCfl.
+    double subgridNuMax = 0.0, subgridNuSum = 0.0;
+    long long subgridCells = 0, subgridClamped = 0, subgridSteps = 0;
+    void resetSubgridCounters() { subgridNuMax = subgridNuSum = 0.0; subgridCells = subgridClamped = subgridSteps = 0; }
+    void resetInkCounters() {
+        inkEmitted[0] = inkEmitted[1] = inkLeft[0] = inkLeft[1] = 0.0;
+        reseedMovesTotal = reseedMovesInked = 0;
+    }
+
+    // Dye (2026-11-27; Water3D/water3d_dye_core.h has the scheme): a smooth passive concentration, two colour
+    // channels each 0..1, on a regular grid dyeFactor times finer than the water grid, carried every step by the
+    // water's velocity as the projection left it (the field plan step 15 stores, inlet faces set) with a plain
+    // semi-Lagrangian step (dyeMacCormack: the MacCormack correction instead, a comparison switch).  The inlet's wall cells hold the layout of dyePorts (the ink's port records: a dye cell
+    // behind the inlet face takes colour c where a port of colour c open at the step's middle time covers its
+    // centre, in the two axes of the face; emitter 0's x face), the outlet's wall cells let it leave, solids hold
+    // none.  The flow never reads it.  Single phase only (dyeActive).  Off by default: nothing is allocated and
+    // the step is unchanged.  CUDA: the field lives on the card (syncHostDye / dyeField copy it back).
+    bool dyeEnabled = false;
+    // Colour channels per dye cell (2026-11-28; 2 before): 0, 1, 2, shown as red, green, white.  A dye port's
+    // `colour` is its channel; a layout uses the first two or all three.  Every per-colour array below has 3 entries.
+    static constexpr int kDyeChannels = 3;
+    int dyeFactor = 2;                // dye cells per water cell per axis, 1 or 2 (a change clears the dye)
+    // false (default): the plain semi-Lagrangian step: each new value is a weighted mean of old values (bounded with no
+    // limiter, blurs).  true: the MacCormack correction with the revert rule (half the blur, but in sparse dye the rule
+    // only ever stops values below 0, so it creates dye: +23 % of the dye put in after 12 s with one line, 2026-11-27).
+    bool dyeMacCormack = false;
+    // Scheme (2026-11-28).  1 (default): tracer particles: the dye is carried by particles of its own (not the water's
+    // FLIP particles; the reseeding never touches them), born at the inlet where the layout has dye, moved every step
+    // through the projected velocity (RK2, the field's mean over the step at the half-way point), removed past the
+    // outlet.  (The field after the solids' face constraint, the one the water's particles are moved with, was tried
+    // on 2026-11-28: it is not divergence-free in the cut cells and piled 4 x more tracers onto the plates.)  Nothing is ever averaged with a neighbour, so there is no numerical diffusion; the dye grid's value
+    // is the count of tracers in the dye cell / dyeTracersPerAxis^3 (sampling noise instead of blur; can pass 1).
+    // 0: the grid scheme of 2026-11-27 (semi-Lagrangian; blurs an edge to 5.7 mm in 80 mm), kept for comparison.
+    // A change clears the dye.  No physical diffusion in either (real dye: about 4e-10 m^2/s, below the dye cell).
+    int dyeScheme = 1;
+    int dyeTracersPerAxis = 2;        // tracers per dye cell along each axis where the water comes in dyed (1..3; 2 = 8 per dye cell)
+    // How the tracers are counted into the dye grid (water3d_dye::tracerShares).  true (default): each tracer is
+    // shared between the 8 nearest dye cells (tent weights; edges 1.1 dye cells wide, about half the grain).  false:
+    // each counts in its own dye cell (edges 0.8 cells wide, more grain).  The tracers themselves are the same.
+    bool dyeDepositTent = true;
+    // The tracers next to SDF solids (2026-11-28, water3d_dye::tracerVelocity): within this many water cells of a
+    // solid's surface the part of the tracer's velocity along the surface's normal is rebuilt (zero on the surface,
+    // linear up to the value at the band's edge), so the interpolated field carries no tracer into a plate.
+    // NUMERICAL DEVICE of the interpolation; the flow is not touched.  0 (default): off.  Measured 2026-11-28 with
+    // all water dyed (Water3DRun --dye-fill, 10 s): 2 cells of band made the build-up at the plates worse (cells
+    // within 2 mm of a plate read 1.37 on average, 27 % of them above 1.5; without it 1.00, 11 % above 1.5, 16 %
+    // under 0.5): the straight-line normal velocity does not fit the slow water the solver holds next to a plate.
+    // Kept as an experiment switch only; dyeFluxForm is what removes the build-up.  Takes effect at the next step.
+    float dyeWallBandCells = 0.0f;
+    // Tracers the push-out put back on a solid's surface since the last clear (with the band: hardly any).
+    long long dyeTracersPushed = 0;
+    // How the tracers read the velocity (2026-11-28, water3d_dye_core.h).  1 (default): the divergence-free
+    // interpolation (a quadratic B-spline along each component's own axis, linear across it; the wall cells of the
+    // tracers' copy hold the mirror image of the water beside the wall): the field the tracers move with is
+    // divergence-free at every point where the grid's is, so they neither bunch nor thin out.  0: trilinear with
+    // the wall cells as the water's particles read them (the scheme of 2026-11-27: tracers clustered in the wakes
+    // and in the dye cell at a wall the water moves towards), kept for comparison.  Takes effect at the next step.
+    int dyeTracerInterp = 1;
+    // On the graphics card the tracers are put in the order of the water cells they are in every this many steps
+    // (0: never).  Speed only: a tracer's slot means nothing, each tracer moves exactly as without it (2026-11-28).
+    int dyeTracerSortInterval = 16;
+    // The volume flux (2026-11-28, water3d_dye::mirroredFace): the tracers read velocity x open face fraction, the
+    // quantity the pressure solve makes divergence-free in the cells an SDF solid cuts, so the dye neither piles up
+    // on a plate nor thins out in front of it.  The cut cells then act as a layer the water seeps through: within a
+    // cell of a plate the dye moves slower than the solver's velocity, and tracers may sit up to dyeSolidDepthCells
+    // inside the plate's surface (not drawn, not exported; they count in the tracer totals).  false: the plain
+    // velocity, tracers pushed back onto the surface (before).  Takes effect at the next step.
+    bool dyeFluxForm = true;
+    float dyeSolidDepthCells = 1.5f;   // how far inside an SDF solid's surface a tracer may sit with the volume flux, water cells
+    bool dyeTracersOn() const { return dyeScheme != 0; }
+    int dyeTracersPerAxisClamped() const { return dyeTracersPerAxis < 1 ? 1 : (dyeTracersPerAxis > 3 ? 3 : dyeTracersPerAxis); }
+    float dyeTracerSpacing() const { return dyeCellSize() / (float)dyeTracersPerAxisClamped(); }   // m; each tracer stands for spacing^3 of dyed water
+    // Tracers born at the inlet / gone through the outlet since the last clear, per colour; births refused because
+    // the store was full (its size: the open dye cells x tracers per cell x 1.15); slots in use; the store, MB.
+    long long dyeTracersIn[3] = {0, 0, 0}, dyeTracersOut[3] = {0, 0, 0};
+    long long dyeTracersDropped = 0;
+    long long dyeTracerSlots = 0;
+    double dyeTracerStoreMB = 0.0;
+    // Dye with a free surface (2026-11-29, plan row 48 as far as the rig's start-empty mode needs it; off by default):
+    // the tracers ride the velocity the projection left, which is extrapolated into the air next to the water, so a
+    // tracer can end a step outside the water (above a splash, beside a thin jet).  On: a tracer whose water cell is not
+    // liquid and has no liquid cell among its 26 neighbours after its step has left the water; it is removed and
+    // counted per colour in dyeTracersLost (the bookkeeping stays exact: in = inside + out + lost).  Off (default): no
+    // such rule (the full channel: every open cell is water); the step is unchanged.  NUMERICAL DEVICE (it keeps the
+    // dye where the water is; real dye cannot leave the water either).
+    bool dyeFreeSurface = false;
+    long long dyeTracersLost[3] = {0, 0, 0};
+    long long dyeTracersAlive() const { return dyeTracersIn[0] + dyeTracersIn[1] + dyeTracersIn[2] - dyeTracersOut[0] - dyeTracersOut[1] - dyeTracersOut[2]
+                                               - dyeTracersLost[0] - dyeTracersLost[1] - dyeTracersLost[2]; }
+    // The tracers themselves for writing them out (the tracer scheme): 4 floats each, x, y, z in grid metres and the
+    // colour channel (0 | 1 | 2).  On the card they are downloaded first (16 bytes each).
+    const std::vector<float>& dyeTracers();
+    std::vector<InkPort> dyePorts;
+    // Bookkeeping since the last clear, per colour, in m^3 of dye at concentration 1: put in through the inlet
+    // plane, left through the outlet plane (face velocity x area x dt x value, per step).
+    double dyeEmitted[3] = {0.0, 0.0, 0.0};
+    double dyeLeft[3] = {0.0, 0.0, 0.0};
+    float dyeLastStepMs = 0.0f;       // the last dye step (card: kernel time; CPU: wall time), ms
+    long long dyeSteps = 0;
+    bool dyeActive() const { return dyeEnabled && !params.twoPhase; }
+    // The dye grid of the current setting (cells along x, y, z; cell size in m; cells in all).
+    int dyeNx() const { return nx * dyeFactorClamped(); }
+    int dyeNy() const { return ny * dyeFactorClamped(); }
+    int dyeNz() const { return nz * dyeFactorClamped(); }
+    float dyeCellSize() const { return dx / (float)dyeFactorClamped(); }
+    long long dyeCellCount() const { return (long long)dyeNx() * dyeNy() * dyeNz(); }
+    // Memory the dye takes on the backend that runs it (three 2-channel float fields, the cell types, the
+    // velocity copy, the inlet layout), MB.
+    double dyeMegabytes() const;
+    // Concentration 0 everywhere, counters 0 (the flow is not touched).
+    void clearDye();
+    // The host copy of the dye, kDyeChannels floats per dye cell (colour 0, 1, 2), index i + dyeNx() (j + dyeNy() k);
+    // empty before the first dye step.  On the card it is downloaded first (about 47 MB at factor 2).
+    const std::vector<float>& dyeField();
+    // Dye cell types (water3d_dye::kFluid / kSolid / kInlet / kOutlet), same index; empty before the first step.
+    const std::vector<uint8_t>& dyeCellTypes() const { return dyeFlags; }
+    // Dye inside (m^3 at concentration 1: the sum over the open dye cells of value x cell volume) and the
+    // smallest and largest value of any open dye cell, per colour; sumHi: the largest sum of the colours of a cell
+    // (at most 1 where the water came in dyed).  On the card reduced there (nothing copied).
+    void dyeTotals(double inside[3], float lo[3], float hi[3], float* sumHi = nullptr);
+    // Display only: per (i, j) of the dye grid (i fastest) the mean over the open dye cells whose centre lies in
+    // zLo <= z <= zHi (grid metres) of colour 0, 1, 2 and the share of open cells in that range (0 = all solid):
+    // kDyeChannels + 1 = 4 floats per pixel, dyeNx() x dyeNy().  On the card computed there; only the image is copied.
+    void dyeSlabImage(float zLo, float zHi, std::vector<float>& out);
+    // Display only (the viewer's dye volume, 2026-11-28): the counted dye as 4 bytes per dye cell (red, green, white
+    // x 127.5; 255 where the cell is water, else all 0), index as dyeField().  dyeBlitToGL: the CUDA backend writes
+    // it straight into the given OpenGL 3D texture (RGBA8, dyeNx() x dyeNy() x dyeNz(); no host copy; the OpenGL
+    // context must be current); false on the CPU backend or without interop: the caller then takes
+    // dyeDisplayVolume (the host copy; on the card the field is downloaded first) and uploads it itself.
+    // occupancy (optional, with occBlock > 0): which blocks of occBlock^3 dye cells hold dye or lie within two cells
+    // of dye (255, else 0; occDims[3] the block counts, x fastest), for the viewer's march to pass over clear water.
+    bool dyeBlitToGL(unsigned int texture, std::vector<unsigned char>* occupancy = nullptr, int occBlock = 0, int occDims[3] = nullptr);
+    void dyeDisplayVolume(std::vector<uint8_t>& rgba);
+    // Test (Water3DRun --dye-fill): the whole channel dyed at once with tracers of one colour (see water3d_dye.h).
+    void dyeFillTracers(int channel);
 
     int stepCounter = 0;
     BackendPreference backendPreference = BackendPreference::Auto;
@@ -711,6 +1162,26 @@ struct MACWater3D {
     float effectiveFlipBlendRefTime() const { return std::max(0.0f, params.flipBlendRefTime) * boxTimeScale(); }  // s
     // The PIC/FLIP blend one step of length `stepDt` uses (Params::flipBlend).
     float flipBlendForStep(float stepDt) const;
+    // Params::pressureReflection / transferCompensation in use (single phase with APIC), else 0.
+    float pressureReflectionInUse() const { return (params.useAPIC && !params.twoPhase) ? std::max(0.0f, std::min(1.0f, params.pressureReflection)) : 0.0f; }
+    float transferCompensationInUse() const { return (params.useAPIC && !params.twoPhase) ? std::max(0.0f, std::min(1.0f, params.transferCompensation)) : 0.0f; }
+    // The projection's time step: with the reflection the grid applies 1 / (1 + r) of the pressure push (the
+    // particles carry the rest), so the pressure field stays the physical one.
+    float projectionDt() const { const float r = pressureReflectionInUse(); return r > 0.0f ? dt / (1.0f + r) : dt; }
+    bool pressurePredictorOn() const { return params.viscosityPressurePredictor && !params.twoPhase; }
+    // Params::densityCorrectsPositions in use.
+    bool densitySeparateOn() const { return params.densityProjection && params.densityCorrectsPositions && !params.twoPhase && params.particlesPerCell > 0; }
+    // The transfer back to the particles reads the combined field (uDelta) instead of u.
+    bool transferFixOn() const { return pressureReflectionInUse() > 0.0f || transferCompensationInUse() > 0.0f; }
+    // A particle's velocity and affine matrix from face fields with the transfer's kernel (as gridToParticles).
+    void sampleApic(Particle& p, const std::vector<float>& fu, const std::vector<float>& fv, const std::vector<float>& fw) const;
+    // Params::transferCompensation: uDelta += c (target - T uDelta) on the faces the projection defined, `iters`
+    // times (stepCpu); the target is uDelta on entry.
+    void compensateTransfer(float c, int iters);
+    // The faces the projection defined (as the extrapolation's seed): next to a liquid cell and not closed by an SDF solid.
+    bool faceDefinedByProjection(int axis, int i, int j, int k) const;
+    bool faceTouchesCutCell(int axis, int i, int j, int k) const;   // Params::transferCompensationCutCells
+    void extrapolateReflectedChange();   // Params::pressureReflection: uDelta into the faces behind walls
     // Params::waterDissipation as a removal rate of liquid particles, 1/s
     // (0 = off): the fraction kept after t seconds is exp(-rate t).
     float dissipationRate() const;
@@ -888,6 +1359,7 @@ struct MACWater3D {
         float meanSpeed = 0.0f;          // m/s, used when flowRate <= 0
         float startTime = 0.0f;          // s of simulated time since reset
         float stopTime = -1.0f;          // s; < 0: never stops
+        float rampTime = 0.0f;           // s; > 0: the flow rate rises from 0 at startTime to flowRate along a half cosine (plan step 8)
         bool inflowBoundary = true;      // nozzle body, prescribed inflow faces, divergence source
         float pipeLength = 0.0f;         // m of solid pipe wall around the stream ahead of the opening (0 = none)
         int bodyCells = 2;               // depth of the solid nozzle body behind the opening, cells
@@ -964,6 +1436,13 @@ struct MACWater3D {
     int emitterCount() const { return (int)emitters.size(); }
     const EmitterSpec& emitterSpec(int index) const { return emitters[(std::size_t)index].spec; }
     EmitterReport emitterReport(int index) const;
+    // Live flow-rate factor of an emitter (2026-11-29, the viewer's live inflow control of the channel and the rig):
+    // the emitter delivers factor x its spec's flow rate, with the same exact bookkeeping (each step owes flowRate x
+    // factor x the step's open time x the ramp's mean), the faces' velocity, the particles' speed and the time step's
+    // stream limit scaled alike; the geometry is not rebuilt.  The caller sets it before a step (Water3DSetup ramps it
+    // over a second so the solver is not kicked).  1 (default): exactly the behaviour before (x 1.0 is exact).
+    void setEmitterRateFactor(int index, double factor);
+    double emitterRateFactor(int index) const;
     // Builds the nozzle bodies now (they are otherwise built at the next step).
     void refreshEmitters();
     // Liquid moved by the last change of the solid mask (a nozzle body built,
@@ -1012,6 +1491,10 @@ struct MACWater3D {
         bool any() const { return !faceIndex.empty() || !sourceCell.empty(); }
     };
     const EmitterBoundary& emitterBoundary() const { return emitterBC; }
+    // Params::inflowParticlesToFace: per-cell inflow side bits (empty: none)
+    // and a counter that changes with them (the CUDA backend uploads on change).
+    const std::vector<uint8_t>& inflowSides() const { return inflowSideMask; }
+    unsigned inflowSidesVersion() const { return inflowSideVersion; }
     // The solid mask the CUDA backend combines with its borders: the user's
     // solids plus the nozzle bodies.
     const std::vector<uint8_t>& deviceSolidMask() const;
@@ -1056,6 +1539,10 @@ struct MACWater3D {
         float meshScale = 1.0f;
         bool carve = false;                   // removes its volume from the solids added before it
         bool thicken = true;                  // walls under 2 cells grow outwards (inner surface kept)
+        // Wall friction (plan step 11, 2026-11-24): the water sticks to the true surface (no-slip in the viscosity
+        // solve at the SDF distance, Gibou et al. 2002; MACWater3D::rebuildFrictionLinks).  Off (default): as before
+        // step 11 (the viscosity solve holds the closed faces at zero, the particles see free slip).
+        bool wallFriction = false;
     };
     enum class SolidStatus : int { Ok = 0, Thickened = 1, Disabled = 2, MeshError = 3, OpenMesh = 4, Outside = 5 };
     struct SolidReport {
@@ -1109,6 +1596,11 @@ struct MACWater3D {
     const std::vector<uint8_t>& sdfSolidMask() const { return solidSdf; }
     unsigned solidSdfVersion() const { return sdfVersion; }
     bool hasSdfSolids() const { return sdfSolidsPresent; }
+    // Is this point (grid metres) inside an SDF solid?  (Export: the dye's tracers may sit a little inside a plate.)
+    bool pointInSdfSolid(float x, float y, float z) const {
+        float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+        return sdfSolidsPresent && solidPhiAt(x, y, z, &gx, &gy, &gz) < 0.0f;
+    }
     // The node SDF interpolated at a tank position (what the particles see).
     float solidNodeDistance(const Vec3& tankPosition) const;
     // Deliberate errors for Water3DBenchmark --solid-test --solid-break
@@ -1123,7 +1615,46 @@ struct MACWater3D {
         bool noLiquidExtend = false;      // an empty cell is never counted liquid: empty cut cells and enclosed voids are zero-pressure holes
         bool plainDivergenceField = false;   // the divergence debug field ignores the cut faces' open areas and the air field (before 2026-11-19)
         bool bumpThroughWalls = false;    // two-phase: bumping tests the covered cells only, not the solid's surface (before 2026-11-19)
+        bool outletBackflow = false;      // Params::outletPlusX: every outlet face stays at p = 0, also one that draws water in (before 2026-11-23)
+        // Test set-up, not an error (plan step 11, Water3DRun --scene slot): Params::viscositySlipWalls frees the
+        // box walls only; a face an SDF solid closes stays a no-slip neighbour of the viscosity solve, as it is
+        // without viscositySlipWalls.  Lets a slot between SDF plates run as a 2D flow (free-slip front and back
+        // walls) with the plates treated as in the channel.
+        bool slipBoxWallsOnly = false;
+        // Wall friction (plan step 11), deliberate errors for the gate and one measuring switch:
+        bool frictionStaircase = false;   // theta = 1 for every link: the wall at the neighbour sample (a staircase)
+        bool frictionFreeMirror = false;  // the faces in a friction solid get the free-slip value (as without friction) for the transfer back
+        bool frictionAllSolids = false;   // every solid holds the water, also one with wallFriction off (breaks "off = as before")
+        bool frictionInsideToWall = false;   // measuring: an open face whose centre lies in a friction solid takes the wall velocity before the projection
+        bool frictionMirrorClosedOnly = false;   // measuring: only the closed faces in a friction solid get the mirrored velocity (the first rule tried; the open ones keep the projection's)
     } solidTest;
+    // Wall friction of SDF solids (plan step 11, Water3D/water3d_solid_sdf.h): per face lattice (u, v, w) the links of
+    // the viscosity stencil to the true surface and the faces in the solid that carry the mirrored velocity.
+    struct FrictionLattice {
+        std::vector<float> phi;        // per face: exact SDF of the friction solids at the face centre (m); 1e9 far from them
+        std::vector<uint8_t> mask;     // per face: bit t (0..5 = -x +x -y +y -z +z) the neighbour is a link; bit 6 the face lies in a friction solid
+        std::vector<float> diag;       // per face: sum over its links of 1 / theta
+        std::vector<float> rhs;        // per face: sum over its links of u_wall / theta (0: the solids do not move)
+        // Ghost faces: closed faces in a friction solid within 3 cells of its surface, layer by layer from the
+        // surface (layer 1: a neighbour is an open face outside the solid).
+        std::vector<int> ghost;        // face ids, layer 1 first
+        std::vector<int> layerStart;   // offsets into ghost, one per layer, then the end
+        std::vector<int> nbStart, nb;  // per ghost (CSR): layer 1 its outside neighbours' face ids, later layers its neighbours' ghost indices in the layer before
+        std::vector<float> nbPhiSum;   // per ghost of layer 1: the sum of its outside neighbours' phi (m)
+        std::vector<float> s, cap;     // per ghost, every step: velocity per metre from the wall, the largest |u| it was taken from
+        int links = 0, inside = 0;
+    };
+    bool frictionOn() const { return frictionPresent && !params.twoPhase; }
+    // Params::viscosityCheckSweeps: the largest |difference| (m/s) between the viscosity solve and the one with
+    // that many sweeps, and the largest |velocity| of the latter, over the steps since they were zeroed.
+    float viscosityCheckError = 0.0f, viscosityCheckSpeed = 0.0f;
+    const FrictionLattice& frictionLattice(int axis) const { return friction[axis]; }
+    unsigned frictionLinksVersion() const { return frictionVersion; }
+    // Rebuilds the links when Params::frictionThetaMin or the staircase switch changed since they were built.
+    void refreshFrictionWeights();
+    // The faces in a friction solid get the velocity mirrored through its surface (zero at the surface; used by
+    // constrainSolidFaces on copies of the fields before the normal part is taken out).
+    void mirrorFrictionGhosts(std::vector<float>& su, std::vector<float>& sv, std::vector<float>& sw);
     // The sphere source (the viewer's brush) next to SDF solids (2026-11-19): it
     // wets only the open space its centre sees.  brushReference: the centre, or
     // the nearest point outside when the centre lies in a solid (grid metres);
@@ -1147,6 +1678,16 @@ struct MACWater3D {
     // on the CPU backend or without interop; the caller then uses
     // syncHostVolume() and uploads `water` itself.
     bool blitVolumeToGL(unsigned int volumeTex, unsigned int solidTex, int bounds[6]);
+
+    // Cooperative waits (the viewer's frame loop, 2026-11-28).  With a hook set, a step on the graphics card calls
+    // it while it waits for the card instead of sitting in the driver, so the caller can hand the thread's turn to
+    // something else there (the viewer draws a frame and lets the step go on afterwards).  The step is the same
+    // kernels in the same order: its results do not depend on the hook.  While a step is suspended inside the hook
+    // the solver must not be changed or asked for fields.  Null (the default, the tools): plain blocking waits.
+    using WaitHook = void (*)(void* user);
+    void setWaitHook(WaitHook hook, void* user) { waitHook = hook; waitHookUser = user; }
+    WaitHook waitHook = nullptr;
+    void* waitHookUser = nullptr;
     // Display only (nothing in the simulation reads it).  The liquid particles
     // the display raster does not show: the raster (`water` after the display
     // blur) is under `iso` at the particle, so the surface view draws nothing
@@ -1156,6 +1697,12 @@ struct MACWater3D {
     // left out.  `out` receives x, y, z (grid metres) of at most `cap` of
     // them; returns the number found (it can exceed cap).
     int sparseDisplayParticles(float iso, const float* eye, int cap, std::vector<float>& out);
+    // Display only (the viewer's ink, 2026-11-27): the live liquid particles holding ink (ink0 or ink1 above 0.5)
+    // with zLo <= z <= zHi (grid metres).  `out` receives x, y, z (grid metres) and the colour (1 when ink1 is the
+    // larger, else 0) of at most `cap` of them, in no particular order; returns the number found (it can exceed
+    // cap).  On the CUDA backend the card picks them out and only they are copied (16 bytes each), not the whole
+    // particle set.  Reads the particles, changes nothing.
+    int inkDisplayParticles(float zLo, float zHi, int cap, std::vector<float>& out);
     // Radius of the sphere that holds one particle's volume (the drop the
     // viewer draws for a sparse particle): dx (3 / (4 pi particlesPerCell))^(1/3).
     float particleDropRadius() const;
@@ -1241,6 +1788,19 @@ protected:
     std::vector<float> uDelta;
     std::vector<float> vDelta;
     std::vector<float> wDelta;
+
+    // Params::pressureReflection: the field before the projection.
+    std::vector<float> uRef, vRef, wRef;
+    // Params::densityCorrectsPositions: the correction field of this step (faces), its potential (cells, the
+    // warm start of the next solve) and the switches projectLiquid reads during the two solves.
+    std::vector<float> corrU, corrV, corrW, densityPsi;
+    bool densityTargetSuppressed = false;   // the pressure solve: no density target
+    bool projectionDensityOnly = false;     // the correction solve: no emitter sources
+    bool densityCorrectionReady = false;    // corrU.. hold this step's correction (advectParticles)
+    void solveDensityCorrection();
+    // Params::viscosityPressurePredictor: the last step's pressure push (u after - u before the projection) and its dt.
+    std::vector<float> uInc, vInc, wInc;
+    float incDt = 0.0f;
 
     std::vector<float> uTmp;
     std::vector<float> vTmp;
@@ -1333,6 +1893,10 @@ protected:
         // the number of solid cells that neighbour lies between (1 or 2).
         // Used when Params::viscosityWallOnFace is on.
         std::vector<uint8_t> wallHalves;
+        // Wall friction (plan step 11): the row's friction links, sum of 1 / theta and of u_wall / theta; empty
+        // without friction.
+        std::vector<float> wallDiag;
+        std::vector<float> wallRhs;
 
         void clear() {
             face.clear();
@@ -1344,6 +1908,8 @@ protected:
             zp.clear();
             neighborCount.clear();
             wallHalves.clear();
+            wallDiag.clear();
+            wallRhs.clear();
         }
 
         std::size_t size() const { return face.size(); }
@@ -1370,6 +1936,24 @@ protected:
     DiffusionScratchSet vDiffusionScratch;
     DiffusionScratchSet wDiffusionScratch;
     bool diffusionStencilDirty = true;
+    bool diffusionStencilSlip = false;   // Params::viscositySlipWalls the stencils were built with
+    bool diffusionStencilSlipSdf = false;   // ... and whether it freed the SDF solids' closed faces (solidTest.slipBoxWallsOnly off)
+    bool diffusionStencilFriction = false;    // ... with the friction links (frictionOn())
+    unsigned diffusionStencilFrictionVersion = 0;   // ... of this frictionVersion
+    // Wall friction of SDF solids (plan step 11, Water3D/water3d_solid_sdf.h).
+    bool frictionPresent = false;        // an active solid holds the water (SolidSpec::wallFriction)
+    FrictionLattice friction[3];
+    unsigned frictionVersion = 0;
+    float frictionThetaMinBuilt = -1.0f;
+    bool frictionStaircaseBuilt = false;
+    bool frictionMirrorClosedOnlyBuilt = false;
+    std::vector<float> frictionProjU, frictionProjV, frictionProjW;   // the projected field, for the normal part of open faces in the solid
+    void rebuildFrictionLinks();         // the faces' exact SDF of the friction solids, then the weights (when the solids change)
+    void rebuildFrictionWeights();       // links, 1 / theta, wall terms and ghost layers from the faces' SDF
+    double sdfFrictionCombined(const water3d_sdf::V3& p) const;
+    // The wall's velocity at a point of a friction solid's surface, component `axis` (grid metres): 0, the solids
+    // do not move (moving solids: plan step 19; the stencil and the mirror already carry it as a value).
+    float frictionWallVelocity(int axis, float x, float y, float z) const { (void)axis; (void)x; (void)y; (void)z; return 0.0f; }
 
     std::vector<int> reseedCounts;
     std::vector<uint8_t> reseedOccupied;
@@ -1574,6 +2158,7 @@ protected:
         double cellsAcross = 0.0;       // narrowest side / dx
         double specPeakSpeed = 0.0;     // m/s, from the spec (kept current by add/setEmitter for timeStepLimits)
         double stepScale = 1.0;         // speed clamp of the current step (1: none)
+        double rateFactor = 1.0;        // setEmitterRateFactor (2026-11-29): live flow-rate factor (1: as the spec)
         double speedLimit = 0.0, appliedMeanSpeed = 0.0, appliedFlowRate = 0.0;
         double refused = 0.0, bodyDisplaced = 0.0, bodyRemoved = 0.0;   // m^3 since the reset
         // Bookkeeping since the last reset.
@@ -1586,11 +2171,79 @@ protected:
     };
     std::vector<EmitterRuntime> emitters;
     EmitterBoundary emitterBC;
+    // Params::inflowParticlesToFace: side bits (water3d_common.h,
+    // inflowAxisBounds) of the cells in front of inflow faces on the box
+    // border; empty when there is none or the switch is off.  Rebuilt by
+    // prepareEmittersForStep when the face set changes (version counts it).
+    std::vector<uint8_t> inflowSideMask;
+    std::vector<int> inflowSideKey;             // the face set the mask was built for
+    unsigned inflowSideVersion = 0;
+    bool inflowSideWalls = false;               // the mask carries Params::particlesToWalls' wall bits
+    void rebuildInflowSides();
     std::vector<uint8_t> solidEmitter;          // nozzle bodies (empty: none)
     mutable std::vector<uint8_t> solidCombined; // solidUser | solidEmitter for the device
     double emitterClock = 0.0;                  // simulated time since reset (s)
     bool emitterGeometryDirty = true;
     bool staticSolidAt(int i, int j, int k) const;   // border or user solid
+
+    // Dye (Water3D/water3d_dye.h).  dyeC is the state on the CPU backend and the host copy on the card
+    // (dyeHostStale: the card's is newer); dyeHat / dyeNew the CPU step's scratch; dyeU/V/W the step's velocity
+    // as the projection left it (CPU; the card keeps its own copy); dyeInlet 2 floats per (j, k) of the dye grid.
+public:
+    int dyeFactorClamped() const { return dyeFactor >= 2 ? 2 : 1; }
+    int dyeFactorNow = 0;                        // factor of the allocated field (0: none)
+    std::vector<float> dyeC, dyeHat, dyeNew;
+    std::vector<uint8_t> dyeFlags;
+    std::vector<float> dyeInlet;
+    std::vector<float> dyeU, dyeV, dyeW;
+    bool dyeCaptureThisStep = false;             // this step keeps the projected field for the dye
+    bool dyeHostStale = false;                   // CUDA: the card holds a newer dye than dyeC
+    bool dyeReloadDevice = true;                 // the card must take dyeC (cleared, reallocated, CPU steps)
+    unsigned dyeFlagsVersion = 0;                // changes when dyeFlags change (the card uploads)
+    unsigned dyeInletVersion = 0;                // changes when dyeInlet changes
+    unsigned dyeGeomSdf = 0xFFFFFFFFu;           // sdfVersion the flags were built for
+    std::vector<int> dyeInflowKey;               // the inlet columns the flags were built for
+    int dyeIn = 0, dyeOut = 0;                   // the inlet / outlet planes (water face index along x; 0 = none)
+    void dyeEnsureGeometry();                    // allocate, cell types, inlet / outlet planes
+    void dyeUpdateInlet(double t);               // the inlet layout at time t (version bumped on change)
+    void stepDye(double t0, double t1);          // one dye step on the active backend
+    void stepDyeCpu(float stepDt);
+    // Tracer scheme (2026-11-28).  dyeTr: the tracers on the host, 4 floats each (x, y, z grid metres, colour 0 | 1):
+    // the state on the CPU backend, empty while the card holds them.  dyeTrNew: this step's new ones.  dyeSeedPhase /
+    // dyeSeedSerial: per seeding column, the water that came in since its last tracer (m) and its count of tracers.
+    // dyeU0..: the projected field of the step before (CPU); dyeUm..: scratch (the mean of the two).
+    int dyeSchemeNow = -1, dyeTracersPerAxisNow = 0;
+    std::vector<float> dyeTr, dyeTrNew;
+    std::vector<float> dyeSeedPhase;
+    std::vector<uint32_t> dyeSeedSerial;
+    std::vector<float> dyeInletSpeed;
+    std::vector<float> dyeU0, dyeV0, dyeW0, dyeUm, dyeVm, dyeWm;
+    bool dyePrevField = false;                   // the kept field is the one of the step just before
+    bool dyeGridStale = false;                   // CPU: the tracers moved since dyeC was counted
+    bool dyeTrHostStale = false;                 // CUDA: the card holds newer tracers than dyeTr (its own flag: the field's copy and the tracers' are fetched apart)
+    int dyeDepositTentNow = -1;                  // CPU: the count's kind dyeC was made with
+    long long dyeFluidCells = 0;                 // open dye cells
+    // 2026-11-28 (the tracer scheme next to walls and solids; built by dyeEnsureGeometry).  dyeNormCell: the dye
+    // cells whose count is divided by less than a whole tent / cell (next to a wall, cut by a solid), with the
+    // factors 1 / share for the tent count and for the own-cell count.  dyeNear: per water cell, 1 where an SDF
+    // solid's surface is nearer than the wall band (tracerVelocity tests only there).  dyeNormVersion changes with
+    // them (the card uploads).
+    std::vector<int> dyeNormCell;
+    std::vector<float> dyeNormTent, dyeNormOwn;
+    std::vector<uint8_t> dyeNear;
+    unsigned dyeNormVersion = 0;
+    float dyeWallBandBuilt = -1.0f;              // dyeWallBandCells the near cells were made for
+    int dyeFluxFormBuilt = -1;                   // dyeFluxForm the cell types and shares were made for
+    std::vector<float> dyeOpenU, dyeOpenV, dyeOpenW;   // CPU: the faces' open coefficients for the volume flux
+    unsigned dyeOpenSdf = 0xFFFFFFFFu;           // sdfVersion they were made for
+    long long dyeTracerCapacity() const;         // the most tracer slots the store may grow to
+    void dyeTracerBox(float lo[3], float hi[3]) const;   // the water's box (the tracers stay inside), grid metres
+    water3d_dye::WallBox dyeWallBox() const;     // its walls for the tracers' mirrored copy of the velocity
+    void dyeSeedTracers(float stepDt);           // dyeTrNew: the step's new tracers
+    void dyeTracersStepDone(long long born, const long long gone[3], long long slots, double storeMB);   // counters after a step
+    void stepDyeTracersCpu(float stepDt);
+    void dyeDepositHost();                       // dyeC counted from dyeTr
+protected:
     void rebuildEmitterGeometry();
     float emitterStreamStepLimit(float cfl, float dtCap) const;   // timeStepLimits' emitter term
     // Solid-mask changes (Water3D/water3d_emitter.h): `before` is the

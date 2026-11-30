@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <cstdint>
 
 struct MAC2D;
@@ -116,6 +117,18 @@ struct Settings {
     bool  smoke3DThrottleRendering = true;
     float smoke3DRenderFPS = 10.0f;
     bool  water3DThrottleRendering = false;   // a rendered frame costs ~0.5 ms with the device volume path
+    // Smooth display (2026-11-28): on the graphics card the simulation step runs in time slices between the frames
+    // (src/main.cpp, StepCoroutine), so the window draws 60 frames a second whatever a step costs.  Display only:
+    // the step is the same.  water3DStepInFlight: set by the frame loop while a step is suspended (the panels then
+    // draw from what they fetched last and do not ask the solver for fields).
+    bool  water3DSmoothDisplay = true;
+    bool  water3DStepInFlight = false;
+    // Real-time preview (2026-11-28, off by default; VIZIOR_WATER3D_PREVIEW=1): on restart the Water 3D tank is
+    // built with cells twice the set size (an eighth of the cells and particles), so the simulation keeps up with
+    // the clock.  Viewer only and not for data: a bake of the workspace as set up ignores it, a bake of the live
+    // simulation is refused while it runs.  water3DPreviewRunning: the running tank was built that way (read-out).
+    bool  water3DPreview = false;
+    bool  water3DPreviewRunning = false;
     float water3DRenderFPS = 30.0f;
 
     bool  showCombinedView = true;
@@ -293,8 +306,92 @@ struct Settings {
     // Start scene of the Water 3D tank (Inspector > Scene; VIZIOR_WATER3D_SCENE sets it): 0 empty tank,
     // 1 dam break, 2 pool, 3 bubble, 4 bottle (the last two are two-phase test scenes).  Seeded whenever
     // the workspace (re)starts, like the environment variable was before 2026-11-12.
+    // 5 channel (plan steps 6-9: the 500 x 100 x 100 mm channel with three plates, full of water, inlet 0.2 L/s on
+    // the left face, outlet on the right, ink ports on the inlet; picking it sets the tank, UI::ApplyChannelTank).
+    // 6 rig (2026-11-29, the user's CAD: the channel turned 90 degrees, holes in the left wall, plates on vertical pins,
+    // a low right wall; picking it sets the tank, UI::ApplyRigTank; Water3DSetup::seedRig).
     int   water3DScene = 0;
     int   water3DSceneRunning = 0;         // runtime state: the scene the running tank was started with
+    // Live inflow (2026-11-29, Inspector > Sources > Inlet; Water3DSetup::applyInflowControl): the channel's and the rig's
+    // flow rate, changed while the scene runs along a 1 s half cosine.  The channel's default is its tested 0.2 L/s
+    // (Water3DSetup::kChannelInletLps); VIZIOR_WATER3D_INLET_LPS sets it at start-up.
+    float water3DChannelLps = 0.2f;        // L/s
+    float water3DRigLps = 0.2f;            // L/s, the sum over the holes (VIZIOR_WATER3D_RIG_LPS)
+    // The rig's set-up (applied on restart; Inspector > Scene > Rig; VIZIOR_WATER3D_RIG_* / Water3DRun --set RIG_*).
+    int   water3DRigMode = 0;              // 0 start empty (open trough, gravity, fills through the holes), 1 start full (lid, full, out through the notch),
+                                           // 2 start filled (open trough at rest up to the notch's sill: start empty without the 20 s of filling)
+    int   water3DRigInlet = 1;             // inlet plate: 0 one large hole, 1 four in a row, 2 five (3 over 2), 3 eight (4 over 4)
+    float water3DRigHoleMM = 0.0f;         // hole diameter, mm (0 = the plate's own)
+    float water3DRigContraction = 1.0f;    // jet area / hole area (1: the jet fills the hole; a sharp-edged hole in a thin plate contracts to about 0.62)
+    // The outlet (the user's drawing of 2026-11-29): the right wall stands to the full height with a rectangular notch cut
+    // into its top edge, centred; the water leaves only through the notch.
+    float water3DRigNotchWMM = 80.0f;      // the notch's width, mm (the user's number)
+    float water3DRigNotchDMM = 25.0f;      // the notch's depth from the wall's top edge, mm (the user's number)
+    float water3DRigSillMM = 75.0f;        // the notch's lower edge (sill) above the inner floor, mm (estimate: the floor's thickness is not given)
+    float water3DRigPlateXMM[3] = {135.0f, 215.0f, 235.0f};   // pins of plates A, B, C along the trough, mm from the inlet wall
+    float water3DRigPlateDeg[3] = {120.0f, 120.0f, 60.0f};    // angle of each plate from the downstream direction, degrees (90 = straight across)
+    bool  water3DRigPins = true;           // the round pins at the plates' feet are solids (10 mm)
+    int   water3DRigFriction = -1;         // walls and solids hold the water (no-slip): -1 the mode's default, 0 free slip, 1 no-slip
+    // Dye per hole (live; with the Dye switch, off by default: the rig fills with clear water, the dye is switched on when
+    // wanted): on / off and the colour (0 red, 1 green, 2 white) of each hole, or one colour for every hole.
+    bool  water3DRigDyeHole[8] = {true, true, true, true, true, true, true, true};
+    int   water3DRigDyeColour[8] = {0, 1, 0, 1, 0, 1, 0, 1};
+    bool  water3DRigDyeOneColour = false;  // every dyed hole the colour below (VIZIOR_WATER3D_RIG_DYE_COLOUR=C)
+    int   water3DRigDyeColourAll = 0;
+    // Runtime state (not settings): the rig as started (Water3DSetup::rigSignature, for "not applied yet"), its mode,
+    // and the inflow ramp (Water3DSetup::applyInflowControl): the rate the scene's emitters were built at, and the ramp
+    // from one rate to the next.
+    float water3DRigRunningSig[16] = {};
+    int   water3DRigModeRunning = -1;
+    float water3DInflowBuiltLps = 0.0f;
+    float water3DInflowFromLps = 0.0f;
+    float water3DInflowToLps = 0.0f;
+    double water3DInflowRampStart = 0.0;
+    // Ink in the viewer (2026-11-27; the solver's ink of plan step 9, MACWater3D::inkPorts): only in the channel
+    // scene (the only one with an inlet), single phase.  A pure colour carried by the particles; the solver never
+    // reads it.  Off = the ports stop emitting, the ink already in the water stays and leaves through the outlet.
+    bool  water3DInkOn = true;             // the ports emit (Inspector > Sources > Ink; VIZIOR_WATER3D_INK=0|1)
+    bool  water3DInkPortOn[4] = {true, true, true, true};   // the four ports of Water3DRun, 20 / 40 / 60 / 80 mm high
+    bool  water3DInkShow = true;           // inked particles drawn as coloured points (Inspector > View; VIZIOR_WATER3D_INK_SHOW)
+    int   water3DInkPortKind = 1;          // the ports: 0 streaks (4 x 4 mm), 1 sheets (full depth, 8 mm tall), 2 stripes (the whole
+                                           // inlet face in full-depth layers of alternating colour); VIZIOR_WATER3D_INK_KIND
+    float water3DInkStripeMM = 10.0f;      // stripes: height of one layer, mm (VIZIOR_WATER3D_INK_STRIPE_MM)
+    bool  water3DInkSlab = true;           // draw only the ink in a slab of the depth (VIZIOR_WATER3D_INK_SLAB=0|1)
+    float water3DInkSlabMM = 10.0f;        // slab thickness, mm (VIZIOR_WATER3D_INK_SLAB_MM)
+    float water3DInkSlabCentre = 0.5f;     // slab centre as a fraction of the depth (0 = the wall at z = 0)
+    float water3DInkPointPx = 1.5f;        // radius of an ink point, px (a dark rim from 2.2 px)
+    float water3DInkDrawMs = 0.0f;         // read-out: time to draw the plates and the ink points, ms
+    int   water3DInkShown = 0;             // read-out: inked particles drawn in the last frame
+    int   water3DInkFound = 0;             // read-out: inked particles at the last particle download
+    float water3DInkSyncMs = 0.0f;         // read-out: time of the last particle download + ink scan, ms
+    // Dye in the viewer (2026-11-27; MACWater3D::dyeEnabled, Sim/Water3D/water3d_dye_core.h): a smooth colour field on a
+    // grid finer than the water's, carried by the water's projected velocity; the channel scene only, single phase.
+    // The flow never reads it.  Inspector > Sources > Dye (all of its controls in that one group).
+    bool  water3DDyeOn = false;            // the dye is carried and the inlet paints it (VIZIOR_WATER3D_DYE=0|1)
+    int   water3DDyePortKind = 2;          // layout: 2 stripes, anything else lines (Water3DSetup::channelDyeLines; VIZIOR_WATER3D_DYE_KIND=lines|stripes)
+    int   water3DDyeLines = 4;             // lines: how many (1-4), full-depth sheets 8 mm tall, evenly spaced (VIZIOR_WATER3D_DYE_LINES)
+    float water3DDyeStripeMM = 10.0f;      // stripes: height of one layer, mm (VIZIOR_WATER3D_DYE_STRIPE_MM)
+    // jets (2026-11-28, water3DDyePortKind 3): round ports in `water3DDyeLines` rows, `water3DDyeJetsAcross` per row across the depth
+    int   water3DDyeJetsAcross = 3;        // ports of a row across the depth, 1-4 (VIZIOR_WATER3D_DYE_JETS=ROWS,ACROSS)
+    float water3DDyeJetMM = 8.0f;          // diameter of a jet's round port, mm (VIZIOR_WATER3D_DYE_JET_MM)
+    int   water3DDyeFactor = 2;            // dye cells per water cell along each axis, 1 or 2; a change clears the dye (VIZIOR_WATER3D_DYE_FACTOR)
+    // Realistic dye (2026-11-28): the scheme, the tracers per dye cell and axis, and pulsed injection.
+    int   water3DDyeScheme = 1;            // 1 tracer particles (no numerical blur; default), 0 the grid field of 2026-11-27; a change clears the dye (VIZIOR_WATER3D_DYE_SCHEME=tracers|grid)
+    int   water3DDyeTracers = 2;           // tracers per dye cell along each axis (1-3: 1, 8 or 27 per cell); a change clears the dye (VIZIOR_WATER3D_DYE_TRACERS)
+    bool  water3DDyePulsed = false;        // the inlet's dye in pulses instead of steadily (VIZIOR_WATER3D_DYE_PULSE=ON,OFF switches it on)
+    float water3DDyePulseOn = 0.5f;        // s of dye
+    float water3DDyePulseOff = 0.5f;       // s without, repeating
+    int   water3DDyeColours = 3;           // colours of the layout: 3 = white, green, red from the top down; 2 = green, red (VIZIOR_WATER3D_DYE_COLOURS; Water3DRun's default is 2)
+    bool  water3DDyeShow = true;           // the dye drawn over the image as a coloured picture (VIZIOR_WATER3D_DYE_SHOW)
+    bool  water3DDyeSlab = false;          // false (default since 2026-11-28): the dye as a volume through the whole depth; true: only a slab of the depth (VIZIOR_WATER3D_DYE_SLAB)
+    float water3DDyeSlabMM = 10.0f;        // slab thickness, mm (VIZIOR_WATER3D_DYE_SLAB_MM)
+    float water3DDyeSlabCentre = 0.5f;     // slab centre as a fraction of the depth (0 = the wall at z = 0)
+    float water3DDyeOpacity = 0.9f;        // slab: opacity where the slab is full of dye
+    float water3DDyeVolumeOpacity = 0.7f;  // volume: opacity of 10 mm of full dye along the line of sight (VIZIOR_WATER3D_DYE_DENSITY)
+    bool  water3DDyeShade = true;          // volume: the dye lit from above (darker where its surface faces away), for depth
+    float water3DDyeRenderMs = 0.0f;       // read-out: time to draw the dye and the plates into their image, ms
+    bool  water3DDyeVolumeDrawn = false;   // read-out: the last frame drew the dye with the 3D pass (else the flat picture)
+    float water3DDyeFetchMs = 0.0f;        // read-out: time to make and fetch the dye picture, ms
     // Solid in the Water 3D tank (plan row 5; Inspector > Scene; VIZIOR_WATER3D_SOLID=glass|pipe|sphere|box):
     // 0 none, 1 glass on the floor, 2 pipe, 3 sphere, 4 tilted box (MACWater3D::solidPreset, sized by the tank,
     // SDF solids with cut cells), set up at every (re)start like the start scene.
@@ -403,6 +500,8 @@ struct Actions {
     bool applySmoke3DGridRequested = false;
     bool resetWater3DRequested = false;
     bool applyWater3DGridRequested = false;
+    bool clearWater3DInkRequested = false;   // Inspector > Sources > Ink > "Clear ink" (Water3DSetup::clearInk)
+    bool clearWater3DDyeRequested = false;   // Inspector > Sources > Dye > "Clear dye" (MACWater3D::clearDye)
     bool dropWaterTextRequested = false;
     bool applyGrid2DRequested = false;
     bool applyWindowResolutionRequested = false;
@@ -438,6 +537,27 @@ bool ConsumeResetLayoutRequest();
 // ("" for the empty tank; an unknown name is the empty tank).
 const char* Water3DSceneName(int scene);
 int Water3DSceneFromName(const char* name);
+// The channel scene (Settings::water3DScene 5, "channel"): the start scene that has an inlet (and so ink).
+constexpr int kWater3DSceneChannel = 5;
+// The rig (Settings::water3DScene 6, "rig", 2026-11-29): holes in the left wall, vertical plates, a notched outlet wall; dye per hole.
+constexpr int kWater3DSceneRig = 6;
+constexpr int kWater3DSceneCount = 7;
+constexpr int kWater3DRigSigLen = 16;   // Settings::water3DRigRunningSig
+// A scene whose inlet paints dye (the channel and the rig): the dye's panels and pictures are on there.
+inline bool Water3DSceneHasDye(int scene) { return scene == kWater3DSceneChannel || scene == kWater3DSceneRig; }
+// The rig's tank (Water3DSetup::kRigTroughMM + kRigWeirThickMM + kRigChamberMM long, 100 x 100 mm, 2 mm cells, closed top).
+constexpr const char* kRigTankText = "0.526,0.1,0.1";
+constexpr const char* kRigCellMMText = "2";
+void ApplyRigTank(Settings& ui);
+// The 3D view's camera for the rig (2026-11-29): 0 from above (the default for the rig: the plates stand vertically, their
+// eddies turn about vertical axes, the way the rig will be filmed), 1 from the side through the front wall, 2 the 3/4 view.
+void SetWater3DRigCamera(Settings& ui, int view);
+// The channel's tank, the one tools/water3d_run.cpp --scene channel uses (TANK / CELL_MM start options): inner
+// 500 x 100 x 100 mm (300 mm until 2026-11-24), 2 mm cells, closed top.
+constexpr const char* kChannelTankText = "0.5,0.1,0.1";
+constexpr const char* kChannelCellMMText = "2";
+// Sets the tank settings to the channel's (tank in metres, the size and cell above, closed top, no solid preset).
+void ApplyChannelTank(Settings& ui);
 const char* Water3DSolidName(int solid);        // MACWater3D::solidPreset names ("" for none)
 int Water3DSolidFromName(const char* name);
 
@@ -445,6 +565,15 @@ int Water3DSolidFromName(const char* name);
 // it has been rendered (nullptr: none), and a request to close the window.
 const char* ConsumeScreenshotRequest();
 bool ConsumeQuitRequest();
+// The UI test tour or self-test is running (UI/ui_selftest.cpp).
+bool UiTestActive();
+// The frame loop's "finish the suspended Water 3D step" (src/main.cpp): the panels call RequestSimIdle before they
+// change the solver themselves (the brush).  A no-op while no step is suspended.
+void SetSimIdleHook(std::function<void()> hook);
+void RequestSimIdle();
+// What the Water 3D view fetches from the solver for its overlays (the ink points), brought up to date and handed
+// to the renderer.  For the frame loop when a step that runs in time slices is finished: the solver is idle then.
+void PullWater3DOverlays(MACWater3D& water3D, SmokeRenderer& renderer, Settings& ui);
 
 void ApplyViziorTheme(int themeMode = 0);
 

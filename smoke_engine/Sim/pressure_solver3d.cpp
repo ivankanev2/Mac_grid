@@ -632,6 +632,12 @@ int PressureSolver3D::solvePCG(std::vector<float>& p,
     ensurePCGBuffers();
     packFluidField(p, m_pCompact);
     packFluidField(rhs, m_rhsCompact);
+    // A sealed component (no Dirichlet cell, m_removeMean) has a solution only
+    // for a right-hand side of zero mean: a uniform source (e.g. the density
+    // correction's mean part in a box completely full of liquid) is removed,
+    // as the CUDA backend does (removeMeanFluid on d_rhs, 2026-11-24; before,
+    // the CPU's CG stalled at its iteration cap with a residual of 100+).
+    removeMeanCompact(m_rhsCompact);
 
     const float tolRhs = tolPredDiv / std::max(1e-8f, dtForPredDiv);
 
@@ -1811,6 +1817,12 @@ void PressureSolver3D::solveMG(std::vector<float>& p,
     ensurePCGBuffers();
     packFluidField(p, m_pCompact);
     packFluidField(rhs, m_rhsCompact);
+    // A sealed component (no Dirichlet cell, m_removeMean) has a solution only
+    // for a right-hand side of zero mean: a uniform source (e.g. the density
+    // correction's mean part in a box completely full of liquid) is removed,
+    // as the CUDA backend does (removeMeanFluid on d_rhs, 2026-11-24; before,
+    // the CPU's CG stalled at its iteration cap with a residual of 100+).
+    removeMeanCompact(m_rhsCompact);
 
     const float tolRhs = tolPredDiv / std::max(1e-8f, dtForPredDiv);
     const float relTol = std::max(0.0f, mgRelativeTol);

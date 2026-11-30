@@ -594,6 +594,252 @@ void BuildChecks() {
                return w.hasSdfSolids() && w.solidCount() == 1 && r.status == MACWater3D::SolidStatus::Thickened &&
                       std::fabs(r.simWall - 0.004) < 1e-6 && w.liquidParticleCountNow() > 0 && f.ui.water3DSolidRunning == 1;
            }, 6);
+    // The channel scene and its ink (2026-11-27): paused, so the checks read the set-up, not the flow.
+    Custom("Water 3D channel scene: tank, plates, inlet, outlet, gravity 0, four ink ports, Apply and restart",
+           [](Frame& f, int) { f.ui.water3DScene = kWater3DSceneChannel; ApplyChannelTank(f.ui); f.ui.water3DInkOn = true;
+                               for (int q = 0; q < 4; ++q) f.ui.water3DInkPortOn[q] = true; f.actions.applyWater3DGridRequested = true; },
+           [](Frame& f, int, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Vec3 in = w.tankInterior();
+               t = "tank " + Num(in.x) + " x " + Num(in.y) + " x " + Num(in.z) + " m, solids " + Num(w.solidCount()) + ", emitters " + Num(w.emitterCount()) +
+                   ", outlet " + Num((int)w.params.outletPlusX) + ", full " + Num((int)w.params.liquidFillsBox) + ", gravity " + Num(w.params.gravity) +
+                   ", ink ports " + Num((int)w.inkPorts.size()) + ", liquid particles " + Num(w.liquidParticleCountNow());
+               return std::fabs(in.x - 0.5f) < 1e-5f && std::fabs(in.y - 0.1f) < 1e-5f && std::fabs(in.z - 0.1f) < 1e-5f && w.solidCount() == 3 &&
+                      w.emitterCount() == 1 && w.params.outletPlusX && w.params.liquidFillsBox && w.params.gravity == 0.0f && w.inkEnabled &&
+                      w.inkPorts.size() == 4 && w.liquidParticleCountNow() > 2500000 && f.ui.water3DSceneRunning == kWater3DSceneChannel;
+           }, 6);
+    Custom("Water 3D ink switch off: no port emits, the ink work stays on; on with the 40 mm port off: three ports",
+           [](Frame& f, int i) { f.ui.water3DInkOn = (i == 1); f.ui.water3DInkPortOn[1] = (i == 0); },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               t = "ink " + std::string(f.ui.water3DInkOn ? "on" : "off") + ", ports " + Num((int)w.inkPorts.size()) + ", ink work " + Num((int)w.inkEnabled) +
+                   ", emitters " + Num(w.emitterCount());
+               return w.inkEnabled && w.emitterCount() == 1 && w.inkPorts.size() == (i == 0 ? 0u : 3u);
+           }, 3, 2);
+    Custom("Water 3D ink ports: streaks 4 mm wide at mid depth, sheets the whole depth and 8 mm tall, stripes 10 layers over the whole face",
+           [](Frame& f, int i) { f.ui.water3DInkPortKind = i; f.ui.water3DInkPortOn[1] = true; f.ui.water3DInkStripeMM = 10.0f; },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Vec3 in = w.tankInterior();
+               const float zw = w.inkPorts.empty() ? 0.0f : w.inkPorts[0].hi[2] - w.inkPorts[0].lo[2];
+               const float yh = w.inkPorts.empty() ? 0.0f : w.inkPorts[0].hi[1] - w.inkPorts[0].lo[1];
+               t = "ports " + Num((int)w.inkPorts.size()) + ", first port " + Num(1000.0f * zw) + " mm deep x " + Num(1000.0f * yh) + " mm tall";
+               if (i == 2) {   // stripes: 10 layers, full depth, from below the floor to above the top, colours alternating
+                   const MACWater3D::Vec3 o = w.tankOrigin();
+                   bool alt = true;
+                   for (std::size_t q = 0; q < w.inkPorts.size(); ++q) alt = alt && w.inkPorts[q].colour == (int)(q % 2);
+                   t += ", from " + Num(1000.0f * (w.inkPorts.empty() ? 0.0f : w.inkPorts.front().lo[1] - o.y)) + " to " +
+                        Num(1000.0f * (w.inkPorts.empty() ? 0.0f : w.inkPorts.back().hi[1] - o.y)) + " mm";
+                   return w.inkPorts.size() == 10 && std::fabs(zw - in.z) < 1e-5f && alt && w.inkPorts.front().lo[1] < o.y &&
+                          w.inkPorts.back().hi[1] > o.y + in.y;
+               }
+               const float wantZ = (i == 0) ? 0.004f : in.z, wantY = (i == 0) ? 0.004f : 0.008f;
+               return w.inkPorts.size() == 4 && std::fabs(zw - wantZ) < 1e-5f && std::fabs(yh - wantY) < 1e-5f;
+           }, 3, 3);
+    // The dye (2026-11-27): the Dye group's settings reach the solver (paused: the set-up, not the flow).
+    Custom("Water 3D dye: on with stripes at factor 2 (10 ports, dye grid 2 x the water grid), off (not carried), on at factor 1, sheets (4 ports)",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = (i != 1); f.ui.water3DDyeFactor = (i == 2) ? 1 : 2; f.ui.water3DDyePortKind = (i == 3) ? 1 : 2; f.ui.water3DDyeStripeMM = 10.0f;
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               t = "dye " + std::string(w.dyeEnabled ? "on" : "off") + ", ports " + Num((int)w.dyePorts.size()) + ", dye grid " + Num(w.dyeNx()) + " x " +
+                   Num(w.dyeNy()) + " x " + Num(w.dyeNz()) + ", water grid " + Num(w.nx) + " x " + Num(w.ny) + " x " + Num(w.nz);
+               if (i == 1) return !w.dyeEnabled;
+               const int fct = (i == 2) ? 1 : 2;
+               const std::size_t ports = (i == 3) ? 4u : 10u;
+               return w.dyeEnabled && w.dyePorts.size() == ports && w.dyeNx() == fct * w.nx && w.dyeNy() == fct * w.ny && w.dyeNz() == fct * w.nz;
+           }, 3, 4);
+    Custom("Water 3D dye scheme and pulses (2026-11-28): tracer particles, the grid field, tracers with pulses 0.4 s on / 0.6 s off on every port, steady again",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 2; f.ui.water3DDyeFactor = 2; f.ui.water3DDyeTracers = 2;
+               f.ui.water3DDyeScheme = (i == 1) ? 0 : 1;
+               f.ui.water3DDyePulsed = (i == 2); f.ui.water3DDyePulseOn = 0.4f; f.ui.water3DDyePulseOff = 0.6f;
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               bool pulsed = !w.dyePorts.empty(), steady = !w.dyePorts.empty();
+               for (const MACWater3D::InkPort& p : w.dyePorts) {
+                   if (!(std::fabs(p.on - 0.4f) < 1e-6f && std::fabs(p.off - 0.6f) < 1e-6f)) pulsed = false;
+                   if (p.off > 0.0f) steady = false;
+               }
+               t = "scheme " + std::string(w.dyeTracersOn() ? "tracers" : "grid") + ", tracers per axis " + Num(w.dyeTracersPerAxis) + ", ports " +
+                   Num((int)w.dyePorts.size()) + (pulsed ? ", pulsed 0.4 / 0.6 s" : steady ? ", steady" : ", mixed");
+               if (i == 1) return w.dyeEnabled && !w.dyeTracersOn() && steady;
+               if (i == 2) return w.dyeEnabled && w.dyeTracersOn() && pulsed;
+               return w.dyeEnabled && w.dyeTracersOn() && w.dyeTracersPerAxis == 2 && steady;
+           }, 3, 4);
+    Custom("Water 3D dye colours (2026-11-28): 3 lines in 3 colours are red, green, white from the floor up (white on top); in 2 colours green, red, green; 4 lines in 3 colours end with white on top",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 1; f.ui.water3DDyeLines = (i == 2) ? 4 : 3; f.ui.water3DDyeColours = (i == 1) ? 2 : 3;
+               f.ui.water3DDyePulsed = false; f.ui.water3DDyeScheme = 1;
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               static const int want[3][4] = { {0, 1, 2, -1}, {1, 0, 1, -1}, {0, 2, 1, 0} };   // channels from the floor up; index 2: 4 lines, from the top white, green, red, white
+               static const int wantTop4[4] = {2, 0, 1, 2};
+               const int n = (i == 2) ? 4 : 3;
+               bool ok = (int)w.dyePorts.size() == n;
+               t = "lines " + Num(n) + ", colours setting " + Num(f.ui.water3DDyeColours) + ", channels from the floor up";
+               for (int q = 0; q < (int)w.dyePorts.size(); ++q) {
+                   const int c = w.dyePorts[(std::size_t)q].colour;
+                   t += " " + Num(c);
+                   const int expect = (i == 2) ? wantTop4[q < 4 ? q : 3] : want[i][q < 4 ? q : 3];
+                   ok = ok && q < n && c == expect && (q == 0 || w.dyePorts[(std::size_t)q].lo[1] > w.dyePorts[(std::size_t)q - 1].lo[1]);
+               }
+               return ok && w.dyeEnabled;
+           }, 3, 3);
+    Custom("Water 3D dye lines: 1, 2, 3 lines evenly spaced over the height (8 mm tall, full depth, 2 colours: green on top, then red in turn), then 4",
+           [](Frame& f, int i) { f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 1; f.ui.water3DDyeLines = i + 1; f.ui.water3DDyeColours = 2; },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Vec3 o = w.tankOrigin(), in = w.tankInterior();
+               const int n = i + 1;
+               bool ok = (int)w.dyePorts.size() == n;
+               t = "lines " + Num(n) + ", ports " + Num((int)w.dyePorts.size()) + ", centres";
+               for (int q = 0; ok && q < n; ++q) {
+                   const MACWater3D::InkPort& p = w.dyePorts[(std::size_t)q];
+                   const float yc = 0.5f * (p.lo[1] + p.hi[1]) - o.y;
+                   t += " " + Num(1000.0f * yc);
+                   ok = ok && std::fabs(yc - in.y * (float)(q + 1) / (float)(n + 1)) < 1e-5f && std::fabs(p.hi[1] - p.lo[1] - 0.008f) < 1e-5f &&
+                        std::fabs(p.hi[2] - p.lo[2] - in.z) < 1e-5f && p.colour == (((n - 1 - q) % 2 == 0) ? 1 : 0);
+               }
+               return ok;
+           }, 3, 4);
+    Custom("Water 3D real-time preview (2026-11-28): a restart with ui.water3DPreview builds the tank with cells twice the set size, a restart without it with the set size",
+           [](Frame& f, int i) { f.ui.water3DPreview = (i == 0); Restart(f); },
+           [](Frame& f, int i, std::string& t) {
+               const float setMM = f.ui.water3DCellSizeMM, runMM = 1000.0f * f.water3D.dx;
+               const float wantMM = (f.ui.water3DTankMode && setMM > 0.0f) ? setMM * ((i == 0) ? 2.0f : 1.0f) : runMM;
+               t = "cell " + Num(runMM) + " mm (set " + Num(setMM) + ", want " + Num(wantMM) + "), preview running " + Num(f.ui.water3DPreviewRunning ? 1 : 0);
+               const bool tank = f.ui.water3DTankMode && setMM > 0.0f;
+               return std::fabs(runMM - wantMM) < 1.0e-3f * wantMM && f.ui.water3DPreviewRunning == (tank && i == 0);
+           }, 6, 2);
+    Custom("Water 3D dye jets (2026-11-28): 3 rows x 3 round ports of 8 mm, not the same through the depth; a row has one colour (red, green, white from the floor up); 2 x 4 of 12 mm",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 3; f.ui.water3DDyeColours = 3; f.ui.water3DDyePulsed = false;
+               f.ui.water3DDyeLines = (i == 0) ? 3 : 2; f.ui.water3DDyeJetsAcross = (i == 0) ? 3 : 4; f.ui.water3DDyeJetMM = (i == 0) ? 8.0f : 12.0f;
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Vec3 o = w.tankOrigin(), in = w.tankInterior();
+               const int rows = (i == 0) ? 3 : 2, across = (i == 0) ? 3 : 4;
+               const float d = (i == 0) ? 0.008f : 0.012f;
+               bool ok = (int)w.dyePorts.size() == rows * across;
+               t = "ports " + Num((int)w.dyePorts.size()) + " (want " + Num(rows * across) + "), round, diameter " + Num(1000.0f * d) + " mm, row colours";
+               for (int q = 0; ok && q < rows * across; ++q) {
+                   const MACWater3D::InkPort& p = w.dyePorts[(std::size_t)q];
+                   const int r = q / across, c = q % across;
+                   const float yc = 0.5f * (p.lo[1] + p.hi[1]) - o.y, zc = 0.5f * (p.lo[2] + p.hi[2]) - o.z;
+                   const int wantColour = (i == 0) ? r : ((rows - 1 - r) % 3 == 0 ? 2 : 1);   // 3 rows: red, green, white; 2 rows in 3 colours: green, white
+                   if (c == 0) t += " " + Num(p.colour);
+                   ok = p.round && std::fabs(yc - in.y * (float)(r + 1) / (float)(rows + 1)) < 1e-5f && std::fabs(zc - in.z * (float)(c + 1) / (float)(across + 1)) < 1e-5f &&
+                        std::fabs(p.hi[1] - p.lo[1] - d) < 1e-5f && std::fabs(p.hi[2] - p.lo[2] - d) < 1e-5f && p.colour == wantColour &&
+                        p.covers(1, 2, o.y + yc, o.z + zc) && !p.covers(1, 2, p.lo[1] + 0.02f * d, p.lo[2] + 0.02f * d);   // the centre is in, the square's corner is not
+               }
+               return ok && w.dyeEnabled;
+           }, 3, 2);
+    Custom("Water 3D dye drawn as a volume (2026-11-28): whole depth by default; the slab on request; back",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 1; f.ui.water3DDyeLines = 3; f.ui.water3DDyeShow = true;
+               f.ui.water3DDyeSlab = (i == 1);
+               f.ui.water3DViewMode = 2;
+           },
+           [](Frame& f, int i, std::string& t) {
+               const Settings d;
+               t = "dye drawn with the 3D pass " + Num((int)f.ui.water3DDyeVolumeDrawn) + ", slab " + Num((int)f.ui.water3DDyeSlab) + ", default slab " + Num((int)d.water3DDyeSlab) +
+                   ", picture " + Num(f.water3DRenderer.dyeViewTex() != 0 ? 1 : 0);
+               return !d.water3DDyeSlab && f.ui.water3DDyeSlab == (i == 1) && f.ui.water3DDyeVolumeDrawn && f.water3DRenderer.dyeViewTex() != 0;
+           }, 4, 3);
+    // The live inflow of the channel (2026-11-29): a new rate is ramped in while it runs (the emitter's rate factor follows), and
+    // back; paused again afterwards.
+    Custom("Water 3D channel inflow live (2026-11-29): 0.3 L/s while running ramps the inlet up (factor between 1 and 1.5), then back to 0.2 L/s (ramping down)",
+           [](Frame& f, int i) { f.ui.water3DChannelLps = (i == 0) ? 0.3f : 0.2f; f.ui.playing = true; },   // the next check pauses again
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const double k = w.emitterCount() > 0 ? w.emitterRateFactor(0) : -1.0;
+               t = "set " + Num(f.ui.water3DChannelLps) + " L/s, ramp to " + Num(f.ui.water3DInflowToLps) + " from " + Num(f.ui.water3DInflowFromLps) +
+                   ", built " + Num(f.ui.water3DInflowBuiltLps) + ", factor " + Num(k);
+               if (i == 0) return f.ui.water3DInflowToLps == 0.3f && k > 1.0 && k <= 1.5 + 1e-9 && f.ui.water3DSceneRunning == kWater3DSceneChannel;
+               return f.ui.water3DInflowToLps == 0.2f && k >= 1.0 && k <= 1.5 + 1e-9;
+           }, 8, 2);
+    // The rig (2026-11-29): its two start modes, the four inlet plates, the dye buttons, the live inflow.
+    Custom("Water 3D rig, start empty (2026-11-29): tank 526 x 100 x 100 mm, 3 plates + 3 pins + the notched outlet wall (3 boxes), 4 holes, outlet, gravity on, no water, dye per hole, Apply and restart",
+           [](Frame& f, int) {
+               f.ui.playing = false; f.ui.water3DScene = kWater3DSceneRig; ApplyRigTank(f.ui); f.ui.water3DRigMode = 0; f.ui.water3DRigInlet = 1;
+               f.ui.water3DRigLps = 0.2f; f.ui.water3DDyeOn = true; for (int q = 0; q < 8; ++q) f.ui.water3DRigDyeHole[q] = true;
+               f.actions.applyWater3DGridRequested = true;
+           },
+           [](Frame& f, int, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Vec3 in = w.tankInterior();
+               t = "tank " + Num(in.x) + " x " + Num(in.y) + " x " + Num(in.z) + " m, solids " + Num(w.solidCount()) + ", emitters " + Num(w.emitterCount()) +
+                   ", outlet " + Num((int)w.params.outletPlusX) + ", full " + Num((int)w.params.liquidFillsBox) + ", gravity " + Num(w.params.gravity) +
+                   ", liquid particles " + Num(w.liquidParticleCountNow()) + ", dye ports " + Num((int)w.dyePorts.size()) + ", dye free surface " + Num((int)w.dyeFreeSurface);
+               return std::fabs(in.x - 0.526f) < 1e-5f && std::fabs(in.y - 0.1f) < 1e-5f && std::fabs(in.z - 0.1f) < 1e-5f && w.solidCount() == 9 &&
+                      w.emitterCount() == 4 && w.params.outletPlusX && !w.params.liquidFillsBox && std::fabs(w.params.gravity) > 9.0f &&
+                      w.liquidParticleCountNow() == 0 && w.dyeEnabled && w.dyePorts.size() == 4 && w.dyeFreeSurface &&
+                      f.ui.water3DSceneRunning == kWater3DSceneRig && f.ui.water3DRigModeRunning == 0;
+           }, 6);
+    Custom("Water 3D rig dye buttons (2026-11-29): holes 1 and 3 on (2 ports, colours of the holes), all off (none), all on (4), one colour (all green), the Dye switch off (none; no tracers yet: the dye's work off)",
+           [](Frame& f, int i) {
+               for (int q = 0; q < 8; ++q) f.ui.water3DRigDyeHole[q] = (i == 0) ? (q == 0 || q == 2) : (i >= 2);
+               f.ui.water3DRigDyeColour[0] = 2; f.ui.water3DRigDyeColour[2] = 1;
+               f.ui.water3DRigDyeOneColour = (i == 3); f.ui.water3DRigDyeColourAll = 1;
+               f.ui.water3DDyeOn = (i != 4);
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               t = "ports " + Num((int)w.dyePorts.size()) + ", dye work " + Num((int)w.dyeEnabled);
+               if (i == 0) {
+                   const bool ok = w.dyePorts.size() == 2 && w.dyePorts[0].emitter == 0 && w.dyePorts[1].emitter == 2 && w.dyePorts[0].colour == 2 &&
+                                   w.dyePorts[1].colour == 1 && w.dyePorts[0].round;
+                   t += ok ? ", holes 1 and 3, white and green" : ", wrong ports";
+                   return ok;
+               }
+               if (i == 3) {
+                   bool green = w.dyePorts.size() == 4;
+                   for (const MACWater3D::InkPort& p : w.dyePorts) green = green && p.colour == 1;
+                   return green;
+               }
+               if (i == 4) return w.dyePorts.empty() && !w.dyeEnabled;
+               return w.dyePorts.size() == (i == 1 ? 0u : 4u);
+           }, 3, 5);
+    Custom("Water 3D rig inflow live (2026-11-29): 0.4 L/s while running ramps every hole up (factor over 1, at most 2)",
+           [](Frame& f, int) { f.ui.water3DRigLps = 0.4f; f.ui.water3DDyeOn = true; f.ui.water3DRigDyeOneColour = false; f.ui.playing = true; },
+           [](Frame& f, int, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               double lo = 1.0e9, hi = -1.0;
+               for (int q = 0; q < w.emitterCount(); ++q) { lo = std::min(lo, w.emitterRateFactor(q)); hi = std::max(hi, w.emitterRateFactor(q)); }
+               t = "factors " + Num(lo) + " .. " + Num(hi) + ", ramp to " + Num(f.ui.water3DInflowToLps) + " L/s, t " + Num(w.simulatedTime()) + " s";
+               return w.emitterCount() == 4 && lo == hi && hi > 1.0 && hi <= 2.0 + 1e-9 && f.ui.water3DInflowToLps == 0.4f;
+           }, 8);
+    Custom("Water 3D rig inlet plates (2026-11-29): 1, 5 and 8 holes, then 4 again (Apply and restart each)",
+           [](Frame& f, int i) {
+               static const int inlet[4] = {0, 2, 3, 1};
+               f.ui.playing = false; f.ui.water3DRigLps = 0.2f; f.ui.water3DRigInlet = inlet[i]; f.actions.applyWater3DGridRequested = true;
+           },
+           [](Frame& f, int i, std::string& t) {
+               static const int holes[4] = {1, 5, 8, 4};
+               const MACWater3D& w = f.water3D;
+               t = "emitters " + Num(w.emitterCount()) + " (want " + Num(holes[i]) + "), first diameter " + Num(w.emitterCount() > 0 ? 1000.0f * w.emitterSpec(0).diameter : 0.0f) + " mm";
+               return w.emitterCount() == holes[i];
+           }, 6, 4);
+    Custom("Water 3D rig, start full (2026-11-29): full of water, gravity 0 (folded into the pressure), the full-box settings, no free-surface dye rule",
+           [](Frame& f, int) { f.ui.playing = false; f.ui.water3DRigMode = 1; f.actions.applyWater3DGridRequested = true; },
+           [](Frame& f, int, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               t = "full " + Num((int)w.params.liquidFillsBox) + ", gravity " + Num(w.params.gravity) + ", outlet " + Num((int)w.params.outletPlusX) +
+                   ", free slip " + Num((int)w.params.freeSlipWalls) + ", liquid particles " + Num(w.liquidParticleCountNow()) + ", dye free surface " + Num((int)w.dyeFreeSurface);
+               return w.params.liquidFillsBox && w.params.gravity == 0.0f && w.params.outletPlusX && !w.params.freeSlipWalls &&
+                      w.liquidParticleCountNow() > 4500000 && !w.dyeFreeSurface && w.emitterCount() == 4 && f.ui.water3DRigModeRunning == 1;
+           }, 8);
+    Custom("Water 3D rig back to start empty (2026-11-29)",
+           [](Frame& f, int) { f.ui.playing = false; f.ui.water3DRigMode = 0; f.actions.applyWater3DGridRequested = true; },
+           [](Frame& f, int, std::string& t) {
+               t = "running mode " + Num(f.ui.water3DRigModeRunning) + ", liquid particles " + Num(f.water3D.liquidParticleCountNow());
+               return f.ui.water3DRigModeRunning == 0 && f.water3D.liquidParticleCountNow() == 0;
+           }, 6);
     Custom("Water 3D back to the default grid, Reset workspace",
            [](Frame& f, int) {
                const Settings d;
@@ -606,6 +852,19 @@ void BuildChecks() {
                return f.water3D.nx == d.water3DNX && f.water3D.ny == d.water3DNY && f.water3D.nz == d.water3DNZ && f.water3D.liquidParticleCountNow() > 0 &&
                       !f.water3D.hasSdfSolids() && f.water3D.solidCount() == 0;
            }, 6);
+    Custom("Water 3D after the channel: no inlet, outlet, ink, dye or channel settings left, gravity back",
+           [](Frame& f, int) { f.ui.water3DInkOn = true; f.ui.water3DInkPortOn[1] = true; f.ui.water3DDyeOn = true; },
+           [](Frame& f, int, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const MACWater3D::Params d;
+               t = "emitters " + Num(w.emitterCount()) + ", outlet " + Num((int)w.params.outletPlusX) + ", full " + Num((int)w.params.liquidFillsBox) +
+                   ", ink ports " + Num((int)w.inkPorts.size()) + ", ink work " + Num((int)w.inkEnabled) + ", gravity " + Num(w.params.gravity) +
+                   ", reflection " + Num(w.params.pressureReflection) + ", dye " + Num((int)w.dyeEnabled) + " (ports " + Num((int)w.dyePorts.size()) + ")";
+               return w.emitterCount() == (f.ui.water3DEmitterOn ? 1 : 0) && !w.params.outletPlusX && !w.params.liquidFillsBox && w.inkPorts.empty() &&
+                      !w.dyeEnabled && w.dyePorts.empty() &&
+                      !w.inkEnabled && w.params.gravity == f.ui.waterGravity && w.params.pressureReflection == d.pressureReflection &&
+                      w.params.particlesToWalls == d.particlesToWalls && w.params.freeSlipWalls == d.freeSlipWalls;
+           }, 3);
     // Default nozzle for the active tank (AutoEmitterDefaults) and the bake of the workspace as set up
     Custom("Default nozzle in the 1 m box (64 x 64 x 48): about 5 cells, 1 m/s",
            [](Frame& f, int) { f.ui.water3DEmitterOn = true; f.ui.water3DEmitterAuto = true; f.ui.water3DEmitterShape = 0; f.ui.water3DEmitterUseFlowRate = true;

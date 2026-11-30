@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +64,7 @@ uniform sampler3D uSdf;      // SDF solids: signed distance in cells at the grid
 uniform int uHasSdf;
 uniform vec3 uSolidClipMin;  // SDF solids are drawn inside this box only (the tank's interior, in q)
 uniform vec3 uSolidClipMax;
+uniform float uSolidAlpha;   // 1: the solids' glass layers are drawn; 0: left out (another pass draws the solids)
 
 vec3 rotateInv(vec3 v) {
     float cy = cos(uYawPitch.x), sy = sin(uYawPitch.x);
@@ -527,6 +529,7 @@ void main() {
                     }
                     // the solid's layers in front come first
                     if (shellA > 0.0) {
+                        shellC *= uSolidAlpha; shellA *= uSolidAlpha;
                         accum += (1.0 - accumA) * shellC;
                         accumA += (1.0 - accumA) * shellA;
                         shellC = vec3(0.0);
@@ -549,6 +552,7 @@ void main() {
             addLayer(shellC, shellA, vec4(segEntry.rgb, segEntry.a * cov));
             addLayer(shellC, shellA, vec4(absorbTint, absorb * cov));
         }
+        shellC *= uSolidAlpha; shellA *= uSolidAlpha;
         if (surfaceMode) {
             if (hit) {
                 vec3 normal = hitWall ? -sdfGradientSmooth(hitQ) : sampleGradient(hitOff);
@@ -673,6 +677,7 @@ bool SmokeRenderer::initGpuWaterRenderer() {
     m_gpuWater.locHasSdf = f.GetUniformLocation(program, "uHasSdf");
     m_gpuWater.locSolidClipMin = f.GetUniformLocation(program, "uSolidClipMin");
     m_gpuWater.locSolidClipMax = f.GetUniformLocation(program, "uSolidClipMax");
+    m_gpuWater.locSolidAlpha = f.GetUniformLocation(program, "uSolidAlpha");
 
     f.GenVertexArrays(1, &m_gpuWater.vao);
     f.GenFramebuffers(1, &m_gpuWater.fbo);
@@ -838,6 +843,9 @@ bool SmokeRenderer::renderWaterVolumeGpu(const std::vector<float>& values,
         bounds = findBounds(values, solid, nx, ny, nz, 1.0e-4f);
     }
     // SDF solids are drawn too: the march covers their cells as well as the water's.
+    // (when the dye's pass draws them, setWaterSolidsHidden, their glass layers are left out: uSolidAlpha 0; the
+    // march still knows them, so the water behind a solid is drawn with the solid's smooth surface, not as a
+    // stair-stepped hole in the water)
     const bool sdf = m_gpuWater.hasSdf && m_gpuWater.sdfNx == nx && m_gpuWater.sdfNy == ny && m_gpuWater.sdfNz == nz;
     if (sdf) {
         const GpuWaterState& g = m_gpuWater;
@@ -899,6 +907,7 @@ bool SmokeRenderer::renderWaterVolumeGpu(const std::vector<float>& values,
     glBindTexture(gl3::TEXTURE_3D, sdf ? m_gpuWater.sdfTex : 0);
     f.Uniform1i(m_gpuWater.locSdf, 2);
     f.Uniform1i(m_gpuWater.locHasSdf, sdf ? 1 : 0);
+    f.Uniform1f(m_gpuWater.locSolidAlpha, m_waterSolidsHidden ? 0.0f : 1.0f);
     {
         // the tank's interior in q (q = cell-centre index / (n - 1)): from the lower face of cell `border` to the
         // upper face of cell n - 1 - border (no limit above an open top, none at all without a border)
@@ -915,7 +924,11 @@ bool SmokeRenderer::renderWaterVolumeGpu(const std::vector<float>& values,
     f.Uniform3i(m_gpuWater.locMode, (std::clamp(viewMode, 0, 2) == 2) ? 1 : 0, dark ? 1 : 0, bounds.hasData ? 1 : 0);
 
     f.BindVertexArray(m_gpuWater.vao);
+    static const bool gpuTiming = (std::getenv("VIZIOR_GPU_TIMING") != nullptr);
+    std::chrono::steady_clock::time_point gpuStart;
+    if (gpuTiming) { glFinish(); gpuStart = std::chrono::steady_clock::now(); }
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (gpuTiming) { glFinish(); m_lastWaterGpuMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - gpuStart).count(); }
     f.BindVertexArray(0);
     f.UseProgram(0);
 

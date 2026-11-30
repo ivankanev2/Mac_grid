@@ -17,6 +17,43 @@
 #include "Water3D/water3d_slices.h"
 #include "Water3D/water3d_cuda_backend.h"
 
+namespace {
+// Params::wallGhostMirror (2026-11-30, plan step 45): the first ghost layer of one face lattice behind every closed box
+// wall takes the mirror image of the open side (tangential: even with free-slip walls, odd with no-slip; the wall-normal
+// component: odd about the wall face, 2 u_wall - u_mirror).  The mirror sources are open faces and wall faces, which this
+// pass never writes, so it works in place.  As water3dMirrorWallGhostsKernel on the card.
+void mirrorBoxWallGhosts(std::vector<float>& f, int axis, int nx, int ny, int nz, int bt, bool openTop, bool outletX, bool freeSlip) {
+    if (bt < 1) return;
+    const int n[3] = {nx, ny, nz};
+    const int s[3] = {nx + (axis == 0 ? 1 : 0), ny + (axis == 1 ? 1 : 0), nz + (axis == 2 ? 1 : 0)};
+    if ((int)f.size() != s[0] * s[1] * s[2]) return;
+    auto at = [&](const int* c) { return (std::size_t)(c[0] + s[0] * (c[1] + s[1] * c[2])); };
+    for (int k = 0; k < s[2]; ++k)
+        for (int j = 0; j < s[1]; ++j)
+            for (int i = 0; i < s[0]; ++i) {
+                const int c[3] = {i, j, k};
+                int src[3] = {i, j, k}, wall = -1;
+                float sign = 1.0f;
+                bool ghost = false;
+                for (int d = 0; d < 3; ++d) {
+                    const bool highOpen = (d == 1 && openTop) || (d == 0 && outletX);
+                    if (d == axis) {
+                        if (c[d] == bt - 1) { src[d] = bt + 1; wall = bt; ghost = true; }
+                        else if (!highOpen && c[d] == n[d] - bt + 1) { src[d] = n[d] - bt - 1; wall = n[d] - bt; ghost = true; }
+                    } else {
+                        if (c[d] == bt - 1) { src[d] = bt; ghost = true; if (!freeSlip) sign = -sign; }
+                        else if (!highOpen && c[d] == n[d] - bt) { src[d] = n[d] - bt - 1; ghost = true; if (!freeSlip) sign = -sign; }
+                    }
+                }
+                if (!ghost) continue;
+                if (src[0] < 0 || src[1] < 0 || src[2] < 0 || src[0] >= s[0] || src[1] >= s[1] || src[2] >= s[2]) continue;
+                float value = f[at(src)];
+                if (wall >= 0) { int wc[3] = {src[0], src[1], src[2]}; wc[axis] = wall; value = 2.0f * f[at(wc)] - value; }
+                f[at(c)] = sign * value;
+            }
+}
+}  // namespace
+
 class MACWater3DBackend {
 public:
     virtual ~MACWater3DBackend() = default;
@@ -56,6 +93,15 @@ public:
     virtual bool blitVolumeToGL(MACWater3D&, unsigned int, unsigned int, int*) { return false; }
     // -1: not answered here (the caller works on the host arrays)
     virtual int sparseDisplayParticles(MACWater3D&, float, const float*, int, std::vector<float>&) { return -1; }
+    virtual int inkDisplayParticles(MACWater3D&, float, float, int, std::vector<float>&) { return -1; }
+    // Dye (Water3D/water3d_dye.h): false = not done here (the caller uses the host path: the CPU step on dyeC).
+    virtual bool dyeStep(MACWater3D&, float) { return false; }
+    virtual bool dyeDownload(MACWater3D&) { return false; }
+    virtual bool dyeTotals(MACWater3D&, double*, float*, float*, float*) { return false; }
+    virtual bool dyeSlab(MACWater3D&, float, float, std::vector<float>&) { return false; }
+    virtual bool dyeTracersDownload(MACWater3D&) { return false; }
+    virtual bool dyeBlitToGL(MACWater3D&, unsigned int, std::vector<unsigned char>*, int, int*) { return false; }   // the display volume into an OpenGL 3D texture
+    virtual void setWaitHook(void (*)(void*), void*) {}   // MACWater3D::setWaitHook
 };
 
 static inline void clearTransientStats(MACWater3D& sim, float stepMs = 0.0f) {
@@ -367,6 +413,33 @@ public:
         return water3dCudaSparseParticles(backend_, sim, iso, eye, cap, out);
     }
 
+    int inkDisplayParticles(MACWater3D& sim, float zLo, float zHi, int cap, std::vector<float>& out) override {
+        if (!available()) return -1;
+        return water3dCudaInkParticles(backend_, sim, zLo, zHi, cap, out);
+    }
+
+    bool dyeStep(MACWater3D& sim, float stepDt) override {
+        if (!available()) return false;
+        if (!water3dCudaDyeStep(backend_, sim, stepDt)) return false;
+        sim.dyeHostStale = true;
+        sim.dyeTrHostStale = sim.dyeTracersOn();
+        sim.dyeGridStale = false;       // the tracers and their count live on the card
+        sim.dyeDepositTentNow = -1;
+        return true;
+    }
+    bool dyeDownload(MACWater3D& sim) override { return available() && water3dCudaDyeDownload(backend_, sim); }
+    bool dyeTotals(MACWater3D& sim, double* inside, float* lo, float* hi, float* sumHi) override {
+        return available() && water3dCudaDyeTotals(backend_, sim, inside, lo, hi, sumHi);
+    }
+    bool dyeSlab(MACWater3D& sim, float zLo, float zHi, std::vector<float>& out) override {
+        return available() && water3dCudaDyeSlab(backend_, sim, zLo, zHi, out);
+    }
+    bool dyeTracersDownload(MACWater3D& sim) override { return available() && water3dCudaDyeTracersDownload(backend_, sim); }
+    bool dyeBlitToGL(MACWater3D& sim, unsigned int texture, std::vector<unsigned char>* occupancy, int occBlock, int dims[3]) override {
+        return available() && water3dCudaDyeBlitToGL(backend_, sim, texture, occupancy, occBlock, dims);
+    }
+    void setWaitHook(void (*hook)(void*), void* user) override { if (available()) water3dCudaSetWaitHook(backend_, hook, user); }
+
 private:
     MACWater3DCudaBackend* backend_ = nullptr;
 };
@@ -375,6 +448,7 @@ private:
 // Emitter members (defined after the backend classes: they call them).
 #include "Water3D/water3d_emitter.h"
 #include "Water3D/water3d_solid_sdf.h"
+#include "Water3D/water3d_dye.h"
 
 MACWater3D::MACWater3D(int NX, int NY, int NZ, float DX, float DT)
     : nx(NX), ny(NY), nz(NZ), dx(DX), dt(DT),
@@ -428,6 +502,7 @@ void MACWater3D::clearCudaHostStateDirtyAll() {
 }
 
 void MACWater3D::reset() {
+    incDt = 0.0f;   // Params::viscosityPressurePredictor: no pressure push of a last step
     const int cellCount = std::max(1, nx * ny * nz);
     const int uCount = std::max(1, (nx + 1) * ny * nz);
     const int vCount = std::max(1, nx * (ny + 1) * nz);
@@ -581,10 +656,37 @@ void MACWater3D::reset() {
         emitterBC = EmitterBoundary{};
         emitterBC.version = version;
     }
+    if (!inflowSideMask.empty() || !inflowSideKey.empty()) {   // Params::inflowParticlesToFace: rebuilt at the next step
+        inflowSideMask.clear();
+        inflowSideKey.clear();
+        ++inflowSideVersion;
+    }
     emitterGeometryDirty = true;
     particlesLeftDomain = 0;
+    particlesSpilledRim = 0;
     reseededLastStep = 0;
     thinnedLastStep = 0;
+    resetInkCounters();
+    // the dye starts empty (the settings dyeEnabled, dyeFactor, dyePorts stay)
+    dyeC.clear(); dyeHat.clear(); dyeNew.clear(); dyeFlags.clear(); dyeInlet.clear();
+    dyeU.clear(); dyeV.clear(); dyeW.clear();
+    dyeFactorNow = 0;
+    dyeInflowKey.clear();
+    dyeGeomSdf = 0xFFFFFFFFu;
+    dyeIn = dyeOut = 0;
+    for (int ch = 0; ch < kDyeChannels; ++ch) { dyeEmitted[ch] = dyeLeft[ch] = 0.0; dyeTracersIn[ch] = dyeTracersOut[ch] = 0; }
+    dyeSteps = 0;
+    dyeHostStale = false;
+    dyeReloadDevice = true;
+    // the tracers (2026-11-28)
+    dyeTr.clear(); dyeTrNew.clear(); dyeSeedPhase.clear(); dyeSeedSerial.clear();
+    dyeU0.clear(); dyeV0.clear(); dyeW0.clear(); dyeUm.clear(); dyeVm.clear(); dyeWm.clear();
+    dyeNormCell.clear(); dyeNormTent.clear(); dyeNormOwn.clear(); dyeNear.clear();
+    ++dyeNormVersion;
+    dyeTracersPushed = 0;
+    dyeTracersDropped = 0; dyeTracerSlots = 0; dyeTracerStoreMB = 0.0;
+    dyeSchemeNow = -1; dyeTracersPerAxisNow = 0; dyeFluidCells = 0;
+    dyeGridStale = false; dyePrevField = false; dyeDepositTentNow = -1; dyeTrHostStale = false;
     topologyDirty = true;
     lastPressureResidual = 0.0f;
     pressureRegion.clear();
@@ -672,6 +774,183 @@ float MACWater3D::flipBlendForStep(float stepDt) const {
     const float exponent = stepDt / refTime;
     // A step of exactly the reference time uses flipBlend as written.
     return (exponent == 1.0f) ? blend : std::pow(blend, exponent);
+}
+
+bool MACWater3D::faceTouchesCutCell(int axis, int i, int j, int k) const {
+    if (cellOpenFrac.empty()) return false;
+    auto cut = [&](int ci, int cj, int ck) {
+        if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz) return false;
+        return cellOpenFrac[(std::size_t)idxCell(ci, cj, ck)] < 1.0f;
+    };
+    int ai = i, aj = j, ak = k;
+    if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+    return cut(ai, aj, ak) || cut(i, j, k);
+}
+
+bool MACWater3D::faceDefinedByProjection(int axis, int i, int j, int k) const {
+    auto liquidCellAt = [&](int ci, int cj, int ck) -> bool {
+        if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz) return false;
+        const int id = idxCell(ci, cj, ck);
+        return liquid[(std::size_t)id] != 0 && solid[(std::size_t)id] == 0;
+    };
+    const int id = (axis == 0) ? idxU(i, j, k) : (axis == 1) ? idxV(i, j, k) : idxW(i, j, k);
+    if (sdfSolidsPresent && water3d_internal::faceOpenCoeff(
+            (axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen)[(std::size_t)id]) <= 0.0f) return false;
+    int ai = i, aj = j, ak = k;
+    if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+    return liquidCellAt(ai, aj, ak) || liquidCellAt(i, j, k);
+}
+
+// Params::pressureReflection: the reflected change (uDelta = r (u - u_before)) continues into the faces behind a
+// wall the way the velocity does.  Left at zero there, the particles next to a FREE-SLIP wall got less of every push
+// than the rest and the wall dragged (the first face row of an inviscid uniform channel ran at 0.77 of the mean).
+// Held faces stay 0 (no-slip box walls: as before); SDF solids with wall friction keep 0 on their closed faces (as
+// before), free-slip ones take the free-slip constraint.
+void MACWater3D::extrapolateReflectedChange() {
+    extrapolateMacField(
+        uDelta, vDelta, wDelta, validU, validV, validW, validUNext, validVNext, validWNext,
+        extrapFrontierU, extrapFrontierV, extrapFrontierW, extrapNextFrontierU, extrapNextFrontierV, extrapNextFrontierW,
+        params.extrapolationIters,
+        [&](int axis, int i, int j, int k, int) { return faceDefinedByProjection(axis, i, j, k); });
+    if (!sdfSolidsPresent) return;
+    if (frictionOn()) {
+        for (std::size_t i = 0; i < uDelta.size(); ++i) if (sdfClosedFace(uFaceOpen, (int)i)) uDelta[i] = 0.0f;
+        for (std::size_t i = 0; i < vDelta.size(); ++i) if (sdfClosedFace(vFaceOpen, (int)i)) vDelta[i] = 0.0f;
+        for (std::size_t i = 0; i < wDelta.size(); ++i) if (sdfClosedFace(wFaceOpen, (int)i)) wDelta[i] = 0.0f;
+    } else {
+        constrainSolidFaces(uDelta, vDelta, wDelta);
+    }
+}
+
+// Params::densityCorrectsPositions: the density target alone through the projection's solve, on a zero field.
+// What comes out on the faces is the correction field (its divergence is the target); the particles' positions
+// are moved through it in advectParticles, the velocity field and the pressure are left as they are.
+void MACWater3D::solveDensityCorrection() {
+    if (corrU.size() != u.size()) corrU.assign(u.size(), 0.0f); else std::fill(corrU.begin(), corrU.end(), 0.0f);
+    if (corrV.size() != v.size()) corrV.assign(v.size(), 0.0f); else std::fill(corrV.begin(), corrV.end(), 0.0f);
+    if (corrW.size() != w.size()) corrW.assign(w.size(), 0.0f); else std::fill(corrW.begin(), corrW.end(), 0.0f);
+    if (densityPsi.size() != pressure.size()) densityPsi.assign(pressure.size(), 0.0f);
+    const float ms = lastPressureSolveMs, res = lastPressureResidual, pre = preProjectionMaxDivergence, post = postProjectionMaxDivergence;
+    const int its = lastPressureIterations;
+    u.swap(corrU); v.swap(corrV); w.swap(corrW); pressure.swap(densityPsi);
+    projectionDensityOnly = true;
+    projectLiquid();
+    projectionDensityOnly = false;
+    u.swap(corrU); v.swap(corrV); w.swap(corrW); pressure.swap(densityPsi);
+    lastPressureSolveMs += ms; lastPressureResidual = res; lastPressureIterations = its;
+    preProjectionMaxDivergence = pre; postProjectionMaxDivergence = post;
+    densityCorrectionReady = true;
+}
+
+// Params::transferCompensation (XPIC(2)): the particles take the field (uDelta), give it back to the grid at
+// their places (T uDelta, into u / v / w, whose own values wait in uTmp / vTmp / wTmp) and the field gets
+// c x the difference.  The boundary faces come back with their boundary values, so they do not change.
+void MACWater3D::compensateTransfer(float c, int iters) {
+    const bool more = iters > 1;
+    const float cCut = c * std::max(0.0f, std::min(1.0f, params.transferCompensationCutCells));   // next to a cut cell
+    // Params::transferCompensationSurfaceBand (2026-11-30): no compensation on faces within `band` cells of air (as the CUDA step)
+    const int band = std::max(0, params.transferCompensationSurfaceBand);
+    std::vector<uint8_t> nearAir;
+    if (band > 0) {
+        nearAir.assign((std::size_t)nx * ny * nz, 0);
+        for (std::size_t q = 0; q < nearAir.size(); ++q) nearAir[q] = (!liquid[q] && !solid[q]) ? 1 : 0;
+        std::vector<uint8_t> nxt(nearAir.size());
+        for (int d = 0; d < band; ++d) {
+            for (int k = 0; k < nz; ++k)
+                for (int j = 0; j < ny; ++j)
+                    for (int i = 0; i < nx; ++i) {
+                        uint8_t v = nearAir[(std::size_t)idxCell(i, j, k)];
+                        for (int dk = -1; dk <= 1 && !v; ++dk)
+                            for (int dj = -1; dj <= 1 && !v; ++dj)
+                                for (int di = -1; di <= 1 && !v; ++di) {
+                                    const int a = i + di, b2 = j + dj, c2 = k + dk;
+                                    if (a < 0 || b2 < 0 || c2 < 0 || a >= nx || b2 >= ny || c2 >= nz) continue;
+                                    v = nearAir[(std::size_t)idxCell(a, b2, c2)];
+                                }
+                        nxt[(std::size_t)idxCell(i, j, k)] = v;
+                    }
+            nearAir.swap(nxt);
+        }
+        if (params.transferCompensationThinOnly) {   // only where a solid is as near: thin water (as the CUDA step)
+            std::vector<uint8_t> nearSolid(nearAir.size());
+            for (std::size_t q = 0; q < nearSolid.size(); ++q) nearSolid[q] = solid[q] ? 1 : 0;
+            for (int d = 0; d < band; ++d) {
+                for (int k = 0; k < nz; ++k)
+                    for (int j = 0; j < ny; ++j)
+                        for (int i = 0; i < nx; ++i) {
+                            uint8_t v = nearSolid[(std::size_t)idxCell(i, j, k)];
+                            for (int dk = -1; dk <= 1 && !v; ++dk)
+                                for (int dj = -1; dj <= 1 && !v; ++dj)
+                                    for (int di = -1; di <= 1 && !v; ++di) {
+                                        const int a = i + di, b2 = j + dj, c2 = k + dk;
+                                        if (a < 0 || b2 < 0 || c2 < 0 || a >= nx || b2 >= ny || c2 >= nz) continue;
+                                        v = nearSolid[(std::size_t)idxCell(a, b2, c2)];
+                                    }
+                            nxt[(std::size_t)idxCell(i, j, k)] = v;
+                        }
+                nearSolid.swap(nxt);
+            }
+            for (std::size_t q = 0; q < nearAir.size(); ++q) nearAir[q] = (nearAir[q] && nearSolid[q]) ? 1 : 0;
+        }
+    }
+    // Params::transferCompensationMaxShare (2026-11-30): each correction at most this share of the local speed (as the CUDA step)
+    const float share = std::max(0.0f, params.transferCompensationMaxShare);
+    auto bounded = [&](int axis, int i, int j, int k, float corr, float target) -> float {
+        if (share <= 0.0f) return corr;
+        float spd2 = target * target;
+        if (more) {
+            auto vAt = [&](int a, int b, int cc) { a = std::clamp(a, 0, nx - 1); b = std::clamp(b, 0, ny); cc = std::clamp(cc, 0, nz - 1); return vRef[(std::size_t)idxV(a, b, cc)]; };
+            auto uAt = [&](int a, int b, int cc) { a = std::clamp(a, 0, nx); b = std::clamp(b, 0, ny - 1); cc = std::clamp(cc, 0, nz - 1); return uRef[(std::size_t)idxU(a, b, cc)]; };
+            auto wAt = [&](int a, int b, int cc) { a = std::clamp(a, 0, nx - 1); b = std::clamp(b, 0, ny - 1); cc = std::clamp(cc, 0, nz); return wRef[(std::size_t)idxW(a, b, cc)]; };
+            float p, q;
+            if (axis == 0) { p = 0.25f * (vAt(i - 1, j, k) + vAt(i - 1, j + 1, k) + vAt(i, j, k) + vAt(i, j + 1, k));
+                             q = 0.25f * (wAt(i - 1, j, k) + wAt(i - 1, j, k + 1) + wAt(i, j, k) + wAt(i, j, k + 1)); }
+            else if (axis == 1) { p = 0.25f * (uAt(i, j - 1, k) + uAt(i + 1, j - 1, k) + uAt(i, j, k) + uAt(i + 1, j, k));
+                                  q = 0.25f * (wAt(i, j - 1, k) + wAt(i, j - 1, k + 1) + wAt(i, j, k) + wAt(i, j, k + 1)); }
+            else { p = 0.25f * (uAt(i, j, k - 1) + uAt(i + 1, j, k - 1) + uAt(i, j, k) + uAt(i + 1, j, k));
+                   q = 0.25f * (vAt(i, j, k - 1) + vAt(i, j + 1, k - 1) + vAt(i, j, k) + vAt(i, j + 1, k)); }
+            spd2 += p * p + q * q;
+        }
+        const float lim = share * (std::sqrt(spd2) + 1.0e-3f);
+        return std::min(std::max(corr, -lim), lim);
+    };
+    auto oneSided = [&](int axis, int i, int j, int k) -> bool {
+        if (nearAir.empty()) return false;
+        int ai = i, aj = j, ak = k;
+        if (axis == 0) --ai; else if (axis == 1) --aj; else --ak;
+        return (ai >= 0 && aj >= 0 && ak >= 0 && nearAir[(std::size_t)idxCell(ai, aj, ak)]) ||
+               (i < nx && j < ny && k < nz && nearAir[(std::size_t)idxCell(i, j, k)]);
+    };
+    if (more) { uRef = uDelta; vRef = vDelta; wRef = wDelta; }   // the target (uRef.. are free after the reflection)
+    const std::vector<float>& tu = more ? uRef : uDelta;
+    const std::vector<float>& tv = more ? vRef : vDelta;
+    const std::vector<float>& tw = more ? wRef : wDelta;
+    for (int it = 0; it < std::max(1, iters); ++it) {
+        gridToParticles();   // reads uDelta (transferFixOn)
+        u.swap(uTmp); v.swap(vTmp); w.swap(wTmp);
+        particleToGrid();
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i <= nx; ++i) {
+                    const std::size_t id = (std::size_t)idxU(i, j, k);
+                    if (uWeight[id] > 1e-6f && faceDefinedByProjection(0, i, j, k) && !oneSided(0, i, j, k)) uDelta[id] += bounded(0, i, j, k, (faceTouchesCutCell(0, i, j, k) ? cCut : c) * (tu[id] - u[id]), tu[id]);
+                }
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j <= ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    const std::size_t id = (std::size_t)idxV(i, j, k);
+                    if (vWeight[id] > 1e-6f && faceDefinedByProjection(1, i, j, k) && !oneSided(1, i, j, k)) vDelta[id] += bounded(1, i, j, k, (faceTouchesCutCell(1, i, j, k) ? cCut : c) * (tv[id] - v[id]), tv[id]);
+                }
+        for (int k = 0; k <= nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    const std::size_t id = (std::size_t)idxW(i, j, k);
+                    if (wWeight[id] > 1e-6f && faceDefinedByProjection(2, i, j, k) && !oneSided(2, i, j, k)) wDelta[id] += bounded(2, i, j, k, (faceTouchesCutCell(2, i, j, k) ? cCut : c) * (tw[id] - w[id]), tw[id]);
+                }
+        u.swap(uTmp); v.swap(vTmp); w.swap(wTmp);
+        // the faces inside SDF solids (the wall-friction mirror, the closed faces) follow the corrected field
+        if (params.transferCompensationGhosts && sdfSolidsPresent) constrainSolidFaces(uDelta, vDelta, wDelta);
+    }
 }
 
 float MACWater3D::dissipationRate() const {
@@ -798,6 +1077,8 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << "open_top = " << onOff(p.openTop) << "  # boundary: free surface + outflow on top when on\n"
        << "free_slip_walls = " << onOff(p.freeSlipWalls) << "  # boundary of the advection/projection\n"
        << "viscosity_wall_on_face = " << onOff(p.viscosityWallOnFace) << "  # no-slip wall of the viscosity solve on the cell face\n"
+       << "solid_wall_friction = " << onOff(frictionOn()) << "  # SDF solids with wall friction: no-slip at their true surface (plan step 11)\n"
+       << "friction_theta_min = " << p.frictionThetaMin << "  # device: the smallest wall distance a friction link uses, in cells\n"
        << "particles_per_cell = " << p.particlesPerCell << "  # device\n"
        << "particle_volume = " << particleVolume() << " m^3  # dx^3 / particles_per_cell\n"
        << "particle_mass = " << particleMass() << " kg\n"
@@ -829,6 +1110,9 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << "density_projection = " << onOff(p.densityProjection) << "  # device (holds the particle density)\n"
        << "density_relax_time = " << effectiveDensityRelaxTime() << " s  # device; as written " << p.densityRelaxTime << " s\n"
        << "density_dead_band = " << p.densityDeadBand << "  # device, relative\n"
+       << "inflow_particles_to_face = " << onOff(p.inflowParticlesToFace) << "  # device: particles may sit between an inflow face on the border and the half cell\n"
+       << "density_mean_with_outlet = " << onOff(p.densityMeanWithOutlet) << "  # device: the density target's global mean term in full also with an outlet\n"
+       << "density_mean_outlet_band = " << p.densityMeanOutletBand << "  # device, relative: with an outlet only the mean error beyond it acts\n"
        << "pressure_tol = " << effectivePressureTol() << " 1/s  # device, max divergence; as written " << p.pressureTol << "\n"
        << "pressure_rel_tol = " << p.pressureMGRelativeTol << "  # device, relative residual\n"
        << "pressure_max_iters = " << p.pressureMGVCycles << "  # device\n"
@@ -848,6 +1132,26 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << "flip_blend = " << p.flipBlend << " kept per " << effectiveFlipBlendRefTime()
        << " s  # device (PIC damping), used only without APIC; per step at dt_last " << flipBlendForStep(dt)
        << (p.flipBlendRefTime > 0.0f ? "" : " (reference time 0: per step)") << "\n"
+       << "pressure_reflection = " << pressureReflectionInUse() << "  # device (time integration): share of the pressure push handed to the particles ahead of the move; 0 = off\n"
+       << "transfer_compensation_max_share = " << std::max(0.0f, p.transferCompensationMaxShare)
+       << "  # device (transfer): each correction at most this share of the local speed; 0 = no bound\n"
+       << "transfer_compensation_surface_band = " << std::max(0, p.transferCompensationSurfaceBand)
+       << " cells" << (p.transferCompensationThinOnly ? ", thin water only" : "") << "  # device (transfer): no compensation within this many cells of air"
+       << (p.transferCompensationThinOnly ? " and of a solid" : "") << "; 0 = off\n"
+       << "pressure_reflection_gravity_move = " << onOff(p.pressureReflectionGravityMove && pressureReflectionInUse() > 0.0f && p.gravity != 0.0f)
+       << "  # device (time integration, card only): the particles move with gravity's full pressure response (a second solve); off = the move lags at a free surface\n"
+       << "transfer_compensation = " << transferCompensationInUse() << " x " << std::max(1, p.transferCompensationIters)
+       << " round trips  # device (transfer): the APIC round trip's loss added back; 0 = off\n"
+       << "particles_to_walls = " << onOff(p.particlesToWalls && !p.twoPhase) << "  # device: particle bound at closed box walls (off: half a cell off them)\n"
+       << "liquid_surface_by_fraction = " << onOff(p.liquidSurfaceByFraction && !p.twoPhase) << "  # device: surface cells under half full are air (off: every cell with a particle is liquid)\n"
+       << "wall_ghost_mirror = " << onOff(p.wallGhostMirror && !p.twoPhase) << "  # device: the ghost faces behind the box walls mirror the open side (off: extrapolated, edges held at 0)\n"
+       << "film_floor_pressure = " << onOff(p.filmFloorPressure && !p.twoPhase) << "  # physics + device (card only): floor cells under half a cell of water are no pressure cells; shallow-water push -g dh/dx\n"
+       << "film_floor_friction = " << onOff(p.filmFloorFriction && !p.twoPhase) << "  # physics + device (card only): laminar film friction 3 mu u / h on the floor row\n"
+       << "rim_spill_height = " << p.rimSpillHeight << " m  # model choice (card only): above it the -x and z walls end; water reaching them leaves, counted; 0 = off\n"
+       << "film_contact_angle = " << p.filmContactAngleDeg << " deg  # physics, assumed angle (card only): a film's dry edge spreads only with rho g h^2 / 2 > sigma (1 - cos theta); 0 = off\n"
+       << "viscosity_pressure_predictor = " << onOff(pressurePredictorOn()) << "  # device (time splitting): the viscosity solve sees the last step's pressure push\n"
+       << "reseed_affine = " << onOff(p.reseedAffine && p.useAPIC && !p.twoPhase) << "  # device: a particle the reseeding moves reads velocity and affine matrix with the transfer's kernel\n"
+       << "density_corrects_positions = " << onOff(densitySeparateOn()) << "  # device: the density projection as its own solve, moving particles only\n"
        << "water_dissipation = " << p.waterDissipation << " kept per " << effectiveDissipationRefTime()
        << " s  # device, deletes liquid; removal rate " << dissipationRate() << " 1/s\n"
        << "vel_damping = " << p.velDamping << " 1/s  # device\n"
@@ -986,8 +1290,36 @@ bool MACWater3D::blitVolumeToGL(unsigned int volumeTex, unsigned int solidTex, i
     return backend != nullptr && backend->blitVolumeToGL(*this, volumeTex, solidTex, bounds);
 }
 
+bool MACWater3D::dyeBlitToGL(unsigned int texture, std::vector<unsigned char>* occupancy, int occBlock, int occDims[3]) {
+    if (!isCudaEnabled() || !dyeActive() || texture == 0 || dyeFlags.empty() || !dyeHostStale) return false;   // not stale: the host holds the dye
+    MACWater3DBackend* backend = activeBackend();
+    return backend != nullptr && backend->dyeBlitToGL(*this, texture, occupancy, occBlock, occDims);
+}
+
 float MACWater3D::particleDropRadius() const {
     return dx * std::cbrt(3.0f / (4.0f * 3.14159265358979f * (float)std::max(1, params.particlesPerCell)));
+}
+
+int MACWater3D::inkDisplayParticles(float zLo, float zHi, int cap, std::vector<float>& out) {
+    out.clear();
+    if (isCudaEnabled()) {
+        if (MACWater3DBackend* backend = activeBackend()) {
+            const int found = backend->inkDisplayParticles(*this, zLo, zHi, cap, out);
+            if (found >= 0) return found;
+        }
+        syncHostParticles();
+    }
+    int found = 0;
+    for (const Particle& p : particles) {
+        if (p.age < 0.0f || p.phase == kPhaseAir) continue;
+        if (!(p.ink0 > 0.5f || p.ink1 > 0.5f) || p.z < zLo || p.z > zHi) continue;
+        if (found < cap) {
+            out.push_back(p.x); out.push_back(p.y); out.push_back(p.z);
+            out.push_back(p.ink1 > p.ink0 ? 1.0f : 0.0f);
+        }
+        ++found;
+    }
+    return found;
 }
 
 int MACWater3D::sparseDisplayParticles(float iso, const float* eye, int cap, std::vector<float>& out) {
@@ -1064,6 +1396,10 @@ void MACWater3D::setBackendPreference(BackendPreference newPreference) {
     MACWater3DBackend* newBackend = activeBackend();
     if (newBackend != oldBackend) resetAirPockets();   // the per-cell pocket codes live with the backend
     if (oldBackend != newBackend && oldBackend == cudaBackendImpl.get()) {
+        if (dyeTrHostStale && dyeTracersOn() && oldBackend->dyeTracersDownload(*this)) dyeTrHostStale = false;   // the dye's tracers go along (2026-11-28)
+        if (dyeHostStale && oldBackend->dyeDownload(*this)) dyeHostStale = false;   // the dye goes along
+        dyeReloadDevice = true;
+        dyePrevField = false;
         oldBackend->syncHostAll(*this);
         clearCudaHostStateDirtyAll();
     }
@@ -1080,11 +1416,22 @@ void MACWater3D::step() {
     if (sdfSolidsDirty) rebuildSdfSolids();
     const bool emitting = !emitters.empty() || emitterGeometryDirty;
     if (emitting) prepareEmittersForStep(t0, t1);
-    if (MACWater3DBackend* backend = activeBackend()) {
-        backend->step(*this);
+    else if (params.particlesToWalls || inflowSideWalls) rebuildInflowSides();   // Params::particlesToWalls without emitters (or just switched off)
+    // Dye (2026-11-27): this step keeps a copy of the field as the projection left it; the dye is carried by it
+    // after the step (it never feeds back into the flow).
+    dyeCaptureThisStep = dyeActive();
+    if (!dyeCaptureThisStep) dyePrevField = false;   // the tracers' "field of the step before" is only that when no step was skipped
+    MACWater3DBackend* const stepBackend = activeBackend();
+    if (stepBackend != nullptr) {
+        // the viewer's wait hook (setWaitHook) for this step and its dye step only: display fetches wait as before
+        if (waitHook != nullptr) stepBackend->setWaitHook(waitHook, waitHookUser);
+        stepBackend->step(*this);
     } else {
         stepCpu();
     }
+    if (dyeCaptureThisStep) stepDye(t0, t1);
+    dyeCaptureThisStep = false;
+    if (stepBackend != nullptr && waitHook != nullptr) stepBackend->setWaitHook(nullptr, nullptr);
     if (!emitters.empty()) emitAfterStep(t0, t1);
     emitterClock = t1;
 }
@@ -1122,6 +1469,16 @@ void MACWater3D::refreshEmitters() {
     if (emitterGeometryDirty) rebuildEmitterGeometry();
 }
 
+void MACWater3D::setEmitterRateFactor(int index, double factor) {
+    if (index < 0 || index >= (int)emitters.size()) return;
+    emitters[(std::size_t)index].rateFactor = (factor > 0.0) ? factor : 0.0;
+}
+
+double MACWater3D::emitterRateFactor(int index) const {
+    if (index < 0 || index >= (int)emitters.size()) return 1.0;
+    return emitters[(std::size_t)index].rateFactor;
+}
+
 double MACWater3D::emitterArea(const EmitterSpec& spec) { return water3d_emitter::area(spec); }
 double MACWater3D::emitterFlowRate(const EmitterSpec& spec) { return water3d_emitter::flowRate(spec); }
 
@@ -1144,13 +1501,20 @@ MACWater3D::EmitterReport MACWater3D::emitterReport(int index) const {
     EmitterReport r;
     if (index < 0 || index >= (int)emitters.size()) return r;
     const EmitterRuntime& e = emitters[(std::size_t)index];
-    const water3d_emitter::Moments m = water3d_emitter::profileMoments(water3d_emitter::openingOf(e.spec));
     r.valid = e.valid;
     r.area = water3d_emitter::area(e.spec);
     r.flowRate = water3d_emitter::flowRate(e.spec);
     r.meanSpeed = (r.area > 0.0) ? r.flowRate / r.area : 0.0;
-    r.centreToMean = (m.mean > 0.0) ? 1.0 / m.mean : 1.0;
-    r.momentumFactor = (m.mean > 0.0) ? m.meanSq / (m.mean * m.mean) : 1.0;
+    if (!emitterGeometryDirty) {
+        // the geometry's own values (rebuildEmitterGeometry, the same formulas): the laminar rectangle's moments
+        // are a 400 x 400 quadrature of a 100-term series, about a second per call (2026-11-23)
+        r.centreToMean = e.centreToMean;
+        r.momentumFactor = e.momentumFactor;
+    } else {
+        const water3d_emitter::Moments m = water3d_emitter::profileMoments(water3d_emitter::openingOf(e.spec));
+        r.centreToMean = (m.mean > 0.0) ? 1.0 / m.mean : 1.0;
+        r.momentumFactor = (m.mean > 0.0) ? m.meanSq / (m.mean * m.mean) : 1.0;
+    }
     r.hydraulicDiameter = water3d_emitter::hydraulicDiameter(e.spec);
     r.faceFluxTotal = e.fluxTotal;
     r.gridInflow = e.gridInflow;
@@ -1289,6 +1653,35 @@ void MACWater3D::stepCpu() {
     debugStage("p2g");
 
     buildLiquidMask();
+    if (params.liquidSurfaceByFraction && params.ghostFluidSurface && params.particlesPerCell > 0) {
+        // Params::liquidSurfaceByFraction (2026-11-30, plan step 45; as surfaceByFractionKernel on the card): a liquid
+        // cell under half full that touches air and a cell at least half full is air in this step
+        buildGhostFluidDensity();
+        if (!ghostRho.empty()) {
+            std::vector<uint8_t> next(liquid);
+            for (int k = 0; k < nz; ++k)
+                for (int j = 0; j < ny; ++j)
+                    for (int i = 0; i < nx; ++i) {
+                        const int id = idxCell(i, j, k);
+                        if (!liquid[(std::size_t)id] || ghostRho[(std::size_t)id] >= 0.5f) continue;
+                        bool air = false, resolved = false;
+                        const int d[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+                        for (int q = 0; q < 6; ++q) {
+                            const int a = i + d[q][0], c = j + d[q][1], e = k + d[q][2];
+                            if (a < 0 || c < 0 || e < 0 || a >= nx || c >= ny || e >= nz) {
+                                if (params.openTop && c >= ny) air = true;
+                                continue;
+                            }
+                            const int nid = idxCell(a, c, e);
+                            if (solid[(std::size_t)nid]) continue;
+                            if (!liquid[(std::size_t)nid]) air = true;
+                            else if (ghostRho[(std::size_t)nid] >= 0.5f) resolved = true;
+                        }
+                        if (air && resolved) next[(std::size_t)id] = (uint8_t)0;
+                    }
+            liquid.swap(next);
+        }
+    }
     markStage(timings.liquidMaskMs);
 
     // FLIP baseline: the grid velocity right after the transfer, so that the
@@ -1302,12 +1695,31 @@ void MACWater3D::stepCpu() {
     // before gravity: solving it after adding gravity let the no-slip wall
     // faces damp the uniform g*dt increment, a creeping flow that slowly
     // stirred still liquid.  Same order as the CUDA backend.
+    // Params::viscosityPressurePredictor: the viscosity sees the field with the last step's pressure push in it.
+    const bool predictor = pressurePredictorOn() && incDt > 0.0f && uInc.size() == u.size();
+    const float incScale = predictor ? dt / incDt : 0.0f;
+    if (predictor) {
+        for (std::size_t i = 0; i < u.size(); ++i) u[i] += incScale * uInc[i];
+        for (std::size_t i = 0; i < v.size(); ++i) v[i] += incScale * vInc[i];
+        for (std::size_t i = 0; i < w.size(); ++i) w[i] += incScale * wInc[i];
+    }
     diffuseVelocityImplicit();
+    if (predictor) {
+        for (std::size_t i = 0; i < u.size(); ++i) u[i] -= incScale * uInc[i];
+        for (std::size_t i = 0; i < v.size(); ++i) v[i] -= incScale * vInc[i];
+        for (std::size_t i = 0; i < w.size(); ++i) w[i] -= incScale * wInc[i];
+    }
     markStage(timings.diffuseVelocityMs);
     debugStage("viscosity");
 
     applyBoundary();
     markStage(timings.boundaryMs);
+
+    // Params::pressureReflection / viscosityPressurePredictor: the field before gravity and the projection.  The
+    // reflected change is gravity's and the pressure's together (at rest they cancel: a resting particle carries no
+    // velocity), which is why the grid adds only dt g / (1 + r) (applyExternalForces).
+    const bool keepPush = pressurePredictorOn();
+    if (pressureReflectionInUse() > 0.0f || keepPush) { uRef = u; vRef = v; wRef = w; }
 
     applyExternalForces();
     markStage(timings.forcesMs);
@@ -1316,7 +1728,60 @@ void MACWater3D::stepCpu() {
     applyBoundary();
     markStage(timings.boundaryMs);
 
-    projectLiquid();
+    // Params::outletPlusX without backflow (as the CUDA outletBackflowKernel): an outlet face whose velocity
+    // points back into the box is set to 0 and its outlet cell is solid for this solve only.
+    std::vector<int> outletClosed, outletClosedFaces;
+    const bool unilateralOutlet = params.outletPlusX && !params.twoPhase && !solidTest.outletBackflow;
+    if (unilateralOutlet) {
+        const int bt = effectiveBorderThickness();
+        const int io = nx - bt;
+        for (int k = bt; k < nz - bt; ++k)
+            for (int j = bt; j < (params.openTop ? ny : ny - bt); ++j) {
+                const std::size_t f = (std::size_t)idxU(io, j, k), c = (std::size_t)idxCell(io, j, k);
+                if (u[f] < 0.0f && !solid[c]) { u[f] = 0.0f; solid[c] = 1; outletClosed.push_back((int)c); outletClosedFaces.push_back((int)f); }
+            }
+    }
+    // Params::pressureReflection / transferCompensation (fixes after step 14): the field the projection starts from.
+    const float reflect = pressureReflectionInUse();
+    const float compensate = transferCompensationInUse();
+    const bool transferFix = transferFixOn();
+    // Params::densityCorrectsPositions: the pressure solves below are the plain projection
+    const bool densSeparate = densitySeparateOn();
+    densityTargetSuppressed = densSeparate;
+    densityCorrectionReady = false;
+    if (!unilateralOutlet) {
+        projectLiquid();
+    } else {
+        // unilateral outlet faces (as the CUDA step): an open face the solve turns inwards is shut too and the
+        // step solves again from the field it had before (at most 3 more solves)
+        const std::vector<float> u0 = u, v0 = v, w0 = w;
+        projectLiquid();
+        const int bt = effectiveBorderThickness();
+        const int io = nx - bt;
+        for (int pass = 0; pass < 3; ++pass) {
+            int shut = 0;
+            for (int k = bt; k < nz - bt; ++k)
+                for (int j = bt; j < (params.openTop ? ny : ny - bt); ++j) {
+                    const std::size_t f = (std::size_t)idxU(io, j, k), c = (std::size_t)idxCell(io, j, k);
+                    if (!solid[c] && u[f] < 0.0f) { solid[c] = 1; outletClosed.push_back((int)c); outletClosedFaces.push_back((int)f); ++shut; }
+                }
+            if (shut == 0) break;
+            u = u0; v = v0; w = w0;
+            for (int f : outletClosedFaces) u[(std::size_t)f] = 0.0f;
+            projectLiquid();
+        }
+    }
+    if (keepProjectedField) {   // 2026-11-30 (value files): the projection's own cell types and target (as the CUDA step)
+        projectedCellType.assign(solid.size(), 0);
+        for (std::size_t c = 0; c < solid.size(); ++c)
+            projectedCellType[c] = solid[c] ? 2 : ((c < liquid.size() && liquid[c]) ? 1 : 0);   // solid holds the shut outlet cells here
+        projectedDivTarget.assign(solid.size(), 0.0f);
+        for (std::size_t c = 0; c < solid.size() && c < densityTarget.size(); ++c)
+            if (projectedCellType[c] == 1) projectedDivTarget[c] = densityTarget[c];
+    }
+    densityTargetSuppressed = false;
+    if (densSeparate) solveDensityCorrection();   // with the outlet cells the projection shut
+    for (int c : outletClosed) solid[(std::size_t)c] = 0;
     markStage(timings.projectMs);
     debugStage("pressure");
 
@@ -1326,13 +1791,64 @@ void MACWater3D::stepCpu() {
     for (std::size_t i = 0; i < u.size(); ++i) uDelta[i] = u[i] - uPrev[i];
     for (std::size_t i = 0; i < v.size(); ++i) vDelta[i] = v[i] - vPrev[i];
     for (std::size_t i = 0; i < w.size(); ++i) wDelta[i] = w[i] - wPrev[i];
+    if (keepPush) {
+        // the pressure push of this step, for the next step's viscosity solve
+        for (int f : outletClosedFaces) uRef[(std::size_t)f] = 0.0f;
+        uInc.resize(u.size()); vInc.resize(v.size()); wInc.resize(w.size());
+        for (std::size_t i = 0; i < u.size(); ++i) uInc[i] = u[i] - uRef[i];
+        for (std::size_t i = 0; i < v.size(); ++i) vInc[i] = v[i] - vRef[i];
+        for (std::size_t i = 0; i < w.size(); ++i) wInc[i] = w[i] - wRef[i];
+        incDt = dt;
+    } else {
+        incDt = 0.0f;
+    }
+    if (transferFix) {
+        // r (u - u_before_projection), on the faces the step defined (before the extrapolation)
+        if (reflect > 0.0f) {
+            for (int f : outletClosedFaces) uRef[(std::size_t)f] = 0.0f;   // a shut outlet face is a wall, not a pressure push
+            for (std::size_t i = 0; i < u.size(); ++i) uDelta[i] = reflect * (u[i] - uRef[i]);
+            for (std::size_t i = 0; i < v.size(); ++i) vDelta[i] = reflect * (v[i] - vRef[i]);
+            for (std::size_t i = 0; i < w.size(); ++i) wDelta[i] = reflect * (w[i] - wRef[i]);
+        } else {
+            std::fill(uDelta.begin(), uDelta.end(), 0.0f);
+            std::fill(vDelta.begin(), vDelta.end(), 0.0f);
+            std::fill(wDelta.begin(), wDelta.end(), 0.0f);
+        }
+    }
     markStage(timings.setupMs);
 
     extrapolateVelocity();
     markStage(timings.extrapolateMs);
     debugStage("extrapolate");
+    // Params::wallGhostMirror (2026-11-30, plan step 45): the ghost faces behind the box walls the particles read
+    auto mirrorWallGhostsCpu = [&](bool transferField) {
+        const int bt = effectiveBorderThickness();
+        const bool outletX = params.outletPlusX && !params.twoPhase;
+        mirrorBoxWallGhosts(transferField ? uDelta : u, 0, nx, ny, nz, bt, params.openTop, outletX, params.freeSlipWalls);
+        mirrorBoxWallGhosts(transferField ? vDelta : v, 1, nx, ny, nz, bt, params.openTop, outletX, params.freeSlipWalls);
+        mirrorBoxWallGhosts(transferField ? wDelta : w, 2, nx, ny, nz, bt, params.openTop, outletX, params.freeSlipWalls);
+    };
 
     applyBoundary();
+    for (int f : outletClosedFaces) u[(std::size_t)f] = 0.0f;   // the shut outlet faces stay shut for the transfer back
+    if (keepProjectedField && projectedU.size() == u.size()) for (int f : outletClosedFaces) projectedU[(std::size_t)f] = 0.0f;
+    if (dyeCaptureThisStep && dyeU.size() == u.size()) for (int f : outletClosedFaces) dyeU[(std::size_t)f] = 0.0f;   // the dye's copy too
+    if (reflect > 0.0f) {
+        extrapolateReflectedChange();
+        for (int f : outletClosedFaces) uDelta[(std::size_t)f] = 0.0f;
+    }
+    if (transferFix) {
+        // the field the particles read: u + the reflected change, then the transfer's own loss added back
+        for (std::size_t i = 0; i < u.size(); ++i) uDelta[i] += u[i];
+        for (std::size_t i = 0; i < v.size(); ++i) vDelta[i] += v[i];
+        for (std::size_t i = 0; i < w.size(); ++i) wDelta[i] += w[i];
+        if (params.wallGhostMirror && !params.twoPhase) mirrorWallGhostsCpu(true);   // Params::wallGhostMirror: what the round trip reads
+        if (compensate > 0.0f) compensateTransfer(compensate, params.transferCompensationIters);
+    }
+    if (params.wallGhostMirror && !params.twoPhase) {   // Params::wallGhostMirror (2026-11-30): the fields the particles read and move with
+        mirrorWallGhostsCpu(false);
+        if (transferFix) mirrorWallGhostsCpu(true);
+    }
     markStage(timings.boundaryMs);
 
     gridToParticles();

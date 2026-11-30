@@ -28,6 +28,48 @@ W3D_HD inline float relaxClampAxis(float value, int cell, float dx, float lo, fl
     return value < a ? a : (value > b ? b : value);
 }
 
+// Params::inflowParticlesToFace (plan step 13, 2026-11-25): every particle is
+// held half a cell from the box walls, but in front of an emitter's inflow
+// face on the box border a particle may sit between the face and that half
+// cell (kInflowFaceMargin cells from the face).  Without it the inlet's new
+// particles were pinned to the plane half a cell out, the first cell held
+// 0.61-0.77 of its particles and the density projection answered with a sink
+// (step 12: 0.93 Q behind the inlet).  Bits of MACWater3D::inflowSides() per
+// cell (the cell in front of the face): bit 2a = face on the cell's lower
+// side along axis a, bit 2a + 1 = upper side.
+constexpr float kInflowFaceMargin = 0.01f;
+// Bit 6 of the same mask: the cell lies within kInflowNearCells cells behind
+// an inflow face on the border (the face's front cell included).  The density
+// projection treats such a cell like a surface cell (only pile-ups over 30 %
+// are relaxed, no deficit): the emitter delivers exactly Q in particles, so a
+// deficit there is the emission's sampling (new particles arrive in sheets),
+// not lost water.  Without it a few hundred cells behind the inlet dipped
+// just past the 10 % dead band on some steps and their sinks put noise of
+// twice the laminar pressure drop into the duct's pressure at water (step 13).
+constexpr unsigned kInflowNearBit = 0x40u;
+// Params::densityMeanOutletBand: the part of v beyond +-band (band <= 0: v).
+W3D_HD inline float softThreshold(float v, float band) {
+    if (!(band > 0.0f)) return v;
+    return v > band ? v - band : (v < -band ? v + band : 0.0f);
+}
+constexpr int kInflowNearCells = 3;
+
+// The particle bounds [lo, hi] along one axis for a particle whose (border-
+// clamped) cell carries `bits`; lo / hi are the half-cell bounds otherwise.
+W3D_HD inline void inflowAxisBounds(unsigned bits, int axis, int bt, int n, float dx, float& lo, float& hi) {
+    if (bits & (1u << (2 * axis))) lo = ((float)bt + kInflowFaceMargin) * dx;
+    if (bits & (1u << (2 * axis + 1))) hi = ((float)(n - bt) - kInflowFaceMargin) * dx;
+}
+
+// The cell inside the box's open part (border cells excluded) that holds a
+// particle at x along one axis: the cell whose inflow bits decide its bounds.
+W3D_HD inline int inflowCellAxis(float x, float dx, int bt, int n) {
+    int c = (int)floorf(x / dx);
+    if (c < bt) c = bt;
+    if (c > n - bt - 1) c = n - bt - 1;
+    return c;
+}
+
 inline int clampi(int v, int lo, int hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;

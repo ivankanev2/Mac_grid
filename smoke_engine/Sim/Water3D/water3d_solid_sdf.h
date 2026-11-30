@@ -28,6 +28,22 @@
 // next to the liquid gets the extrapolated velocity minus its component along
 // the SDF normal (Batty's constraint), so particles at the wall sample a
 // tangential velocity.  The viscosity solve holds closed faces at zero.
+// Wall friction (plan step 11, 2026-11-24; SolidSpec::wallFriction, single
+// phase): the viscosity solve puts the no-slip wall at the true surface
+// (Gibou, Fedkiw, Cheng, Kang 2002): a face whose stencil neighbour lies across
+// the surface uses the wall's velocity at theta dx (theta from the exact SDF
+// at the two face centres, at least Params::frictionThetaMin) with the weight
+// 1 / theta; faces whose centre lies in the solid are no unknowns.  The closed
+// faces in the solid then carry the velocity mirrored through the surface
+// (zero at the surface, growing with the depth at the shear of the water
+// beside it), not the extrapolated one, before the constraint takes out the
+// normal part: the particles at the wall sample the wall layer.  An open
+// face whose centre lies in the solid gets the mirrored tangential part too
+// and keeps the projection's normal part (measured in the slot at 30 degrees,
+// CPU: the particles in the first quarter cell moved 4.5 x the exact speed
+// with the closed faces alone, 1.4 x with these).
+// rebuildFrictionLinks, mirrorFrictionGhosts below; the CUDA backend uses the
+// same arrays (uploaded with the face fractions).
 // Walls thinner than kSolidMinWallCells cells grow outwards (inner surface
 // kept): the simulation then sees what it can resolve; the export writes the
 // simulated geometry.
@@ -461,6 +477,7 @@ void MACWater3D::rebuildSdfSolids() {
         removeAirInLiquidCells();
         edited = edited || particles.size() != before2;
     }
+    rebuildFrictionLinks();   // plan step 11 (before the backend uploads the face data)
     ++sdfVersion;
     diffusionStencilDirty = true;
     topologyDirty = true;
@@ -626,6 +643,11 @@ void MACWater3D::constrainSolidFaces(std::vector<float>& fu, std::vector<float>&
         return;
     }
     sdfScratchU = fu; sdfScratchV = fv; sdfScratchW = fw;
+    // wall friction (plan step 11): the faces in a friction solid take the velocity mirrored through its surface
+    const bool mirror = frictionOn() && !solidTest.frictionFreeMirror;
+    const bool mirrorOpen = mirror && !solidTest.frictionMirrorClosedOnly;
+    if (mirrorOpen) { frictionProjU = fu; frictionProjV = fv; frictionProjW = fw; }
+    if (mirror) mirrorFrictionGhosts(sdfScratchU, sdfScratchV, sdfScratchW);
     const float band = 3.0f * dx;
     auto component = [&](int axis, std::vector<float>& f, const std::vector<float>& open) {
         const int sx = (axis == 0) ? nx + 1 : nx, sy = (axis == 1) ? ny + 1 : ny, sz = (axis == 2) ? nz + 1 : nz;
@@ -654,6 +676,237 @@ void MACWater3D::constrainSolidFaces(std::vector<float>& fu, std::vector<float>&
     component(0, fu, uFaceOpen);
     component(1, fv, vFaceOpen);
     component(2, fw, wFaceOpen);
+    if (mirrorOpen) {
+        // open faces whose centre lies in a friction solid: the mirrored tangential part, the projection's normal part
+        for (int a = 0; a < 3; ++a) {
+            std::vector<float>& f = (a == 0) ? fu : (a == 1 ? fv : fw);
+            const std::vector<float>& open = (a == 0) ? uFaceOpen : (a == 1 ? vFaceOpen : wFaceOpen);
+            const int sx = (a == 0) ? nx + 1 : nx, sy = (a == 1) ? ny + 1 : ny;
+            for (const int id : friction[a].ghost) {
+                if (water3d_internal::faceOpenCoeff(open[(std::size_t)id]) <= 0.0f) continue;
+                const int i = id % sx, j = (id / sx) % sy, k = id / (sx * sy);
+                const float x = (i + (a == 0 ? 0.0f : 0.5f)) * dx, y = (j + (a == 1 ? 0.0f : 0.5f)) * dx, z = (k + (a == 2 ? 0.0f : 0.5f)) * dx;
+                float gx, gy, gz;
+                (void)solidPhiAt(x, y, z, &gx, &gy, &gz);
+                const float gn = std::sqrt(gx * gx + gy * gy + gz * gz);
+                if (gn < 1e-6f) continue;
+                const float n[3] = {gx / gn, gy / gn, gz / gn};
+                const float vm[3] = {a == 0 ? sdfScratchU[(std::size_t)id] : sampleU(sdfScratchU, x, y, z),
+                                     a == 1 ? sdfScratchV[(std::size_t)id] : sampleV(sdfScratchV, x, y, z),
+                                     a == 2 ? sdfScratchW[(std::size_t)id] : sampleW(sdfScratchW, x, y, z)};
+                const float vp[3] = {a == 0 ? frictionProjU[(std::size_t)id] : sampleU(frictionProjU, x, y, z),
+                                     a == 1 ? frictionProjV[(std::size_t)id] : sampleV(frictionProjV, x, y, z),
+                                     a == 2 ? frictionProjW[(std::size_t)id] : sampleW(frictionProjW, x, y, z)};
+                const float vmn = vm[0] * n[0] + vm[1] * n[1] + vm[2] * n[2], vpn = vp[0] * n[0] + vp[1] * n[1] + vp[2] * n[2];
+                f[(std::size_t)id] = vm[a] - vmn * n[a] + vpn * n[a];
+            }
+        }
+    }
+}
+
+// ---- wall friction (plan step 11) ---------------------------------------------
+
+// The exact SDF of the solids that hold the water (SolidSpec::wallFriction), carves applied as in sdfCombined.
+double MACWater3D::sdfFrictionCombined(const water3d_sdf::V3& p) const {
+    double phi = 1e9;
+    bool any = false;
+    for (const auto& rtp : solidsRt) {
+        const SolidRuntime& rt = *rtp;
+        if (!rt.spec.enabled || rt.report.status == SolidStatus::MeshError || rt.report.status == SolidStatus::Disabled) continue;
+        if (rt.spec.carve) { if (any) phi = std::max(phi, -rt.geom.distance(p)); continue; }
+        if (!(rt.spec.wallFriction || solidTest.frictionAllSolids)) continue;
+        const double d = rt.geom.distance(p);
+        phi = any ? std::min(phi, d) : d;
+        any = true;
+    }
+    return any ? phi : 1e9;
+}
+
+// Per face lattice: the exact SDF of the friction solids at every face centre within 3.5 cells of a solid (the
+// node SDF of all solids tells which: the friction solids' SDF is never below it), then the weights.
+void MACWater3D::rebuildFrictionLinks() {
+    namespace sd = water3d_sdf;
+    frictionPresent = false;
+    for (int a = 0; a < 3; ++a) friction[a] = FrictionLattice{};
+    if (sdfSolidsPresent && !solidPhiNode.empty()) {
+        for (const auto& rtp : solidsRt) {
+            const SolidRuntime& rt = *rtp;
+            if (rt.spec.enabled && !rt.spec.carve && (rt.spec.wallFriction || solidTest.frictionAllSolids) &&
+                rt.report.status != SolidStatus::MeshError && rt.report.status != SolidStatus::Disabled) frictionPresent = true;
+        }
+    }
+    if (!frictionPresent) { rebuildFrictionWeights(); return; }
+    const sd::V3 origin = water3dSdfV(tankOrigin());
+    const double h = dx;
+    auto& pool = sharedChunkWorkerPool();
+    for (int a = 0; a < 3; ++a) {
+        const int sx = (a == 0) ? nx + 1 : nx, sy = (a == 1) ? ny + 1 : ny, sz = (a == 2) ? nz + 1 : nz;
+        FrictionLattice& L = friction[a];
+        L.phi.assign((std::size_t)sx * sy * sz, 1.0e9f);
+        pool.parallelFor(sz, 1, [&](int b, int e) {
+            for (int k = b; k < e; ++k)
+                for (int j = 0; j < sy; ++j)
+                    for (int i = 0; i < sx; ++i) {
+                        const double x = (i + (a == 0 ? 0.0 : 0.5)) * h, y = (j + (a == 1 ? 0.0 : 0.5)) * h, z = (k + (a == 2 ? 0.0 : 0.5)) * h;
+                        if (solidPhiAt((float)x, (float)y, (float)z, nullptr, nullptr, nullptr) > 3.5f * dx) continue;
+                        L.phi[(std::size_t)i + (std::size_t)sx * ((std::size_t)j + (std::size_t)sy * k)] = (float)sdfFrictionCombined(sd::v3(x, y, z) - origin);
+                    }
+        });
+    }
+    rebuildFrictionWeights();
+}
+
+void MACWater3D::refreshFrictionWeights() {
+    if (frictionPresent && (frictionThetaMinBuilt != params.frictionThetaMin || frictionStaircaseBuilt != solidTest.frictionStaircase ||
+                            frictionMirrorClosedOnlyBuilt != solidTest.frictionMirrorClosedOnly))
+        rebuildFrictionWeights();
+}
+
+// From the faces' SDF: per face its links (a neighbour of the same lattice across the surface: theta = phi_face /
+// (phi_face - phi_neighbour), at least Params::frictionThetaMin, weight 1 / theta, wall term u_wall / theta at the
+// crossing), the faces in the solid, and the ghost layers for mirrorFrictionGhosts.
+void MACWater3D::rebuildFrictionWeights() {
+    frictionThetaMinBuilt = params.frictionThetaMin;
+    frictionStaircaseBuilt = solidTest.frictionStaircase;
+    frictionMirrorClosedOnlyBuilt = solidTest.frictionMirrorClosedOnly;
+    ++frictionVersion;
+    if (!frictionPresent) return;
+    const float thetaMin = std::clamp(params.frictionThetaMin, 1.0e-4f, 1.0f);
+    const int off[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+    for (int a = 0; a < 3; ++a) {
+        const int sx = (a == 0) ? nx + 1 : nx, sy = (a == 1) ? ny + 1 : ny, sz = (a == 2) ? nz + 1 : nz;
+        const std::size_t n = (std::size_t)sx * sy * sz;
+        FrictionLattice& L = friction[a];
+        const std::vector<float>& open = (a == 0) ? uFaceOpen : (a == 1 ? vFaceOpen : wFaceOpen);
+        L.mask.assign(n, (uint8_t)0);
+        L.diag.assign(n, 0.0f);
+        L.rhs.assign(n, 0.0f);
+        L.links = L.inside = 0;
+        auto at = [&](int i, int j, int k) { return (std::size_t)i + (std::size_t)sx * ((std::size_t)j + (std::size_t)sy * k); };
+        for (int k = 0; k < sz; ++k)
+            for (int j = 0; j < sy; ++j)
+                for (int i = 0; i < sx; ++i) {
+                    const std::size_t id = at(i, j, k);
+                    const float pf = L.phi[id];
+                    if (pf <= 0.0f) { L.mask[id] = 64u; ++L.inside; continue; }
+                    if (pf > 1.5f * dx) continue;   // the SDF is 1-Lipschitz: no neighbour one cell away lies across
+                    for (int t = 0; t < 6; ++t) {
+                        const int ni = i + off[t][0], nj = j + off[t][1], nk = k + off[t][2];
+                        if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+                        const float pn = L.phi[at(ni, nj, nk)];
+                        if (pn > 0.0f) continue;
+                        float theta = solidTest.frictionStaircase ? 1.0f : pf / (pf - pn);
+                        theta = std::clamp(theta, thetaMin, 1.0f);
+                        const float cx = (i + (a == 0 ? 0.0f : 0.5f) + theta * off[t][0]) * dx;
+                        const float cy = (j + (a == 1 ? 0.0f : 0.5f) + theta * off[t][1]) * dx;
+                        const float cz = (k + (a == 2 ? 0.0f : 0.5f) + theta * off[t][2]) * dx;
+                        L.mask[id] = (uint8_t)(L.mask[id] | (1u << t));
+                        L.diag[id] += 1.0f / theta;
+                        L.rhs[id] += frictionWallVelocity(a, cx, cy, cz) / theta;
+                        ++L.links;
+                    }
+                }
+        // ghosts: faces in the solid within 3 cells of the surface (closed ones; also the open ones, whose centre lies
+        // in the solid, unless solidTest.frictionMirrorClosedOnly), layer 1 beside an open face outside it
+        const float band = 3.0f * dx;
+        std::vector<int> layer(n, 0);
+        std::vector<int> cur, next;
+        const bool mirrorOpen = !solidTest.frictionMirrorClosedOnly;
+        auto isGhost = [&](std::size_t id) { return L.phi[id] <= 0.0f && L.phi[id] >= -band && (mirrorOpen || water3d_internal::faceOpenCoeff(open[id]) <= 0.0f); };
+        auto isOutside = [&](std::size_t id) { return L.phi[id] > 0.0f && water3d_internal::faceOpenCoeff(open[id]) > 0.0f; };
+        for (int k = 0; k < sz; ++k)
+            for (int j = 0; j < sy; ++j)
+                for (int i = 0; i < sx; ++i) {
+                    const std::size_t id = at(i, j, k);
+                    if (!isGhost(id)) continue;
+                    for (int t = 0; t < 6; ++t) {
+                        const int ni = i + off[t][0], nj = j + off[t][1], nk = k + off[t][2];
+                        if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+                        if (isOutside(at(ni, nj, nk))) { layer[id] = 1; cur.push_back((int)id); break; }
+                    }
+                }
+        std::vector<int> ghostIndex(n, -1);
+        L.ghost.clear();   // a rebuild (Params::frictionThetaMin changed) starts the lists afresh
+        L.layerStart.clear();
+        for (int lay = 1; !cur.empty() && lay <= 8; ++lay) {
+            L.layerStart.push_back((int)L.ghost.size());
+            for (int id : cur) { ghostIndex[(std::size_t)id] = (int)L.ghost.size(); L.ghost.push_back(id); }
+            next.clear();
+            for (int id : cur) {
+                const int i = id % sx, j = (id / sx) % sy, k = id / (sx * sy);
+                for (int t = 0; t < 6; ++t) {
+                    const int ni = i + off[t][0], nj = j + off[t][1], nk = k + off[t][2];
+                    if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+                    const std::size_t nid = at(ni, nj, nk);
+                    if (layer[nid] != 0 || !isGhost(nid)) continue;
+                    layer[nid] = lay + 1;
+                    next.push_back((int)nid);
+                }
+            }
+            cur.swap(next);
+        }
+        L.layerStart.push_back((int)L.ghost.size());
+        L.nbStart.assign(1, 0);
+        L.nb.clear();
+        L.nbPhiSum.assign(L.ghost.size(), 0.0f);
+        for (std::size_t q = 0; q < L.ghost.size(); ++q) {
+            const int id = L.ghost[q];
+            const int i = id % sx, j = (id / sx) % sy, k = id / (sx * sy);
+            const int lay = layer[(std::size_t)id];
+            for (int t = 0; t < 6; ++t) {
+                const int ni = i + off[t][0], nj = j + off[t][1], nk = k + off[t][2];
+                if (ni < 0 || nj < 0 || nk < 0 || ni >= sx || nj >= sy || nk >= sz) continue;
+                const std::size_t nid = at(ni, nj, nk);
+                if (lay == 1) {
+                    if (isOutside(nid)) { L.nb.push_back((int)nid); L.nbPhiSum[q] += L.phi[nid]; }
+                } else if (layer[nid] == lay - 1) {
+                    L.nb.push_back(ghostIndex[nid]);
+                }
+            }
+            L.nbStart.push_back((int)L.nb.size());
+        }
+        L.s.assign(L.ghost.size(), 0.0f);
+        L.cap.assign(L.ghost.size(), 0.0f);
+    }
+}
+
+// The faces in a friction solid (ghosts) get the velocity mirrored through its surface: layer 1 the shear of its
+// outside neighbours, s = sum (u - u_wall) / sum phi (exact for a velocity growing linearly from the wall), later
+// layers the mean s of their neighbours in the layer before; the value u_wall + s phi (phi < 0: the opposite sign
+// at the mirror depth), at most as large as the outside velocities it came from (a thin wall layer: the mirror
+// of the water's speed, not a line through it).  On copies of the fields (constrainSolidFaces).
+void MACWater3D::mirrorFrictionGhosts(std::vector<float>& su, std::vector<float>& sv, std::vector<float>& sw) {
+    for (int a = 0; a < 3; ++a) {
+        FrictionLattice& L = friction[a];
+        if (L.ghost.empty()) continue;
+        std::vector<float>& f = (a == 0) ? su : (a == 1 ? sv : sw);
+        const int sx = (a == 0) ? nx + 1 : nx, sy = (a == 1) ? ny + 1 : ny;
+        auto wallAt = [&](int id) {
+            const int i = id % sx, j = (id / sx) % sy, k = id / (sx * sy);
+            return frictionWallVelocity(a, (i + (a == 0 ? 0.0f : 0.5f)) * dx, (j + (a == 1 ? 0.0f : 0.5f)) * dx, (k + (a == 2 ? 0.0f : 0.5f)) * dx);
+        };
+        const int layers = (int)L.layerStart.size() - 1;
+        for (int lay = 0; lay < layers; ++lay) {
+            for (int q = L.layerStart[(std::size_t)lay]; q < L.layerStart[(std::size_t)lay + 1]; ++q) {
+                const float uw = wallAt(L.ghost[(std::size_t)q]);
+                float sum = 0.0f, cap = 0.0f;
+                const int b = L.nbStart[(std::size_t)q], e = L.nbStart[(std::size_t)q + 1];
+                if (lay == 0) {
+                    for (int m = b; m < e; ++m) { const float d = f[(std::size_t)L.nb[(std::size_t)m]] - uw; sum += d; cap = std::max(cap, std::fabs(d)); }
+                    L.s[(std::size_t)q] = L.nbPhiSum[(std::size_t)q] > 0.0f ? sum / L.nbPhiSum[(std::size_t)q] : 0.0f;
+                } else {
+                    for (int m = b; m < e; ++m) { const int g = L.nb[(std::size_t)m]; sum += L.s[(std::size_t)g]; cap = std::max(cap, L.cap[(std::size_t)g]); }
+                    L.s[(std::size_t)q] = e > b ? sum / (float)(e - b) : 0.0f;
+                }
+                L.cap[(std::size_t)q] = cap;
+            }
+        }
+        for (std::size_t q = 0; q < L.ghost.size(); ++q) {
+            const int id = L.ghost[q];
+            const float uw = wallAt(id);
+            f[(std::size_t)id] = uw + std::clamp(L.s[q] * L.phi[(std::size_t)id], -L.cap[q], L.cap[q]);
+        }
+    }
 }
 
 // Liquid extrapolated into cut cells without particles (cut cells are not
@@ -691,6 +944,12 @@ void MACWater3D::extendLiquidIntoCutCells(const std::vector<uint8_t>* keepAir) {
     const bool fillWhole = !params.twoPhase;
     if ((!cut && !fillWhole) || solidTest.noLiquidExtend) return;
     const int cellCount = nx * ny * nz;
+    // Params::liquidFillsBox (single phase): no air in the box, every open cell is liquid.
+    if (fillWhole && params.liquidFillsBox && keepAir == nullptr) {
+        if (cut) sdfLiquidOccupied.assign(liquid.begin(), liquid.end());
+        for (int id = 0; id < cellCount; ++id) liquid[(std::size_t)id] = solid[(std::size_t)id] ? (uint8_t)0 : (uint8_t)1;
+        return;
+    }
     const int passes = cut ? water3d_solid::kLiquidExtendPasses : 1;
     if (cut) sdfLiquidOccupied.assign(liquid.begin(), liquid.end());
     // A sliver (it cannot hold one particle at the rest density) without

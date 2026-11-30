@@ -223,8 +223,8 @@ void DrawBakeWindow(Frame& f)
             KeyValue("Cell size", "%.4g mm", 1000.0f * Water3DPendingCellSize(ui));
             KeyValue("Box size", "%.4g m", Water3DPendingBoxSize(ui));
             if (asSetUp) {
-                static const char* const sceneNames[] = { "empty tank", "dam break", "pool", "bubble in a pool", "bottle over a pool" };
-                KeyValue("Start scene", "%s", sceneNames[std::clamp(ui.water3DScene, 0, 4)]);
+                static const char* const sceneNames[] = { "empty tank", "dam break", "pool", "bubble in a pool", "bottle over a pool", "channel with inlet" };
+                KeyValue("Start scene", "%s", sceneNames[std::clamp(ui.water3DScene, 0, kWater3DSceneCount - 1)]);
                 KeyValue("Air, top", "%s, %s top", ui.water3DTwoPhase ? "two-phase" : "single phase", ui.water3DOpenTop ? "open" : "closed");
                 if (ui.water3DEmitterOn) {
                     // With the tank as the bake will build it (a pending grid, a default nozzle that follows it).

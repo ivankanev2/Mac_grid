@@ -3289,7 +3289,8 @@ bool projectTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim) {
             b->d_densB, b->d_type0, b->d_cgQ, b->d_densityTarget, b->nx, b->ny, b->nz,
             1.0f / tau, invDt, std::max(0.0f, b->params.densityDeadBand), std::max(0.0f, b->params.densityMaxError),
             meanSum, meanCount, openTop, devField<float>(st, offsetof(DeviceStats, maxDensityErr)),
-            b->sdf ? b->d_cellOpen : nullptr, b->sdf ? b->d_openDens : nullptr);
+            b->sdf ? b->d_cellOpen : nullptr, b->sdf ? b->d_openDens : nullptr,
+            -1.0f, nullptr);   // the outlet is single phase only (Params::outletPlusX): the global term always
     } else {
         W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_densityTarget, 0, (std::size_t)n * sizeof(float)));
     }
@@ -3450,7 +3451,9 @@ bool reseedTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim, int& liquid
                 b->d_particles, b->particleCount, moves, b->d_tpCounters + kTPCntSpawn,
                 b->d_region, b->d_solid, b->d_binCountL, b->d_u, b->d_v, b->d_w,
                 nullptr, nullptr, nullptr, b->d_relaxMask,
-                b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, b->d_particleCell, b->d_particleRank, b->d_reseedPlan);
+                b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, b->d_particleCell, b->d_particleRank, b->d_reseedPlan,
+                nullptr, -1, nullptr,   // two-phase: no ink transfer (out of scope, plan step 9)
+                nullptr, nullptr, nullptr);   // no Params::reseedAffine
             tpThinPlanKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_reseedPlan, n, b->d_binKillL);
             win.killL = b->d_binKillL;
             win.highBandL = 0;
@@ -3525,9 +3528,9 @@ bool applyViscosityDevice(MACWater3DCudaBackend* b) {
     launchEmitterViscosityRhs(b, alpha);
     const float omega = clampf3D(b->params.diffuseOmega, 0.1f, 1.0f);
     for (int it = 0; it < sweeps; ++it) {
-        diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenU : nullptr);
-        diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenV : nullptr);
-        diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenW : nullptr);
+        diffuseJacobiKernel<<<gridFor(b->uCount), kThreads>>>(b->d_u, b->d_uDelta, b->d_uTmp, b->d_solid, b->d_viscU, b->nx, b->ny, b->nz, alpha, omega, 0, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenU : nullptr, b->params.viscositySlipWalls, ViscWallDev{});
+        diffuseJacobiKernel<<<gridFor(b->vCount), kThreads>>>(b->d_v, b->d_vDelta, b->d_vTmp, b->d_solid, b->d_viscV, b->nx, b->ny, b->nz, alpha, omega, 1, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenV : nullptr, b->params.viscositySlipWalls, ViscWallDev{});
+        diffuseJacobiKernel<<<gridFor(b->wCount), kThreads>>>(b->d_w, b->d_wDelta, b->d_wTmp, b->d_solid, b->d_viscW, b->nx, b->ny, b->nz, alpha, omega, 2, b->openTop, b->params.viscosityWallOnFace, b->sdf ? b->d_faceOpenW : nullptr, b->params.viscositySlipWalls, ViscWallDev{});
         std::swap(b->d_u, b->d_uTmp);
         std::swap(b->d_v, b->d_vTmp);
         std::swap(b->d_w, b->d_wTmp);
@@ -3776,13 +3779,15 @@ bool runCudaStepTwoPhase(MACWater3DCudaBackend* b, MACWater3D& sim) {
         nullptr, nullptr, nullptr,   // sampling ignores cut-face fractions (plan row 5)
         b->d_uA, b->d_vA, b->d_wA, b->d_uDeltaA, b->d_vDeltaA, b->d_wDeltaA,
         devField<double>(st, offsetof(DeviceStats, airSpeedSq)), true, (b->sdf && b->sdfPush) ? b->d_solidPhi : nullptr, b->sdfPath,
-        b->d_solid, b->d_counters + 1, b->d_counters + 6,
-        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, flipBlendForStep(b), b->params.useAPIC,
+        b->d_solid, b->d_counters + 1, b->d_counters + 6, devField<double>(st, offsetof(DeviceStats, inkLeft)),
+        b->nx, b->ny, b->nz, b->dx, b->dt, bt, b->openTop, false, flipBlendForStep(b), b->params.useAPIC,
         devField<double>(st, offsetof(DeviceStats, particleSpeedSq)),
         keepProb, (unsigned int)(sim.stepCounter * 9781 + 17), b->d_counters + 3,
         b->d_binCountL, b->d_binCountA, b->d_particleCell, b->d_particleRank,
         devField<double>(st, offsetof(DeviceStats, liquidYSum)), devField<double>(st, offsetof(DeviceStats, airYSum)),
-        devField<float>(st, offsetof(DeviceStats, maxLiquidY)));
+        devField<float>(st, offsetof(DeviceStats, maxLiquidY)), nullptr,   // two-phase: no inflow side bits (MACWater3D::rebuildInflowSides)
+        nullptr, nullptr, nullptr,   // no Params::pressureReflection / transferCompensation in two-phase
+        nullptr, nullptr, nullptr);  // no Params::densityCorrectsPositions either
     // Live totals per phase after the transfer's kills (the reseeding policy).
     if (!launchBinTotals(b)) return false;
     {

@@ -45,7 +45,7 @@ inline void MACWater3D::projectLiquid() {
 
     pressureRegion.previousBoxValid = false;
 
-    const float safeDt = std::max(1.0e-8f, dt);
+    const float safeDt = std::max(1.0e-8f, projectionDt());   // Params::pressureReflection: dt / (1 + r), else dt
     const float invDx = 1.0f / dx;
     const float invDt = 1.0f / safeDt;
     const bool partial = partialFacesPresent;
@@ -105,7 +105,7 @@ inline void MACWater3D::projectLiquid() {
     // Emitter inflow (Water3D/water3d_emitter.h): the cells in front of an
     // opening receive the flux its faces prescribe (the divergence below sees
     // those solid faces as zero).
-    if (!emitterBC.sourceCell.empty()) addEmitterSources(densityTarget);
+    if (!emitterBC.sourceCell.empty() && !projectionDensityOnly) addEmitterSources(densityTarget);
     // Ghost-fluid free surface: liquid fraction per cell (empty when off).
     buildGhostFluidDensity();
     const bool ghost = !ghostRho.empty();
@@ -338,7 +338,7 @@ inline void MACWater3D::projectLiquid() {
             pressureRegion.rhs,
             std::max(1, params.pressureMGVCycles),
             effectivePressureTol(),   // 1/s, scaled with the box (Params::referenceBoxSize)
-            dt);
+            projectionDt());
         const int componentIters = pressurePoisson.lastIterations();
 
         const auto solveEnd = clock::now();
@@ -430,7 +430,7 @@ inline void MACWater3D::projectLiquid() {
     pressureDirichletFaceCount = pressureDirichletFaces;
     pressureRegion.previousBoxValid = false;
 
-    const float scale = dt / dx;
+    const float scale = projectionDt() / dx;
 
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
@@ -557,6 +557,7 @@ inline void MACWater3D::buildDensityTarget() {
     maxDensityError = 0.0f;
     meanDensityError = 0.0f;
     if (!params.densityProjection || params.particlesPerCell <= 0 || cellCount <= 0) return;
+    if (densityTargetSuppressed) return;   // Params::densityCorrectsPositions: the plain projection
 
     buildReseedCounts();   // particle counts at the current positions
     if ((int)densityNum.size() != cellCount) densityNum.resize((std::size_t)cellCount);
@@ -634,16 +635,25 @@ inline void MACWater3D::buildDensityTarget() {
             }
         }
     }
-    const float meanErr = (meanCount > 0) ? (float)(meanSum / (double)meanCount) : 0.0f;
-    meanDensityError = meanErr;
+    const float meanMeasured = (meanCount > 0) ? (float)(meanSum / (double)meanCount) : 0.0f;
+    meanDensityError = meanMeasured;
+    // Params::densityMeanWithOutlet off (default): with an outlet only the part
+    // of the mean beyond +-densityMeanOutletBand (mirrors densityTargetKernel's
+    // meanBand).
+    const bool banded = !params.densityMeanWithOutlet && params.outletPlusX && !params.twoPhase;
+    const float meanErr = banded ? water3d_internal::softThreshold(meanMeasured, params.densityMeanOutletBand) : meanMeasured;
 
+    // Params::inflowParticlesToFace: the cells just behind an inflow face are
+    // treated like surface cells (water3d_common.h, kInflowNearBit).
+    const uint8_t* inflowNear = inflowSideMask.empty() ? nullptr : inflowSideMask.data();
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             // The open top is a free surface the blur cannot see (no cells above).
-            const bool surfaceRow = params.openTop && (j == ny - 1);
+            const bool topRow = params.openTop && (j == ny - 1);
             for (int i = 0; i < nx; ++i) {
                 const int id = idxCell(i, j, k);
                 if (solid[(std::size_t)id] || !liquid[(std::size_t)id]) continue;
+                const bool surfaceRow = topRow || (inflowNear != nullptr && (inflowNear[(std::size_t)id] & water3d_internal::kInflowNearBit) != 0);
                 float rawErr = 0.0f;
                 // The solve's divergence of a cell is its face fluxes over the
                 // WHOLE cell's volume; the liquid of a cut cell fills its open

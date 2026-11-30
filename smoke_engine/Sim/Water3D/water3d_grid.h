@@ -303,6 +303,15 @@ inline void MACWater3D::buildLiquidMask(bool applyDilations) {
         liquid[(std::size_t)id] = (uint8_t)1;
     }
     extendLiquidIntoCutCells();   // empty cut cells of SDF solids; single phase: empty cells enclosed by liquid
+    // Params::outletPlusX: the outlet cells are air (p = 0), also while a particle on its way out sits in one.
+    auto outletAir = [&]() {
+        if (!params.outletPlusX || params.twoPhase) return;
+        const int bt = effectiveBorderThickness();
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = std::max(0, nx - bt); i < nx; ++i) liquid[(std::size_t)idxCell(i, j, k)] = (uint8_t)0;
+    };
+    outletAir();
 
     if (!applyDilations) return;
 
@@ -335,6 +344,7 @@ inline void MACWater3D::buildLiquidMask(bool applyDilations) {
         }
         liquid.swap(next);
     }
+    outletAir();
 }
 
 inline void MACWater3D::rebuildDiffusionStencils() {
@@ -372,9 +382,23 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     auto sdfClosed = [&](const std::vector<float>& open, int id) {
         return sdf && water3d_internal::faceOpenCoeff(open[(std::size_t)id]) <= 0.0f;
     };
+    // Wall friction of SDF solids (plan step 11, rebuildFrictionLinks): a face whose centre lies in a friction
+    // solid is no unknown (it is inside the wall); a neighbour across the surface is a link to the wall at the true
+    // distance theta dx (bit t of the face's mask: no neighbour, weight 1 / theta in wallDiag, u_wall / theta in
+    // wallRhs) instead of a zero one cell away or the wall on the cell face.  Without friction the masks are 0.
+    const bool fric = frictionOn();
+    diffusionStencilFriction = fric;
+    diffusionStencilFrictionVersion = frictionVersion;
+    auto fmask = [&](int axis, int id) -> uint8_t { return fric ? friction[axis].mask[(std::size_t)id] : (uint8_t)0; };
+    auto fricInside = [&](int axis, int id) { return fric && (friction[axis].mask[(std::size_t)id] & 64u) != 0; };
+    auto appendFriction = [&](DiffusionStencilSet& set, int axis, int id) {
+        if (!fric) return;
+        set.wallDiag.push_back(friction[axis].diag[(std::size_t)id]);
+        set.wallRhs.push_back(friction[axis].rhs[(std::size_t)id]);
+    };
     auto isFixedU = [&](int i, int j, int k) {
         if (i == 0 || i == nx) return true;
-        return isSolidCell(i - 1, j, k) || isSolidCell(i, j, k) || sdfClosed(uFaceOpen, idxU(i, j, k));
+        return isSolidCell(i - 1, j, k) || isSolidCell(i, j, k) || sdfClosed(uFaceOpen, idxU(i, j, k)) || fricInside(0, idxU(i, j, k));
     };
 
     // At an open top the face j == ny is fixed when the cell below it is
@@ -385,12 +409,12 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     auto isFixedV = [&](int i, int j, int k) {
         if (j == 0) return true;
         if (j == ny) return !params.openTop || isSolidCell(i, ny - 1, k);
-        return isSolidCell(i, j - 1, k) || isSolidCell(i, j, k) || sdfClosed(vFaceOpen, idxV(i, j, k));
+        return isSolidCell(i, j - 1, k) || isSolidCell(i, j, k) || sdfClosed(vFaceOpen, idxV(i, j, k)) || fricInside(1, idxV(i, j, k));
     };
 
     auto isFixedW = [&](int i, int j, int k) {
         if (k == 0 || k == nz) return true;
-        return isSolidCell(i, j, k - 1) || isSolidCell(i, j, k) || sdfClosed(wFaceOpen, idxW(i, j, k));
+        return isSolidCell(i, j, k - 1) || isSolidCell(i, j, k) || sdfClosed(wFaceOpen, idxW(i, j, k)) || fricInside(2, idxW(i, j, k));
     };
 
     // A fixed neighbour across a tangential direction (for u: in y or z) is a
@@ -408,6 +432,20 @@ inline void MACWater3D::rebuildDiffusionStencils() {
     auto wallHalvesU = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i - 1, j, k) + solidAt(i, j, k)); };
     auto wallHalvesV = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i, j - 1, k) + solidAt(i, j, k)); };
     auto wallHalvesW = [&](int i, int j, int k) -> uint8_t { return (uint8_t)(solidAt(i, j, k - 1) + solidAt(i, j, k)); };
+    // Params::viscositySlipWalls: a fixed neighbour across a tangential
+    // direction drops out of the stencil (zero shear stress at the wall, its
+    // mirror image equal to the sample); the wall's own face (normal
+    // direction) stays fixed.  Off (default): no-slip, as before.
+    const bool slip = params.viscositySlipWalls;
+    diffusionStencilSlip = slip;
+    // A fixed tangential neighbour is a no-slip wall unless slip; with the test switch slipBoxWallsOnly a face an
+    // SDF solid closes stays no-slip (plan step 11: a 2D slot between SDF plates, free-slip front and back walls).
+    const bool slipSdf = slip && !solidTest.slipBoxWallsOnly;
+    diffusionStencilSlipSdf = slipSdf;
+    auto noSlip = [&](const std::vector<float>& open, int id) -> bool {
+        if (!slip) return true;
+        return !slipSdf && sdfClosed(open, id);
+    };
 
     const std::size_t uReserve = ((std::size_t)(nx + 1) * (std::size_t)ny * (std::size_t)nz) / 2u + 1u;
     uDiffusionStencil.face.reserve(uReserve);
@@ -425,13 +463,15 @@ inline void MACWater3D::rebuildDiffusionStencils() {
                 if (isFixedU(i, j, k)) continue;
                 uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
-                if (i > 0)      { ++count; if (!isFixedU(i - 1, j, k)) xm = idxU(i - 1, j, k); }
-                if (i < nx)     { ++count; if (!isFixedU(i + 1, j, k)) xp = idxU(i + 1, j, k); }
-                if (j > 0)      { ++count; if (!isFixedU(i, j - 1, k)) ym = idxU(i, j - 1, k); else wall = (uint8_t)(wall + wallHalvesU(i, j - 1, k)); }
-                if (j + 1 < ny) { ++count; if (!isFixedU(i, j + 1, k)) yp = idxU(i, j + 1, k); else wall = (uint8_t)(wall + wallHalvesU(i, j + 1, k)); }
-                if (k > 0)      { ++count; if (!isFixedU(i, j, k - 1)) zm = idxU(i, j, k - 1); else wall = (uint8_t)(wall + wallHalvesU(i, j, k - 1)); }
-                if (k + 1 < nz) { ++count; if (!isFixedU(i, j, k + 1)) zp = idxU(i, j, k + 1); else wall = (uint8_t)(wall + wallHalvesU(i, j, k + 1)); }
+                const uint8_t fm = fmask(0, idxU(i, j, k));
+                if (i > 0 && !(fm & 1u))  { ++count; if (!isFixedU(i - 1, j, k)) xm = idxU(i - 1, j, k); }
+                if (i < nx && !(fm & 2u)) { ++count; if (!isFixedU(i + 1, j, k)) xp = idxU(i + 1, j, k); }
+                if (j > 0 && !(fm & 4u))      { if (!isFixedU(i, j - 1, k)) { ++count; ym = idxU(i, j - 1, k); } else if (noSlip(uFaceOpen, idxU(i, j - 1, k))) { ++count; wall = (uint8_t)(wall + wallHalvesU(i, j - 1, k)); } }
+                if (j + 1 < ny && !(fm & 8u)) { if (!isFixedU(i, j + 1, k)) { ++count; yp = idxU(i, j + 1, k); } else if (noSlip(uFaceOpen, idxU(i, j + 1, k))) { ++count; wall = (uint8_t)(wall + wallHalvesU(i, j + 1, k)); } }
+                if (k > 0 && !(fm & 16u))      { if (!isFixedU(i, j, k - 1)) { ++count; zm = idxU(i, j, k - 1); } else if (noSlip(uFaceOpen, idxU(i, j, k - 1))) { ++count; wall = (uint8_t)(wall + wallHalvesU(i, j, k - 1)); } }
+                if (k + 1 < nz && !(fm & 32u)) { if (!isFixedU(i, j, k + 1)) { ++count; zp = idxU(i, j, k + 1); } else if (noSlip(uFaceOpen, idxU(i, j, k + 1))) { ++count; wall = (uint8_t)(wall + wallHalvesU(i, j, k + 1)); } }
                 appendStencil(uDiffusionStencil, idxU(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
+                appendFriction(uDiffusionStencil, 0, idxU(i, j, k));
             }
         }
     }
@@ -452,13 +492,15 @@ inline void MACWater3D::rebuildDiffusionStencils() {
                 if (isFixedV(i, j, k)) continue;
                 uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
-                if (i > 0)      { ++count; if (!isFixedV(i - 1, j, k)) xm = idxV(i - 1, j, k); else wall = (uint8_t)(wall + wallHalvesV(i - 1, j, k)); }
-                if (i + 1 < nx) { ++count; if (!isFixedV(i + 1, j, k)) xp = idxV(i + 1, j, k); else wall = (uint8_t)(wall + wallHalvesV(i + 1, j, k)); }
-                if (j > 0)      { ++count; if (!isFixedV(i, j - 1, k)) ym = idxV(i, j - 1, k); }
-                if (j < ny)     { ++count; if (!isFixedV(i, j + 1, k)) yp = idxV(i, j + 1, k); }
-                if (k > 0)      { ++count; if (!isFixedV(i, j, k - 1)) zm = idxV(i, j, k - 1); else wall = (uint8_t)(wall + wallHalvesV(i, j, k - 1)); }
-                if (k + 1 < nz) { ++count; if (!isFixedV(i, j, k + 1)) zp = idxV(i, j, k + 1); else wall = (uint8_t)(wall + wallHalvesV(i, j, k + 1)); }
+                const uint8_t fm = fmask(1, idxV(i, j, k));
+                if (i > 0 && !(fm & 1u))      { if (!isFixedV(i - 1, j, k)) { ++count; xm = idxV(i - 1, j, k); } else if (noSlip(vFaceOpen, idxV(i - 1, j, k))) { ++count; wall = (uint8_t)(wall + wallHalvesV(i - 1, j, k)); } }
+                if (i + 1 < nx && !(fm & 2u)) { if (!isFixedV(i + 1, j, k)) { ++count; xp = idxV(i + 1, j, k); } else if (noSlip(vFaceOpen, idxV(i + 1, j, k))) { ++count; wall = (uint8_t)(wall + wallHalvesV(i + 1, j, k)); } }
+                if (j > 0 && !(fm & 4u))  { ++count; if (!isFixedV(i, j - 1, k)) ym = idxV(i, j - 1, k); }
+                if (j < ny && !(fm & 8u)) { ++count; if (!isFixedV(i, j + 1, k)) yp = idxV(i, j + 1, k); }
+                if (k > 0 && !(fm & 16u))      { if (!isFixedV(i, j, k - 1)) { ++count; zm = idxV(i, j, k - 1); } else if (noSlip(vFaceOpen, idxV(i, j, k - 1))) { ++count; wall = (uint8_t)(wall + wallHalvesV(i, j, k - 1)); } }
+                if (k + 1 < nz && !(fm & 32u)) { if (!isFixedV(i, j, k + 1)) { ++count; zp = idxV(i, j, k + 1); } else if (noSlip(vFaceOpen, idxV(i, j, k + 1))) { ++count; wall = (uint8_t)(wall + wallHalvesV(i, j, k + 1)); } }
                 appendStencil(vDiffusionStencil, idxV(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
+                appendFriction(vDiffusionStencil, 1, idxV(i, j, k));
             }
         }
     }
@@ -479,13 +521,15 @@ inline void MACWater3D::rebuildDiffusionStencils() {
                 if (isFixedW(i, j, k)) continue;
                 uint8_t count = 0, wall = 0;
                 int xm = -1, xp = -1, ym = -1, yp = -1, zm = -1, zp = -1;
-                if (i > 0)      { ++count; if (!isFixedW(i - 1, j, k)) xm = idxW(i - 1, j, k); else wall = (uint8_t)(wall + wallHalvesW(i - 1, j, k)); }
-                if (i + 1 < nx) { ++count; if (!isFixedW(i + 1, j, k)) xp = idxW(i + 1, j, k); else wall = (uint8_t)(wall + wallHalvesW(i + 1, j, k)); }
-                if (j > 0)      { ++count; if (!isFixedW(i, j - 1, k)) ym = idxW(i, j - 1, k); else wall = (uint8_t)(wall + wallHalvesW(i, j - 1, k)); }
-                if (j + 1 < ny) { ++count; if (!isFixedW(i, j + 1, k)) yp = idxW(i, j + 1, k); else wall = (uint8_t)(wall + wallHalvesW(i, j + 1, k)); }
-                if (k > 0)      { ++count; if (!isFixedW(i, j, k - 1)) zm = idxW(i, j, k - 1); }
-                if (k < nz)     { ++count; if (!isFixedW(i, j, k + 1)) zp = idxW(i, j, k + 1); }
+                const uint8_t fm = fmask(2, idxW(i, j, k));
+                if (i > 0 && !(fm & 1u))      { if (!isFixedW(i - 1, j, k)) { ++count; xm = idxW(i - 1, j, k); } else if (noSlip(wFaceOpen, idxW(i - 1, j, k))) { ++count; wall = (uint8_t)(wall + wallHalvesW(i - 1, j, k)); } }
+                if (i + 1 < nx && !(fm & 2u)) { if (!isFixedW(i + 1, j, k)) { ++count; xp = idxW(i + 1, j, k); } else if (noSlip(wFaceOpen, idxW(i + 1, j, k))) { ++count; wall = (uint8_t)(wall + wallHalvesW(i + 1, j, k)); } }
+                if (j > 0 && !(fm & 4u))      { if (!isFixedW(i, j - 1, k)) { ++count; ym = idxW(i, j - 1, k); } else if (noSlip(wFaceOpen, idxW(i, j - 1, k))) { ++count; wall = (uint8_t)(wall + wallHalvesW(i, j - 1, k)); } }
+                if (j + 1 < ny && !(fm & 8u)) { if (!isFixedW(i, j + 1, k)) { ++count; yp = idxW(i, j + 1, k); } else if (noSlip(wFaceOpen, idxW(i, j + 1, k))) { ++count; wall = (uint8_t)(wall + wallHalvesW(i, j + 1, k)); } }
+                if (k > 0 && !(fm & 16u))  { ++count; if (!isFixedW(i, j, k - 1)) zm = idxW(i, j, k - 1); }
+                if (k < nz && !(fm & 32u)) { ++count; if (!isFixedW(i, j, k + 1)) zp = idxW(i, j, k + 1); }
                 appendStencil(wDiffusionStencil, idxW(i, j, k), xm, xp, ym, yp, zm, zp, count, wall);
+                appendFriction(wDiffusionStencil, 2, idxW(i, j, k));
             }
         }
     }
@@ -539,7 +583,10 @@ inline void MACWater3D::diffuseVelocityImplicit() {
     const float alphaInvDx2 = (params.viscosity * dt) / (dx * dx);
     if (alphaInvDx2 <= 0.0f) return;
 
-    if (diffusionStencilDirty) {
+    refreshFrictionWeights();   // plan step 11: Params::frictionThetaMin changed since the links were built
+    if (diffusionStencilDirty || diffusionStencilSlip != params.viscositySlipWalls ||
+        diffusionStencilSlipSdf != (params.viscositySlipWalls && !solidTest.slipBoxWallsOnly) ||
+        diffusionStencilFriction != frictionOn() || (frictionOn() && diffusionStencilFrictionVersion != frictionVersion)) {
         rebuildDiffusionStencils();
     }
     buildViscosityActiveFaces();
@@ -620,6 +667,19 @@ inline void MACWater3D::diffuseVelocityImplicit() {
         if (face < 0 || (std::size_t)face >= rhsField.size() || (std::size_t)face >= activeField.size()) continue;
         if (activeField[(std::size_t)face]) rhsField[(std::size_t)face] += alphaInvDx2 * emitterBC.viscValue[n];
     }
+    // Wall friction (plan step 11): a link's wall velocity goes to the right-hand side with its weight 1 / theta
+    // (zero while the solids do not move).
+    if (diffusionStencilFriction) {
+        auto wallTerms = [&](const DiffusionStencilSet& set, std::vector<float>& rhsField, const std::vector<uint8_t>& activeField) {
+            for (std::size_t idx = 0; idx < set.size(); ++idx) {
+                const float r = set.wallRhs[idx];
+                if (r != 0.0f && activeField[(std::size_t)set.face[idx]]) rhsField[(std::size_t)set.face[idx]] += alphaInvDx2 * r;
+            }
+        };
+        wallTerms(uDiffusionStencil, uTmp, viscosityActiveU);
+        wallTerms(vDiffusionStencil, vTmp, viscosityActiveV);
+        wallTerms(wDiffusionStencil, wTmp, viscosityActiveW);
+    }
 
     // Weight of half a cell face of wall next to a sample (see
     // rebuildDiffusionStencils): with the wall on the cell face the sample's
@@ -657,6 +717,8 @@ inline void MACWater3D::diffuseVelocityImplicit() {
             n = stencilSet.yp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
             n = stencilSet.zm[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
             n = stencilSet.zp[idx];     if (n >= 0 && !active[(std::size_t)n]) --count;
+            if (!stencilSet.wallDiag.empty())   // wall friction (plan step 11): the links' 1 / theta
+                return 1.0f + alphaInvDx2 * ((float)std::max(0, count) + wallHalfWeight * (float)stencilSet.wallHalves[idx] + stencilSet.wallDiag[idx]);
             return 1.0f + alphaInvDx2 * ((float)std::max(0, count) + wallHalfWeight * (float)stencilSet.wallHalves[idx]);
         };
 
@@ -816,6 +878,19 @@ inline void MACWater3D::diffuseVelocityImplicit() {
         solveComponent(w, wTmp, wDiffusionStencil, viscosityActiveW, wDiffusionScratch);
         enforceWBoundary();
     }
+    if (diffusionStencilFriction && solidTest.frictionInsideToWall) {
+        // measuring switch (plan step 11): an open face whose centre lies in a friction solid takes the wall's velocity
+        for (int axis = 0; axis < 3; ++axis) {
+            std::vector<float>& f = (axis == 0) ? u : (axis == 1 ? v : w);
+            const std::vector<uint8_t>& m = friction[axis].mask;
+            const int sx = (axis == 0) ? nx + 1 : nx, sy = (axis == 1) ? ny + 1 : ny;
+            for (std::size_t id = 0; id < m.size(); ++id) {
+                if (!(m[id] & 64u)) continue;
+                const int i = (int)(id % (std::size_t)sx), j = (int)((id / (std::size_t)sx) % (std::size_t)sy), k = (int)(id / ((std::size_t)sx * sy));
+                f[id] = frictionWallVelocity(axis, (i + (axis == 0 ? 0.0f : 0.5f)) * dx, (j + (axis == 1 ? 0.0f : 0.5f)) * dx, (k + (axis == 2 ? 0.0f : 0.5f)) * dx);
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -966,9 +1041,46 @@ inline void MACWater3D::extrapolateVelocity() {
                     (axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen)[(std::size_t)id]) <= 0.0f) return false;
             return liquidCellAt(ai, aj, ak) || liquidCellAt(i, j, k);
         });
+    if (keepProjectedField) { projectedU = u; projectedV = v; projectedW = w; }   // plan step 15: before the constraint
+    if (dyeCaptureThisStep) { dyeU = u; dyeV = v; dyeW = w; }   // the dye's field (2026-11-27): the same copy
     constrainSolidFaces(u, v, w);
 
     applyBoundary();
+}
+
+inline void MACWater3D::sampleApic(Particle& p, const std::vector<float>& fu, const std::vector<float>& fv, const std::vector<float>& fw) const {
+    using water3d_internal::FaceLattice;
+    using water3d_internal::QuadraticStencil;
+    const float invD = water3d_internal::apicInverseInertia(dx);
+    auto gather = [&](const FaceLattice& L, const std::vector<float>& field, const std::vector<float>& faceOpen,
+                      float& outPic, float& outC0, float& outC1, float& outC2) {
+        const QuadraticStencil s = water3d_internal::quadraticStencil(L, p.x, p.y, p.z, dx);
+        float pic = 0.0f, sumDx = 0.0f, sumDy = 0.0f, sumDz = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
+            const float pzFace = ((float)kk + L.oz) * dx;
+            for (int b = 0; b < 3; ++b) {
+                const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
+                const float pyFace = ((float)jj + L.oy) * dx;
+                const float wyz = s.wy[b] * s.wz[c];
+                for (int a = 0; a < 3; ++a) {
+                    const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
+                    const float pxFace = ((float)ii + L.ox) * dx;
+                    const int id = L.index(ii, jj, kk);
+                    const float wght = s.wx[a] * wyz;
+                    const float faceVal = field[(std::size_t)id] * water3dGridFaceOpenSample(faceOpen, id);
+                    pic += wght * faceVal;
+                    sumDx += wght * faceVal * (pxFace - p.x);
+                    sumDy += wght * faceVal * (pyFace - p.y);
+                    sumDz += wght * faceVal * (pzFace - p.z);
+                }
+            }
+        }
+        outPic = pic; outC0 = invD * sumDx; outC1 = invD * sumDy; outC2 = invD * sumDz;
+    };
+    gather(water3d_internal::latticeU(nx, ny, nz), fu, uFaceOpen, p.u, p.c00, p.c01, p.c02);
+    gather(water3d_internal::latticeV(nx, ny, nz), fv, vFaceOpen, p.v, p.c10, p.c11, p.c12);
+    gather(water3d_internal::latticeW(nx, ny, nz), fw, wFaceOpen, p.w, p.c20, p.c21, p.c22);
 }
 
 inline void MACWater3D::gridToParticles() {
@@ -1036,6 +1148,9 @@ inline void MACWater3D::gridToParticles() {
     // Two-phase: each particle reads its own phase's field.
     const bool twoPhaseFields = params.twoPhase && uA.size() == u.size();
     const float airCap = twoPhaseFields ? params.twoPhaseAirMaxSpeed : 0.0f;
+    // Params::pressureReflection / transferCompensation: the particles read the combined field stepCpu left in
+    // uDelta (u + r (u - u_before_projection) + c (that field - its transfer round trip)).
+    const bool transferFix = transferFixOn();
 
     auto processParticles = [&](int begin, int end) {
         for (int pi = begin; pi < end; ++pi) {
@@ -1044,6 +1159,16 @@ inline void MACWater3D::gridToParticles() {
             float picU, picV, picW;
             float dU, dV, dW;
             float c00, c01, c02, c10, c11, c12, c20, c21, c22;
+            if (transferFix) {
+                gather(p, LU, uDelta, uDelta, uFaceOpen, picU, dU, c00, c01, c02);
+                gather(p, LV, vDelta, vDelta, vFaceOpen, picV, dV, c10, c11, c12);
+                gather(p, LW, wDelta, wDelta, wFaceOpen, picW, dW, c20, c21, c22);
+                p.u = picU; p.v = picV; p.w = picW;
+                p.c00 = c00; p.c01 = c01; p.c02 = c02;
+                p.c10 = c10; p.c11 = c11; p.c12 = c12;
+                p.c20 = c20; p.c21 = c21; p.c22 = c22;
+                continue;
+            }
             gather(p, LU, air ? uA : u, air ? uDeltaA : uDelta, uFaceOpen, picU, dU, c00, c01, c02);
             gather(p, LV, air ? vA : v, air ? vDeltaA : vDelta, vFaceOpen, picV, dV, c10, c11, c12);
             gather(p, LW, air ? wA : w, air ? wDeltaA : wDelta, wFaceOpen, picW, dW, c20, c21, c22);

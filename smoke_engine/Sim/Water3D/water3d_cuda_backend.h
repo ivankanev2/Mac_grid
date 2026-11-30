@@ -35,6 +35,8 @@ void water3dCudaAddParticlesRaw(MACWater3DCudaBackend* backend, MACWater3D& sim,
 // Solid changes: the host particle set (edited after a download) replaces the device's.
 void water3dCudaReplaceParticles(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaStep(MACWater3DCudaBackend* backend, MACWater3D& sim);
+// MACWater3D::setWaitHook: the hook runs while the card is waited for (set for the length of a step; null: none).
+void water3dCudaSetWaitHook(MACWater3DCudaBackend* backend, void (*hook)(void*), void* user);
 void water3dCudaDownloadHostAll(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostVolume(MACWater3DCudaBackend* backend, MACWater3D& sim);
 void water3dCudaDownloadHostParticles(MACWater3DCudaBackend* backend, MACWater3D& sim);
@@ -52,6 +54,26 @@ bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend* backend, MACWater3D& sim,
 // particles the display raster does not show).  -1 when it cannot answer.
 int water3dCudaSparseParticles(MACWater3DCudaBackend* backend, MACWater3D& sim, float iso, const float* eye,
                                int cap, std::vector<float>& out);
+// Display only: MACWater3D::inkDisplayParticles on the device (the inked liquid particles in a z range, x y z
+// colour each).  -1 when it cannot answer.
+int water3dCudaInkParticles(MACWater3DCudaBackend* backend, MACWater3D& sim, float zLo, float zHi, int cap,
+                            std::vector<float>& out);
+// Dye (2026-11-27, Water3D/water3d_cuda_dye.cuh): one dye step with the velocity this step kept; the field to the
+// host (MACWater3D::dyeC); the dye inside and the value range, reduced on the card; the slab image for the display.
+// False when it cannot answer (the caller then uses the host path).
+bool water3dCudaDyeStep(MACWater3DCudaBackend* backend, MACWater3D& sim, float dt);
+bool water3dCudaDyeDownload(MACWater3DCudaBackend* backend, MACWater3D& sim);
+bool water3dCudaDyeTotals(MACWater3DCudaBackend* backend, MACWater3D& sim, double inside[3], float lo[3], float hi[3], float* sumHi);
+bool water3dCudaDyeSlab(MACWater3DCudaBackend* backend, MACWater3D& sim, float zLo, float zHi, std::vector<float>& out);
+// Tracer scheme (2026-11-28): the card's tracers to MACWater3D::dyeTr (when the backend changes or the host steps).
+bool water3dCudaDyeTracersDownload(MACWater3DCudaBackend* backend, MACWater3D& sim);
+// Display (2026-11-28): the counted dye into an OpenGL 3D texture (RGBA8, the dye grid's size): red, green, white
+// x 127.5 and 255 where the cell is water (MACWater3D::dyeBlitToGL).  The OpenGL context must be current.  False
+// without interop.  occupancy (optional): one byte per block of occBlock^3 dye cells, 255 where the block or a cell
+// within two cells of it holds dye, dims[3] its size (x fastest): the viewer's ray-march passes over the other
+// blocks in one stride.
+bool water3dCudaDyeBlitToGL(MACWater3DCudaBackend* backend, MACWater3D& sim, unsigned int texture,
+                            std::vector<unsigned char>* occupancy, int occBlock, int dims[3]);
 #else
 inline MACWater3DCudaBackend* water3dCreateCudaBackend() { return nullptr; }
 inline void water3dDestroyCudaBackend(MACWater3DCudaBackend*) {}
@@ -73,6 +95,7 @@ inline void water3dCudaAddParticlesRaw(MACWater3DCudaBackend*, MACWater3D&,
                                        const std::vector<MACWater3D::Particle>&, bool) {}
 inline void water3dCudaReplaceParticles(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaStep(MACWater3DCudaBackend*, MACWater3D&) {}
+inline void water3dCudaSetWaitHook(MACWater3DCudaBackend*, void (*)(void*), void*) {}
 inline void water3dCudaDownloadHostAll(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostVolume(MACWater3DCudaBackend*, MACWater3D&) {}
 inline void water3dCudaDownloadHostParticles(MACWater3DCudaBackend*, MACWater3D&) {}
@@ -80,4 +103,11 @@ inline void water3dCudaDownloadHostDebugField(MACWater3DCudaBackend*, MACWater3D
                                               MACWater3D::DebugField) {}
 inline bool water3dCudaBlitVolumeToGL(MACWater3DCudaBackend*, MACWater3D&, unsigned int, unsigned int, int*) { return false; }
 inline int water3dCudaSparseParticles(MACWater3DCudaBackend*, MACWater3D&, float, const float*, int, std::vector<float>&) { return -1; }
+inline int water3dCudaInkParticles(MACWater3DCudaBackend*, MACWater3D&, float, float, int, std::vector<float>&) { return -1; }
+inline bool water3dCudaDyeStep(MACWater3DCudaBackend*, MACWater3D&, float) { return false; }
+inline bool water3dCudaDyeDownload(MACWater3DCudaBackend*, MACWater3D&) { return false; }
+inline bool water3dCudaDyeTotals(MACWater3DCudaBackend*, MACWater3D&, double*, float*, float*, float*) { return false; }
+inline bool water3dCudaDyeSlab(MACWater3DCudaBackend*, MACWater3D&, float, float, std::vector<float>&) { return false; }
+inline bool water3dCudaDyeTracersDownload(MACWater3DCudaBackend*, MACWater3D&) { return false; }
+inline bool water3dCudaDyeBlitToGL(MACWater3DCudaBackend*, MACWater3D&, unsigned int, std::vector<unsigned char>*, int, int*) { return false; }
 #endif

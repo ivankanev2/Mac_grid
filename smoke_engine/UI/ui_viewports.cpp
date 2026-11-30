@@ -4,6 +4,7 @@
 // keep that list in step with this file.
 
 #include "ui_internal.h"
+#include "src/water3d_setup.h"
 
 #include <algorithm>
 #include <cmath>
@@ -775,6 +776,103 @@ void drawSmoke3DViewAndInteract(MACSmoke3D& smoke3D,
     ImGui::End();
 }
 
+// Ink (2026-11-27, the channel scene): the inked particles in the slab
+// (or the whole depth), x y z (grid metres) and colour (0 red, 1
+// green), drawn as points over the image.  The solver picks them out
+// (MACWater3D::inkDisplayParticles: on the graphics card only they are
+// copied, 16 bytes each, not all 4.9 million particles), at most 10 times a
+// second on the card.  Display only.  Called by the view while it is drawn
+// and, while the Water 3D step runs in time slices, by the frame loop when a
+// step is finished (PullWater3DOverlays): the fetch needs the solver idle.
+static std::vector<float> s_ink;
+static unsigned s_inkFetches = 0;   // counts the changes of s_ink
+static void fetchWater3DInk(MACWater3D& water3D, Settings& ui, bool inkDisplay) {
+    static int s_inkStep = std::numeric_limits<int>::min();
+    static double s_inkTime = -1.0;
+    static float s_inkLo = 0.0f, s_inkHi = 0.0f;
+    static double s_inkEmitted = 0.0;
+    if (!inkDisplay) {
+        if (!s_ink.empty()) ++s_inkFetches;
+        s_ink.clear();
+        ui.water3DInkFound = 0;
+        s_inkTime = -1.0;
+    } else {
+        float lo = -1.0e30f, hi = 1.0e30f;
+        if (ui.water3DInkSlab) {
+            const float centre = water3D.tankOrigin().z + std::clamp(ui.water3DInkSlabCentre, 0.0f, 1.0f) * water3D.tankInterior().z;
+            const float half = 0.0005f * std::max(0.5f, ui.water3DInkSlabMM);
+            lo = centre - half;
+            hi = centre + half;
+        }
+        const double now = ImGui::GetTime();
+        // "Clear ink" sets the ink counters to 0: fetch again even while paused.
+        const double emitted = water3D.inkEmitted[0] + water3D.inkEmitted[1];
+        const bool cleared = emitted < s_inkEmitted;
+        s_inkEmitted = emitted;
+        // Above a million inked particles (stripes at whole depth: up to 4.9 million, about 30 ms a copy) once a second.
+        const double interval = water3D.lastStats.cudaEnabled ? (ui.water3DInkFound > 1000000 ? 1.0 : 0.1) : 0.25;
+        const bool due = s_inkTime < 0.0 || lo != s_inkLo || hi != s_inkHi || cleared ||
+                         (s_inkStep != water3D.stepCounter && (now - s_inkTime) >= interval);
+        if (due && !ui.water3DStepInFlight) {   // a suspended step: the points fetched last are drawn
+            const auto fetchStart = std::chrono::steady_clock::now();
+            const int kFirstCap = 2000000;
+            int found = water3D.inkDisplayParticles(lo, hi, kFirstCap, s_ink);
+            if (found > kFirstCap) found = water3D.inkDisplayParticles(lo, hi, std::min(found + found / 8, 20000000), s_ink);
+            ui.water3DInkFound = found;
+            ++s_inkFetches;
+            ui.water3DInkSyncMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - fetchStart).count();
+            s_inkTime = now;
+            s_inkStep = water3D.stepCounter;
+            s_inkLo = lo;
+            s_inkHi = hi;
+        }
+    }
+}
+
+// The ink points on the graphics card (2026-11-28): while the dye's 3D pass draws the view the points are drawn by
+// it (SmokeRenderer::setDyeViewInk) instead of one by one by the panel, which cost 10 ms of every frame at 100 000
+// points.  An even sample above 150 000 (the solver returns them in no order, so a stride is an even thinning).
+// True when the pass draws them.
+static int s_inkOnCardCount = 0;
+static bool syncWater3DInkToRenderer(MACWater3D& water3D, SmokeRenderer& renderer, Settings& ui, bool inkDisplay, bool dyeVolume) {
+    static unsigned s_sent = 0xFFFFFFFFu;
+    static float s_sentPx = -1.0f;
+    static bool s_sentShown = false, s_onCard = false;
+    const bool want = inkDisplay && dyeVolume && !s_ink.empty();
+    const float px = std::clamp(ui.water3DInkPointPx, 1.0f, 6.0f);
+    if (want == s_sentShown && (!want || (s_inkFetches == s_sent && px == s_sentPx))) return s_onCard && want;
+    s_sentShown = want;
+    s_sent = s_inkFetches;
+    s_sentPx = px;
+    if (!want) {
+        if (s_onCard) renderer.setDyeViewInk(nullptr, 0, nullptr, px);
+        s_onCard = false;
+        s_inkOnCardCount = 0;
+        return false;
+    }
+    const size_t nInk = s_ink.size() / 4;
+    const size_t stride = std::max<size_t>(1, (nInk + 149999) / 150000);
+    const float grid[3] = {(float)water3D.nx * water3D.dx, (float)water3D.ny * water3D.dx, (float)water3D.nz * water3D.dx};
+    static std::vector<float> s_thin;
+    const float* data = s_ink.data();
+    size_t count = nInk;
+    if (stride > 1) {
+        s_thin.clear();
+        for (size_t q = 0; q < nInk; q += stride) s_thin.insert(s_thin.end(), s_ink.begin() + 4 * q, s_ink.begin() + 4 * q + 4);
+        data = s_thin.data();
+        count = s_thin.size() / 4;
+    }
+    s_onCard = renderer.setDyeViewInk(data, (int)count, grid, px);
+    s_inkOnCardCount = s_onCard ? (int)count : 0;
+    return s_onCard;
+}
+
+void PullWater3DOverlays(MACWater3D& water3D, SmokeRenderer& renderer, Settings& ui) {
+    const bool inkDisplay = ui.water3DInkShow && ui.water3DSceneRunning == kWater3DSceneChannel && std::clamp(ui.water3DViewMode, 0, 2) != 1;
+    fetchWater3DInk(water3D, ui, inkDisplay);
+    syncWater3DInkToRenderer(water3D, renderer, ui, inkDisplay, ui.water3DDyeVolumeDrawn);
+}
+
 void drawWater3DViewAndInteract(MACWater3D& water3D,
                                        SmokeRenderer& renderer,
                                        Settings& ui)
@@ -799,6 +897,85 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
     // Highest cell holding water in each (i, k) column, rebuilt with the
     // particle sync: an air particle below it is under water (a bubble).
     static std::vector<int> s_topWater;
+    const bool inkDisplay = ui.water3DInkShow && ui.water3DSceneRunning == kWater3DSceneChannel && !sliceMode;
+    fetchWater3DInk(water3D, ui, inkDisplay);
+
+    // Dye (2026-11-27, the channel scene): the solver's dye field as a smooth picture, the mean over the slab (or the
+    // whole depth) of each column of dye cells (MACWater3D::dyeSlabImage: on the graphics card only the picture is
+    // copied, 4 floats per dye column), coloured red / green / white, see-through where there is no dye, drawn over the 3D
+    // image at the slab's depth (whole depth: at mid depth), under the dark plates.  At most 10 times a second on
+    // the card.  Display only.
+    // Since 2026-11-28 the dye is drawn as a volume by its own ray-march pass (Renderer/dye_volume_gpu.cpp, made in
+    // main.cpp with the other view textures; ui.water3DDyeVolumeDrawn): right from any direction, with the plates
+    // hiding what is behind them.  The flat picture below is what is left when that pass is not available.
+    static unsigned int s_dyeTex = 0;
+    static float s_dyeZ = 0.0f;
+    const bool dyeScene = Water3DSceneHasDye(ui.water3DSceneRunning);   // the channel, the rig (2026-11-29)
+    const bool dyeVolume = ui.water3DDyeVolumeDrawn && dyeScene && !sliceMode && renderer.dyeViewTex() != 0;
+    const bool dyeDisplay = !dyeVolume && ui.water3DDyeShow && water3D.dyeEnabled && dyeScene && !sliceMode;
+    {
+        static std::vector<float> s_dye;
+        static std::vector<uint8_t> s_dyeRgba;
+        static int s_dyeStep = std::numeric_limits<int>::min();
+        static double s_dyeTime = -1.0;
+        static float s_dyeLo = 0.0f, s_dyeHi = 0.0f, s_dyeAlpha = -1.0f;
+        static double s_dyeIn = -1.0;
+        if (!dyeDisplay) {
+            s_dyeTex = 0;
+            s_dyeTime = -1.0;
+        } else {
+            float lo = -1.0e30f, hi = 1.0e30f;
+            const float mid = water3D.tankOrigin().z + 0.5f * water3D.tankInterior().z;
+            float zDraw = mid;
+            if (ui.water3DDyeSlab) {
+                const float centre = water3D.tankOrigin().z + std::clamp(ui.water3DDyeSlabCentre, 0.0f, 1.0f) * water3D.tankInterior().z;
+                const float half = 0.0005f * std::max(0.5f, ui.water3DDyeSlabMM);
+                lo = centre - half;
+                hi = centre + half;
+                zDraw = centre;
+            }
+            const double now = ImGui::GetTime();
+            const double in = water3D.dyeEmitted[0] + water3D.dyeEmitted[1] + water3D.dyeEmitted[2];
+            const bool cleared = in < s_dyeIn;   // "Clear dye" sets the counters to 0: fetch again even while paused
+            s_dyeIn = in;
+            const double interval = water3D.lastStats.cudaEnabled ? 0.1 : 0.25;
+            const bool due = s_dyeTime < 0.0 || lo != s_dyeLo || hi != s_dyeHi || cleared || ui.water3DDyeOpacity != s_dyeAlpha ||
+                             (s_dyeStep != water3D.stepCounter && (now - s_dyeTime) >= interval);
+            if (due && !ui.water3DStepInFlight && !water3D.dyeCellTypes().empty()) {
+                const auto fetchStart = std::chrono::steady_clock::now();
+                water3D.dyeSlabImage(lo, hi, s_dye);
+                const int fw = water3D.dyeNx(), fh = water3D.dyeNy();
+                if ((long long)s_dye.size() == 4LL * fw * fh) {   // 3 colours + the open share per pixel
+                    s_dyeRgba.assign((std::size_t)fw * fh * 4u, 0);
+                    const float alpha = std::clamp(ui.water3DDyeOpacity, 0.0f, 1.0f);
+                    for (int j = 0; j < fh; ++j)
+                        for (int i = 0; i < fw; ++i) {
+                            const float* s = &s_dye[(std::size_t)4 * ((std::size_t)i + (std::size_t)fw * j)];
+                            uint8_t* d = &s_dyeRgba[(std::size_t)4 * ((std::size_t)i + (std::size_t)fw * (fh - 1 - j))];   // row 0 = top
+                            if (s[3] < 0.5f) continue;   // solid or wall: see-through (the plates are drawn on top)
+                            // red, green and a warm white (Water3DSetup::dyeColour), mixed by their shares; display only
+                            float a[3], sum = 0.0f, rgb[3] = {0.0f, 0.0f, 0.0f};
+                            for (int ch = 0; ch < 3; ++ch) { a[ch] = std::clamp(s[ch], 0.0f, 1.0f); sum += a[ch]; }
+                            if (sum <= 1.0e-4f) continue;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const Water3DSetup::DyeColour& col = Water3DSetup::dyeColour(ch);
+                                rgb[0] += a[ch] / sum * (float)col.r; rgb[1] += a[ch] / sum * (float)col.g; rgb[2] += a[ch] / sum * (float)col.b;
+                            }
+                            for (int q = 0; q < 3; ++q) d[q] = (uint8_t)std::clamp(rgb[q], 0.0f, 255.0f);
+                            d[3] = (uint8_t)std::clamp(255.0f * alpha * std::min(1.0f, sum), 0.0f, 255.0f);
+                        }
+                    s_dyeTex = renderer.uploadDyeImage(s_dyeRgba, fw, fh);
+                }
+                ui.water3DDyeFetchMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - fetchStart).count();
+                s_dyeTime = now;
+                s_dyeStep = water3D.stepCounter;
+                s_dyeLo = lo;
+                s_dyeHi = hi;
+                s_dyeAlpha = ui.water3DDyeOpacity;
+            }
+            s_dyeZ = zDraw;
+        }
+    }
 
     if (showParticleOverlay) {
         static int s_lastParticleSyncStepCounter = std::numeric_limits<int>::min();
@@ -812,7 +989,7 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
         const double minSyncInterval = water3D.lastStats.cudaEnabled ? (1.0 / 8.0) : 0.0;
         const bool intervalElapsed = firstSync || (now - s_lastParticleSyncTime) >= minSyncInterval;
 
-        if (displayModeChanged || (simAdvanced && intervalElapsed) || firstSync) {
+        if ((displayModeChanged || (simAdvanced && intervalElapsed) || firstSync) && !ui.water3DStepInFlight) {
             water3D.syncHostParticles();
             if (ui.water3DTwoPhase && ui.water3DShowAirParticles && ui.water3DAirSubmergedOnly) {
                 water3D.syncHostVolume();
@@ -982,7 +1159,9 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
             const Water3DViewVec3 eyeUnit = water3DPanelLocalToUnit(
                 rotateInvYawPitchWater3DView(Water3DViewVec3{0.0f, 0.0f, -box.camDist / zoomC}, yawR, pitchR), box);
             const float eye[3] = {eyeUnit.x * domainX, eyeUnit.y * domainY, eyeUnit.z * domainZ};
-            ui.water3DSparseDropsFound = water3D.sparseDisplayParticles(ui.water3DSurfaceThreshold, eye, kWater3DSparseDropCap, s_drops);
+            static int s_dropsFound = 0;
+            if (!ui.water3DStepInFlight) s_dropsFound = water3D.sparseDisplayParticles(ui.water3DSurfaceThreshold, eye, kWater3DSparseDropCap, s_drops);
+            ui.water3DSparseDropsFound = s_dropsFound;   // a suspended step: the drops fetched last
             const float rLocal = water3D.particleDropRadius() / domainY * (2.0f * box.hy);
             const bool darkDrops = IsDarkTheme();
             const size_t nDrops = s_drops.size() / 3;
@@ -1089,6 +1268,154 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
             }
         }
 
+        // The channel (2026-11-27): its three plates drawn over the image as dark solid shapes with a light edge (the
+        // ray-marched image draws solids as pale glass, which vanishes against a channel full of water), then the ink:
+        // every inked particle (an even sample above 150 000: the solver returns them in no order, so a stride is an
+        // even thinning) as a point with a dark rim, red (colour 0) or green (colour 1); a point a plate hides
+        // from the camera is not drawn.  Display only.
+        ui.water3DInkShown = 0;
+        ui.water3DInkDrawMs = 0.0f;
+        if (dyeScene) {
+            const auto drawStart = std::chrono::steady_clock::now();
+            const MACWater3D::Vec3 tankIn = water3D.tankInterior();
+            const MACWater3D::Vec3 org = water3D.tankOrigin();
+            struct PlateBox { float c[3]; float ax[3][3]; float h[3]; };
+            std::vector<PlateBox> plates;
+            if (ui.water3DSceneRunning == kWater3DSceneRig)   // the rig's plates and weir (2026-11-29)
+                for (const Water3DSetup::OverlayBox& ob : Water3DSetup::rigOverlayBoxes(ui, water3D)) {
+                    PlateBox b{};
+                    for (int a = 0; a < 3; ++a) { b.c[a] = ob.c[a]; b.h[a] = ob.h[a]; for (int c = 0; c < 3; ++c) b.ax[a][c] = ob.ax[a][c]; }
+                    plates.push_back(b);
+                }
+            else for (const Water3DSetup::ChannelPlate& pl : Water3DSetup::channelPlates(tankIn)) {
+                const float half = 0.5f * pl.length;
+                PlateBox b{};
+                b.c[0] = org.x + pl.foot.x + half * pl.dir.x;
+                b.c[1] = org.y + pl.foot.y + half * pl.dir.y;
+                b.c[2] = org.z + 0.5f * tankIn.z;
+                b.ax[0][0] = pl.dir.x;    b.ax[0][1] = pl.dir.y;    b.ax[0][2] = 0.0f;
+                b.ax[1][0] = pl.normal.x; b.ax[1][1] = pl.normal.y; b.ax[1][2] = 0.0f;
+                b.ax[2][0] = 0.0f;        b.ax[2][1] = 0.0f;        b.ax[2][2] = 1.0f;
+                b.h[0] = half; b.h[1] = pl.halfThickness; b.h[2] = 0.5f * tankIn.z;
+                plates.push_back(b);
+            }
+            auto toScreen = [&](float gx, float gy, float gz, float* depthOut) {
+                return projectWater3DPanelPoint(unitToWater3DPanelLocal(gx / domainX, gy / domainY, gz / domainZ, box), box,
+                                                ui.water3DViewYawDeg, ui.water3DViewPitchDeg, ui.water3DViewZoom, p0, p1, depthOut);
+            };
+            if (dyeVolume) {
+                // the dye and the plates as marched through the tank: one picture over the water image, then the box's
+                // edges on the camera's side again (they are in front of what the picture shows)
+                dl->AddImage((ImTextureID)(intptr_t)renderer.dyeViewTex(), p0, p1);
+                const float yawE = ui.water3DViewYawDeg * 3.14159265358979323846f / 180.0f;
+                const float pitchE = ui.water3DViewPitchDeg * 3.14159265358979323846f / 180.0f;
+                const Water3DViewVec3 eyeL = rotateInvYawPitchWater3DView(Water3DViewVec3{0.0f, 0.0f, -box.camDist / std::clamp(ui.water3DViewZoom, 0.35f, 3.5f)}, yawE, pitchE);
+                const float eyeC[3] = {eyeL.x, eyeL.y, eyeL.z}, halfC[3] = {box.hx, box.hy, box.hz};
+                for (int e = 0; e < 12; ++e) {
+                    const Water3DViewVec3& ca = corners[edges[e][0]];
+                    const Water3DViewVec3& cb = corners[edges[e][1]];
+                    const float pa[3] = {ca.x, ca.y, ca.z}, pb[3] = {cb.x, cb.y, cb.z};
+                    bool front = false;
+                    for (int a = 0; a < 3; ++a)   // a face the edge lies in that the camera looks at from outside
+                        if (pa[a] == pb[a] && eyeC[a] * (pa[a] > 0.0f ? 1.0f : -1.0f) > halfC[a]) front = true;
+                    if (front) dl->AddLine(proj[edges[e][0]], proj[edges[e][1]], edgeCol, 1.35f);
+                }
+            }
+            if (dyeDisplay && s_dyeTex != 0) {
+                // the dye picture as a rectangle at the slab's depth, cut into pieces so the perspective stays right
+                const int pu = 32, pv = 8;
+                const float gx = domainX, gy = domainY;
+                for (int b = 0; b < pv; ++b)
+                    for (int a = 0; a < pu; ++a) {
+                        const float u0 = (float)a / pu, u1 = (float)(a + 1) / pu, v0 = (float)b / pv, v1 = (float)(b + 1) / pv;
+                        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                        // texture row 0 is the top (y = gy): v counts downwards
+                        const ImVec2 q0 = toScreen(u0 * gx, (1.0f - v0) * gy, s_dyeZ, &d0);
+                        const ImVec2 q1 = toScreen(u1 * gx, (1.0f - v0) * gy, s_dyeZ, &d1);
+                        const ImVec2 q2 = toScreen(u1 * gx, (1.0f - v1) * gy, s_dyeZ, &d2);
+                        const ImVec2 q3 = toScreen(u0 * gx, (1.0f - v1) * gy, s_dyeZ, &d3);
+                        if (d0 <= 0.0f || d1 <= 0.0f || d2 <= 0.0f || d3 <= 0.0f) continue;
+                        dl->AddImageQuad((ImTextureID)(intptr_t)s_dyeTex, q0, q1, q2, q3, ImVec2(u0, v0), ImVec2(u1, v0), ImVec2(u1, v1), ImVec2(u0, v1));
+                    }
+            }
+            for (const PlateBox& b : plates) {
+                if (dyeVolume) break;   // the plates are in the marched picture
+                ImVec2 pts[8];
+                bool front = true;
+                for (int k = 0; k < 8; ++k) {
+                    const float sa = (k & 1) ? 1.0f : -1.0f, sb = (k & 2) ? 1.0f : -1.0f, sc = (k & 4) ? 1.0f : -1.0f;
+                    float g[3];
+                    for (int a = 0; a < 3; ++a) g[a] = b.c[a] + sa * b.h[0] * b.ax[0][a] + sb * b.h[1] * b.ax[1][a] + sc * b.h[2] * b.ax[2][a];
+                    float dep = 0.0f;
+                    pts[k] = toScreen(g[0], g[1], g[2], &dep);
+                    if (dep <= 0.0f) front = false;
+                }
+                if (!front) continue;
+                // convex hull of the 8 corners on the screen (monotone chain)
+                std::sort(pts, pts + 8, [](const ImVec2& u, const ImVec2& v) { return u.x < v.x || (u.x == v.x && u.y < v.y); });
+                ImVec2 hull[16];
+                int m = 0;
+                auto cross = [](const ImVec2& o, const ImVec2& a, const ImVec2& c) { return (a.x - o.x) * (c.y - o.y) - (a.y - o.y) * (c.x - o.x); };
+                for (int k = 0; k < 8; ++k) { while (m >= 2 && cross(hull[m - 2], hull[m - 1], pts[k]) <= 0.0f) --m; hull[m++] = pts[k]; }
+                for (int k = 6, lower = m + 1; k >= 0; --k) { while (m >= lower && cross(hull[m - 2], hull[m - 1], pts[k]) <= 0.0f) --m; hull[m++] = pts[k]; }
+                if (m > 1) --m;
+                if (m >= 3) {
+                    dl->AddConvexPolyFilled(hull, m, IM_COL32(24, 26, 32, 245));
+                    dl->AddPolyline(hull, m, IM_COL32(205, 210, 222, 255), ImDrawFlags_Closed, 1.5f);
+                }
+            }
+            // with the dye's 3D pass the points are drawn by it on the graphics card (syncWater3DInkToRenderer)
+            const bool inkOnCard = syncWater3DInkToRenderer(water3D, renderer, ui, inkDisplay, dyeVolume);
+            if (inkOnCard) ui.water3DInkShown = s_inkOnCardCount;
+            if (inkDisplay && !s_ink.empty() && !inkOnCard) {
+                // the camera in grid metres (as for the drops above)
+                const float yawR = ui.water3DViewYawDeg * 3.14159265358979323846f / 180.0f;
+                const float pitchR = ui.water3DViewPitchDeg * 3.14159265358979323846f / 180.0f;
+                const float zoomC = std::clamp(ui.water3DViewZoom, 0.35f, 3.5f);
+                const Water3DViewVec3 eyeU = water3DPanelLocalToUnit(
+                    rotateInvYawPitchWater3DView(Water3DViewVec3{0.0f, 0.0f, -box.camDist / zoomC}, yawR, pitchR), box);
+                const float eye[3] = {eyeU.x * domainX, eyeU.y * domainY, eyeU.z * domainZ};
+                // a plate between the camera and the point (segment against the plate's box)
+                auto hidden = [&](const float* P) {
+                    for (const PlateBox& b : plates) {
+                        float tlo = 0.0f, thi = 1.0f;
+                        bool hit = true;
+                        for (int a = 0; a < 3 && hit; ++a) {
+                            const float e = (eye[0] - b.c[0]) * b.ax[a][0] + (eye[1] - b.c[1]) * b.ax[a][1] + (eye[2] - b.c[2]) * b.ax[a][2];
+                            const float d = (P[0] - eye[0]) * b.ax[a][0] + (P[1] - eye[1]) * b.ax[a][1] + (P[2] - eye[2]) * b.ax[a][2];
+                            if (std::fabs(d) < 1.0e-12f) { hit = std::fabs(e) <= b.h[a]; continue; }
+                            float t1 = (-b.h[a] - e) / d, t2 = (b.h[a] - e) / d;
+                            if (t1 > t2) std::swap(t1, t2);
+                            tlo = std::max(tlo, t1);
+                            thi = std::min(thi, t2);
+                            hit = tlo <= thi;
+                        }
+                        if (hit) return true;
+                    }
+                    return false;
+                };
+                const float r = std::clamp(ui.water3DInkPointPx, 1.0f, 6.0f);
+                const ImU32 rim = IM_COL32(8, 10, 16, 230);
+                const size_t nInk = s_ink.size() / 4;
+                const size_t inkStride = std::max<size_t>(1, (nInk + 149999) / 150000);
+                for (size_t q = 0; q < nInk; q += inkStride) {
+                    const float* P = &s_ink[4 * q];
+                    const float ux = P[0] / domainX, uy = P[1] / domainY, uz = P[2] / domainZ;
+                    if (ux < 0.0f || ux > 1.0f || uy < 0.0f || uy > 1.0f || uz < 0.0f || uz > 1.0f) continue;
+                    float depth = 0.0f;
+                    const ImVec2 sp = toScreen(P[0], P[1], P[2], &depth);
+                    if (depth <= 0.0f || sp.x < p0.x || sp.x > p1.x || sp.y < p0.y || sp.y > p1.y) continue;
+                    if (hidden(P)) continue;
+                    // the ink's two colours in the dye's palette (2026-11-28): colour 0 red, colour 1 green
+                    const ImU32 col = (P[3] > 0.5f) ? IM_COL32(64, 216, 88, 255) : IM_COL32(235, 48, 42, 255);
+                    if (r >= 2.2f) dl->AddCircleFilled(sp, r + 1.0f, rim, 8);   // a rim only where it fits between points
+                    dl->AddCircleFilled(sp, r, col, r >= 2.2f ? 8 : 6);
+                    ++ui.water3DInkShown;
+                }
+            }
+            ui.water3DInkDrawMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
+        }
+
         dl->PopClipRect();
 
         if (canPaintVolume) {
@@ -1115,6 +1442,7 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
                     const float sourceScale = std::min({domainX, domainY, domainZ});
                     const float radius = std::max(water3D.dx, ui.brushRadius * sourceScale);
                     const MACWater3D::Vec3 velocity{ui.water3DSourceVelX, ui.water3DSourceVelY, ui.water3DSourceVelZ};
+                    RequestSimIdle();   // the brush changes the solver: a suspended step is finished first
                     if (ui.water3DBrushAir && ui.water3DTwoPhase) {
                         if (ui.water3DAirBrushRate <= 0.0f || ui.water3DAirBrushTimer <= 0.0f) {
                             water3D.addAirSourceSphere(center, radius, velocity);
@@ -1235,6 +1563,7 @@ void drawWater3DViewAndInteract(MACWater3D& water3D,
             const float sourceScale = std::min({domainX, domainY, domainZ});
             const float radius = std::max(water3D.dx, ui.brushRadius * sourceScale);
             const MACWater3D::Vec3 velocity{ui.water3DSourceVelX, ui.water3DSourceVelY, ui.water3DSourceVelZ};
+            RequestSimIdle();   // the brush changes the solver: a suspended step is finished first
             if (ui.water3DBrushAir && ui.water3DTwoPhase) {
                 if (ui.water3DAirBrushRate <= 0.0f || ui.water3DAirBrushTimer <= 0.0f) {
                     water3D.addAirSourceSphere(center, radius, velocity);

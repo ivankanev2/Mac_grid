@@ -417,7 +417,7 @@ static void NormalizeSettings(Settings& ui, const MACWater3D& water3D)
     ui.water3DDisplayMode = std::clamp(ui.water3DDisplayMode, 0, 2);
     ui.smoke3DPressureSolverMode = std::clamp(ui.smoke3DPressureSolverMode, 0, 2);
     ui.smoke3DViewMode = std::clamp(ui.smoke3DViewMode, 0, 1);
-    ui.water3DScene = std::clamp(ui.water3DScene, 0, 4);
+    ui.water3DScene = std::clamp(ui.water3DScene, 0, kWater3DSceneCount - 1);
     // The bake's workspace follows the workspace in front until one is picked in the Bake window.
     if (ui.offlineBakeWorkspaceAuto && !ui.offlineBakeRunning) {
         ui.offlineBakeWorkspace = std::clamp(ui.activeWorkspace, (int)kWorkspaceSmoke2D, (int)kWorkspaceCoupled);
@@ -665,6 +665,12 @@ static void DrawStatusBar(Frame& f)
     FixedCell(cell, cell);
     std::snprintf(cell, sizeof(cell), "cell %s", s.cell);
     FixedCell(cell, cell);
+    if (ui.activeWorkspace == kWorkspaceWater3D && ui.water3DPreviewRunning) {
+        // the real-time preview's coarse cells (ui.water3DPreview): said where the run's numbers are read
+        ImGui::PushStyleColor(ImGuiCol_Text, kVizWarning);
+        FixedCell("PREVIEW (coarse cells, not for data)", "PREVIEW (coarse cells, not for data)");
+        ImGui::PopStyleColor();
+    }
     std::snprintf(cell, sizeof(cell), "t %.3f s", LiveNum(s.time, 0.0, 3600.0));
     FixedCell(cell, "t 3600.000 s");
     if (s.realTime >= 0.0) {
@@ -1121,6 +1127,10 @@ const char* ConsumeScreenshotRequest() {
     g_screenshotRequest.clear();
     return taken.c_str();
 }
+
+namespace { std::function<void()> g_simIdleHook; }
+void SetSimIdleHook(std::function<void()> hook) { g_simIdleHook = std::move(hook); }
+void RequestSimIdle() { if (g_simIdleHook) g_simIdleHook(); }
 
 bool ConsumeQuitRequest() {
     const bool v = g_quitRequest;

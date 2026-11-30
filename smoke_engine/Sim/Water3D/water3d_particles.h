@@ -92,20 +92,39 @@ inline void MACWater3D::enforceParticleBounds() {
     // With an open top the pressure solve lets liquid flow out, so particles
     // that cross the top are removed instead of being pinned to the ceiling
     // (pinning them made the transfers blow up).  Mirrors enforceParticleBoundsDev.
+    // Params::outletPlusX: a particle that reaches the outlet cells leaves too.
+    const bool outletX = params.outletPlusX && !params.twoPhase;
+    const float outX = (float)(nx - bt) * dx;
     std::size_t write = 0;
     int left = 0;   // liquid particles that left (the injected mass); air is not counted
+    // Params::inflowParticlesToFace: in front of an inflow face on the border
+    // the bound on that side is the face itself (mirrors enforceParticleBoundsDev).
+    const uint8_t* inflow = inflowSideMask.empty() ? nullptr : inflowSideMask.data();
     for (std::size_t read = 0; read < particles.size(); ++read) {
         Particle p = particles[read];
-        if (p.x < minX) { p.x = minX; if (p.u < 0.0f) p.u = 0.0f; }
-        if (p.x > maxX) { p.x = maxX; if (p.u > 0.0f) p.u = 0.0f; }
-        if (p.y < minY) { p.y = minY; if (p.v < 0.0f) p.v = 0.0f; }
-        if (params.openTop) {
-            if (p.y >= topY) { if (p.phase != kPhaseAir) ++left; continue; }
-        } else if (p.y > maxY) {
-            p.y = maxY; if (p.v > 0.0f) p.v = 0.0f;
+        float loX = minX, hiX = maxX, loY = minY, hiY = maxY, loZ = minZ, hiZ = maxZ;
+        if (inflow != nullptr) {
+            const unsigned bits = inflow[(std::size_t)idxCell(water3d_internal::inflowCellAxis(p.x, dx, bt, nx),
+                                                              water3d_internal::inflowCellAxis(p.y, dx, bt, ny),
+                                                              water3d_internal::inflowCellAxis(p.z, dx, bt, nz))];
+            water3d_internal::inflowAxisBounds(bits, 0, bt, nx, dx, loX, hiX);
+            water3d_internal::inflowAxisBounds(bits, 1, bt, ny, dx, loY, hiY);
+            water3d_internal::inflowAxisBounds(bits, 2, bt, nz, dx, loZ, hiZ);
         }
-        if (p.z < minZ) { p.z = minZ; if (p.w < 0.0f) p.w = 0.0f; }
-        if (p.z > maxZ) { p.z = maxZ; if (p.w > 0.0f) p.w = 0.0f; }
+        if (p.x < loX) { p.x = loX; if (p.u < 0.0f) p.u = 0.0f; }
+        if (outletX) {   // no wall at x max; a particle past the outlet plane has left
+            if (p.x >= outX) { if (p.phase != kPhaseAir) { ++left; inkLeft[0] += p.ink0; inkLeft[1] += p.ink1; } continue; }
+        } else if (p.x > hiX) {
+            p.x = hiX; if (p.u > 0.0f) p.u = 0.0f;
+        }
+        if (p.y < loY) { p.y = loY; if (p.v < 0.0f) p.v = 0.0f; }
+        if (params.openTop) {
+            if (p.y >= topY) { if (p.phase != kPhaseAir) { ++left; inkLeft[0] += p.ink0; inkLeft[1] += p.ink1; } continue; }
+        } else if (p.y > hiY) {
+            p.y = hiY; if (p.v > 0.0f) p.v = 0.0f;
+        }
+        if (p.z < loZ) { p.z = loZ; if (p.w < 0.0f) p.w = 0.0f; }
+        if (p.z > hiZ) { p.z = hiZ; if (p.w > 0.0f) p.w = 0.0f; }
         particles[write++] = p;
     }
     particles.resize(write);
@@ -117,6 +136,9 @@ inline void MACWater3D::enforceParticleBounds() {
 
 inline void MACWater3D::applyExternalForces() {
     const bool liquidSlivers = params.twoPhase && params.twoPhasePhaseCoefficients && faceFracV.size() == v.size();
+    // Params::pressureReflection r: the grid adds dt g / (1 + r), the reflection hands the particles the rest.
+    const float reflectG = pressureReflectionInUse();
+    const float dtGravity = (reflectG > 0.0f) ? dt * params.gravity / (1.0f + reflectG) : dt * params.gravity;
     if (params.gravity != 0.0f) {
         for (int k = 0; k < nz; ++k) {
             for (int j = 0; j <= ny; ++j) {
@@ -144,7 +166,7 @@ inline void MACWater3D::applyExternalForces() {
                         if (botSolid || topSolid) continue;
                     }
 
-                    v[(std::size_t)idxV(i, j, k)] += dt * params.gravity;
+                    v[(std::size_t)idxV(i, j, k)] += dtGravity;
                 }
             }
         }
@@ -226,6 +248,7 @@ inline void MACWater3D::advectParticles() {
     // move, back along its path (pushParticleOutOfSolid; the CUDA pass too).
     const bool sdfPush = sdfSolidsPresent && !solidPhiNode.empty() && !solidTest.noPush;
     std::atomic<int> sdfPushed{0};
+    const bool densCorr = densityCorrectionReady && !twoPhaseFields && corrU.size() == u.size();
 
     auto advectRange = [&](int begin, int end) {
         int localNear = 0;
@@ -248,6 +271,17 @@ inline void MACWater3D::advectParticles() {
             velAt(midX, midY, midZ, fu, fv, fw, u2, v2, w2);
 
             const float start[3] = {p.x, p.y, p.z};
+            if (densCorr) {
+                // Params::densityCorrectsPositions: the density correction moves the particle; it is a relocation,
+                // not a flow, so the particle takes the velocity its own affine field has at the new place
+                float cu, cv, cw;
+                velAt(p.x, p.y, p.z, corrU, corrV, corrW, cu, cv, cw);
+                u2 += cu; v2 += cv; w2 += cw;
+                const float sx = dt * cu, sy = dt * cv, sz = dt * cw;
+                p.u += p.c00 * sx + p.c01 * sy + p.c02 * sz;
+                p.v += p.c10 * sx + p.c11 * sy + p.c12 * sz;
+                p.w += p.c20 * sx + p.c21 * sy + p.c22 * sz;
+            }
             p.x += dt * u2;
             p.y += dt * v2;
             p.z += dt * w2;
@@ -394,6 +428,16 @@ inline void MACWater3D::reseedParticles() {
     else std::fill(reseedPlan.begin(), reseedPlan.end(), (uint8_t)0);
     static const int kDir[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
     int moves = 0;
+    // Ink (plan step 9, inkEnabled): each move pairs one deleted particle with
+    // one created one.  The moves of a donor are listed in direction order;
+    // the donor's n-th deleted particle gives its ink to its n-th move, and a
+    // receiver's k-th created particle takes the ink of its k-th incoming
+    // move (incoming in the order the donors are visited).
+    const bool ink = inkEnabled;
+    struct InkMove { int donor, receiver; float ink0, ink1; };
+    std::vector<InkMove> inkMoves;
+    std::vector<int> donorCursor;
+    if (ink) donorCursor.assign((std::size_t)cellCount, -1);
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
             for (int i = 0; i < nx; ++i) {
@@ -415,6 +459,10 @@ inline void MACWater3D::reseedParticles() {
                     reseedPlan[(std::size_t)id] = (uint8_t)(reseedPlan[(std::size_t)id] + 1);
                     reseedPlan[(std::size_t)neighbourId(d)] = (uint8_t)(reseedPlan[(std::size_t)neighbourId(d)] + 16);
                     ++moves;
+                    if (ink) {
+                        if (donorCursor[(std::size_t)id] < 0) donorCursor[(std::size_t)id] = (int)inkMoves.size();
+                        inkMoves.push_back(InkMove{id, neighbourId(d), 0.0f, 0.0f});
+                    }
                 }
             }
         }
@@ -435,6 +483,12 @@ inline void MACWater3D::reseedParticles() {
                 reseedPlan[(std::size_t)id] = (uint8_t)(reseedPlan[(std::size_t)id] - 1);
                 reseedCounts[(std::size_t)id]--;
                 ++deleted;
+                if (ink) {
+                    InkMove& m = inkMoves[(std::size_t)donorCursor[(std::size_t)id]++];
+                    m.ink0 = p.ink0; m.ink1 = p.ink1;
+                    ++reseedMovesTotal;
+                    if (p.ink0 > 0.0f || p.ink1 > 0.0f) ++reseedMovesInked;
+                }
                 continue;
             }
             particles[write++] = p;
@@ -446,8 +500,41 @@ inline void MACWater3D::reseedParticles() {
     // The receivers' particles.
     if ((int)relaxMask.size() != cellCount) relaxMask.assign((std::size_t)cellCount, (uint8_t)0);
     int spawned = 0;
+    // ink: the incoming moves per receiver (counting sort, donors' order kept)
+    // and, for nearest / blend, the liquid particles already in each receiver
+    std::vector<int> recvStart, recvMoves, recvCursor;
+    std::vector<std::vector<int>> recvParticles;
+    std::vector<int> recvSlot;
+    const bool inkNear = ink && (inkMoved == InkMoved::Nearest || inkMoved == InkMoved::Blend);
+    if (ink) {
+        recvStart.assign((std::size_t)cellCount + 1, 0);
+        for (const InkMove& m : inkMoves) recvStart[(std::size_t)m.receiver + 1]++;
+        for (int c = 0; c < cellCount; ++c) recvStart[(std::size_t)c + 1] += recvStart[(std::size_t)c];
+        recvMoves.assign(inkMoves.size(), 0);
+        recvCursor.assign(recvStart.begin(), recvStart.end() - 1);
+        for (std::size_t m = 0; m < inkMoves.size(); ++m) recvMoves[(std::size_t)recvCursor[(std::size_t)inkMoves[m].receiver]++] = (int)m;
+        recvCursor.assign(recvStart.begin(), recvStart.end() - 1);
+        if (inkNear) {
+            recvSlot.assign((std::size_t)cellCount, -1);
+            for (int c = 0; c < cellCount; ++c) {
+                if ((reseedPlan[(std::size_t)c] >> 4) == 0) continue;
+                recvSlot[(std::size_t)c] = (int)recvParticles.size();
+                recvParticles.emplace_back();
+            }
+            for (std::size_t pi = 0; pi < particles.size(); ++pi) {
+                const Particle& p = particles[pi];
+                if (p.phase == kPhaseAir) continue;
+                const int i = water3d_internal::clampi((int)std::floor(p.x / dx), 0, nx - 1);
+                const int j = water3d_internal::clampi((int)std::floor(p.y / dx), 0, ny - 1);
+                const int k = water3d_internal::clampi((int)std::floor(p.z / dx), 0, nz - 1);
+                const int slot = recvSlot[(std::size_t)idxCell(i, j, k)];
+                if (slot >= 0) recvParticles[(std::size_t)slot].push_back((int)pi);
+            }
+        }
+    }
     std::vector<Particle> newParticles;
     newParticles.reserve((std::size_t)moves);
+    const bool reseedAffine = params.reseedAffine && params.useAPIC && !params.twoPhase;
 
     for (int k = 0; k < nz; ++k) {
         for (int j = 0; j < ny; ++j) {
@@ -460,11 +547,31 @@ inline void MACWater3D::reseedParticles() {
                     p.x = (i + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                     p.y = (j + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
                     p.z = (k + 0.1f + 0.8f * water3d_internal::rand01(seed)) * dx;
+                    if (reseedAffine) {   // Params::reseedAffine: as every other particle read this step
+                        if (transferFixOn()) sampleApic(p, uDelta, vDelta, wDelta); else sampleApic(p, u, v, w);
+                    } else {
                     velAt(p.x, p.y, p.z, u, v, w, p.u, p.v, p.w);
                     p.c00 = p.c01 = p.c02 = 0.0f;
                     p.c10 = p.c11 = p.c12 = 0.0f;
                     p.c20 = p.c21 = p.c22 = 0.0f;
+                    }
                     p.age = 0.0f;
+                    if (ink && recvCursor[(std::size_t)id] < recvStart[(std::size_t)id + 1]) {
+                        const InkMove& m = inkMoves[(std::size_t)recvMoves[(std::size_t)recvCursor[(std::size_t)id]++]];
+                        float a0 = m.ink0, a1 = m.ink1;   // keep: the deleted particle's
+                        if (inkNear && recvSlot[(std::size_t)id] >= 0 && !recvParticles[(std::size_t)recvSlot[(std::size_t)id]].empty()) {
+                            float best = 1.0e30f, b0 = 0.0f, b1 = 0.0f;
+                            for (int pi : recvParticles[(std::size_t)recvSlot[(std::size_t)id]]) {
+                                const Particle& q = particles[(std::size_t)pi];
+                                const float d2 = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y) + (q.z - p.z) * (q.z - p.z);
+                                if (d2 < best) { best = d2; b0 = q.ink0; b1 = q.ink1; }
+                            }
+                            if (inkMoved == InkMoved::Nearest) { a0 = b0; a1 = b1; }
+                            else { a0 = 0.5f * (a0 + b0); a1 = 0.5f * (a1 + b1); }
+                        }
+                        if (inkMoved == InkMoved::Zero) a0 = a1 = 0.0f;
+                        p.ink0 = a0; p.ink1 = a1;
+                    }
                     newParticles.push_back(p);
                     relaxMask[(std::size_t)id] = (uint8_t)1;   // relaxed at the start of the next step
                     spawned++;
@@ -563,7 +670,8 @@ inline void MACWater3D::relaxParticles(int iters, float strength) {
 
     const int maxBt = std::max(1, (std::min({nx, ny, nz}) / 2) - 1);
     const int bt = water3d_internal::clampi(params.borderThickness, 1, maxBt);
-    const float minX = (bt + 0.5f) * dx, maxX = (nx - bt - 0.5f) * dx;
+    const bool outletX = params.outletPlusX && !params.twoPhase;   // Params::outletPlusX: up to the outlet plane
+    const float minX = (bt + 0.5f) * dx, maxX = outletX ? (float)(nx - bt) * dx : (nx - bt - 0.5f) * dx;
     const float minY = (bt + 0.5f) * dx, maxY = params.openTop ? (float)ny * dx : (ny - bt - 0.5f) * dx;
     const float minZ = (bt + 0.5f) * dx, maxZ = (nz - bt - 0.5f) * dx;
 
@@ -626,12 +734,20 @@ inline void MACWater3D::relaxParticles(int iters, float strength) {
                     if (!relaxMaskDilated[(std::size_t)id] || solid[(std::size_t)id]) continue;
                     const int aBegin = relaxBucketOffsets[(std::size_t)id];
                     const int aEnd = relaxBucketOffsets[(std::size_t)id + 1u];
+                    // Params::inflowParticlesToFace: the inflow side's bound is the face (mirrors relaxApplyKernel)
+                    float loX = minX, hiX = maxX, loY = minY, hiY = maxY, loZ = minZ, hiZ = maxZ;
+                    if (!inflowSideMask.empty()) {
+                        const unsigned bits = inflowSideMask[(std::size_t)id];
+                        water3d_internal::inflowAxisBounds(bits, 0, bt, nx, dx, loX, hiX);
+                        water3d_internal::inflowAxisBounds(bits, 1, bt, ny, dx, loY, hiY);
+                        water3d_internal::inflowAxisBounds(bits, 2, bt, nz, dx, loZ, hiZ);
+                    }
                     for (int ai = aBegin; ai < aEnd; ++ai) {
                         const int a = relaxBucketParticles[(std::size_t)ai];
                         Particle& p = particles[(std::size_t)a];
-                        p.x = water3d_internal::relaxClampAxis(p.x + relaxMove[(std::size_t)a * 3u + 0u], i, dx, minX, maxX);
-                        p.y = water3d_internal::relaxClampAxis(p.y + relaxMove[(std::size_t)a * 3u + 1u], j, dx, minY, maxY);
-                        p.z = water3d_internal::relaxClampAxis(p.z + relaxMove[(std::size_t)a * 3u + 2u], k, dx, minZ, maxZ);
+                        p.x = water3d_internal::relaxClampAxis(p.x + relaxMove[(std::size_t)a * 3u + 0u], i, dx, loX, hiX);
+                        p.y = water3d_internal::relaxClampAxis(p.y + relaxMove[(std::size_t)a * 3u + 1u], j, dx, loY, hiY);
+                        p.z = water3d_internal::relaxClampAxis(p.z + relaxMove[(std::size_t)a * 3u + 2u], k, dx, loZ, hiZ);
                     }
                 }
             }
