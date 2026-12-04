@@ -78,6 +78,9 @@ int runRig(const Options& o) {
     // with --film 1 was refused with "acts only with the floor's film model (FILM=1)":
     // the tool put --film into the settings only after the start options had been checked against each other.
     if (o.film == 1 && !opts.count("FILM")) opts["FILM"] = "1";
+    // 2026-12-04 (speed work): the same for --solver-fixes: --surface-step with --solver-fixes 1 was refused with "acts only
+    // with surface tension" although the recipe's own pool-surface set (band + surface tension) was coming.
+    if (o.solverFixes >= 0 && !opts.count("FIXES")) opts["FIXES"] = (o.solverFixes != 0) ? "1" : "0";
     UI::Settings cfg;
     std::vector<std::string> optionErrors;   // 2026-12-03 (bug scan P2-O3): a bad value stops the run instead of being replaced
     Water3DSetup::applyStartOptions(cfg, [&](const char* n) -> const char* {

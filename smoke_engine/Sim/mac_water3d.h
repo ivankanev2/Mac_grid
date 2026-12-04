@@ -594,6 +594,12 @@ struct MACWater3D {
         int pressureIters = 200;           // deprecated (no longer used)
         int pressureMGVCycles = 200;       // MGPCG iteration cap
         int pressureMGCoarseIters = 80;
+        // 2026-12-04 (speed work): the coarsest level's sweeps on the card when the water has a free surface
+        // (!liquidFillsBox); 0 = pressureMGCoarseIters.  Measured with 6 against the default: the same iterations per
+        // step in the rig (2 mm 11.2 -> 10.8, 4 mm 19.0 -> 18.5, 1.25 mm 5.31 -> 5.31), the tap and the glass, a step
+        // 3-13 % cheaper; in a full box the coarse solve matters (channel 26.1 -> 29.9 iterations with 8, Taylor-Green
+        // 7.6 -> 9.4), so the full box keeps pressureMGCoarseIters.  The solve ends at the same tolerance either way.
+        int pressureMGCoarseItersFreeSurface = 6;
         int diffuseIters = 20;
         int pressureSolverMode = (int)PressureSolverMode::Multigrid;  // deprecated
         // Push-apart iterations for newly seeded particles (one re-binning each).

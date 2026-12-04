@@ -23,7 +23,7 @@
     X(f, transferCompensationCutCells) X(i, transferCompensationSurfaceBand) X(b, transferCompensationThinOnly) X(f, transferCompensationMaxShare) X(b, particlesToWalls) X(b, liquidSurfaceByFraction) X(b, wallGhostMirror) X(b, filmFloorPressure) X(b, filmFloorFriction) X(b, filmWallsAsSet) X(f, filmContactAngleDeg) X(f, rimSpillHeight) X(b, rimWallsOpen) X(b, solidSurfaceFacesClosed) X(b, solidSliverCellsClosed) X(b, solidBoxFacesHeld) X(b, transferEdgeTruePositions) X(b, levelSetGhost) X(b, levelSetMask) X(f, levelSetKernel) X(f, levelSetRadius) X(b, capillaryPressure) X(i, capillarySmoothPasses) X(f, capillaryKappaFade) X(i, capillaryFloorBand) X(f, capillaryStepFactor) X(b, filmEdgeBrake) X(f, filmCoxVoinovLog) X(b, reseedAffine) X(b, viscosityPressurePredictor) X(b, stepSpeedWaterFaces) X(b, isolatedDropsBallistic) X(b, isolatedDropsPinned) X(f, dropAdvancingAngleDeg) X(f, dropRecedingAngleDeg) X(f, densitySurfaceDepth) X(b, densityNoMeanTerm) \
     X(i, subgridModel) X(f, subgridConstant) X(f, subgridMaxCfl) \
     X(i, particlesPerCell) X(i, borderThickness) X(i, maxParticles) X(i, maskDilations) X(i, extrapolationIters) \
-    X(i, pressureIters) X(i, pressureMGVCycles) X(i, pressureMGCoarseIters) X(i, diffuseIters) X(i, pressureSolverMode) \
+    X(i, pressureIters) X(i, pressureMGVCycles) X(i, pressureMGCoarseIters) X(i, pressureMGCoarseItersFreeSurface) X(i, diffuseIters) X(i, pressureSolverMode) \
     X(i, reseedRelaxIters) X(i, reseedInterval) X(f, pressureTol) X(f, pressureOmega) X(f, pressureMGOmega) \
     X(b, pressureMGKeepSurface) X(b, pressureFlexibleCG) X(f, pressureMGRelativeTol) X(f, diffuseOmega) \
     X(f, reseedRelaxStrength) X(b, openTop) X(b, liquidFillsBox) X(b, outletPlusX) X(b, useAPIC) X(b, freeSlipWalls) \

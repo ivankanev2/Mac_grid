@@ -213,8 +213,16 @@ struct PcgScalars {
     double deltaOld = 0.0;
     double sum = 0.0;       // scratch for the gauge mean
     float rInf = 0.0f;      // max |r| over fluid cells (non-negative float bits, atomicMax)
-    float pad = 0.0f;
+    // 2026-12-04 (speed work, step 1): the stopping rule runs on the card (pcgControlKernel), so the host can enqueue
+    // iterations without waiting for each one's residual.
+    float rInfKept = 0.0f;  // max |r| after the last iteration that updated the solution (what the host reported before)
+    int done = 0;           // tolerance met, breakdown or non-finite: every kernel of the loop returns at once
+    int iters = 0;          // iterations done
+    int bad = 0;            // a scalar or the residual was not finite (MACWater3D::fault)
+    int kept = 0;           // rInfKept holds a value
 };
+// Kernels of iterations enqueued after the loop stopped return at once (stop = &PcgScalars::done, or nullptr).
+__device__ inline bool pcgStopped(const int* stop) { return stop != nullptr && *stop != 0; }
 
 // Scalars of the two-phase MGPCG loop, all on the device: the kernels form
 // alpha and beta themselves, the update kernel's last block counts the
@@ -433,6 +441,9 @@ struct MACWater3DCudaBackend {
     int* d_bounds = nullptr;                // active bounds of the raster (6 ints)
     MGLevelDevice* d_levelPack = nullptr;   // device copy of `levels` for the fused coarse V-cycle
     int fusedFirstLevel = -1;               // first level the fused kernel handles (-1: none)
+    bool coarseWeightsValid = false;        // the coarse levels' face weights match the finest level's (uploadFaceWeights, buildLevels)
+    int pcgPredict[4] = {0, 0, 0, 0};       // iterations of the last pressure solve per kind (solvePressureMGPCG's mode): how many
+                                            // the next one enqueues before its first read-back (a guess, never a limit)
     int fusedRowCells = 0;                  // cells of the coarsest level whose operator rows the fused kernel keeps in shared memory (0: none)
     // MACWater3D::setWaitHook (the viewer's frame loop, 2026-11-28): while a step waits for the card the hook runs
     // (coopWait); set for the length of MACWater3D::step only.  Null: plain blocking waits.
@@ -3450,10 +3461,10 @@ __global__ void mgResidualKernel(MGLevelDevice L, const float* x, const float* b
 }
 
 // Red-black Gauss-Seidel sweep over cells of one colour.
-__global__ void mgSmoothKernel(MGLevelDevice L, float* x, const float* b, int color, bool openTop) {
+__global__ void mgSmoothKernel(MGLevelDevice L, float* x, const float* b, int color, bool openTop, const int* stop) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int count = L.nx * L.ny * L.nz;
-    if (idx >= count) return;
+    if (idx >= count || pcgStopped(stop)) return;
     int i, j, k;
     decode3(idx, L.nx, L.ny, i, j, k);
     if (((i + j + k) & 1) != color) return;
@@ -3673,7 +3684,9 @@ __device__ inline void fusedCoarsestSolve(const MGLevelDevice& L, int coarseSwee
 }
 
 __global__ void __launch_bounds__(kFusedThreads)
-mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int coarseSweeps, bool openTop, int rowCells) {
+mgFusedVCycleKernel(const MGLevelDevice* levels, int first, int levelCount, int coarseSweeps, bool openTop, int rowCells,
+                    const int* stop) {
+    if (pcgStopped(stop)) return;   // every thread takes the same branch (before any barrier)
     // Level table in shared memory; every fused level (without ghost fluid)
     // gets its x, b, r and cell types from the dynamic shared pool for the
     // whole kernel, so sweeps and transfers run at shared-memory latency.
@@ -3813,33 +3826,54 @@ __global__ void compactFluidCellsKernel(const uint8_t* type, int nx, int ny, int
     if (black) list[cellCount - 1 - (blackBase + __popc(blackMask & lt))] = idx;
 }
 
-__global__ void mgSmoothListKernel(MGLevelDevice L, const int* list, int count, bool openTop) {
+// first (2026-12-04, speed work): the V-cycle's first pass.  The cycle starts from x = 0, so the neighbours' sum is zero
+// and the stale x of the previous cycle is not read: the same value as after a zeroing pass, which is no longer launched
+// (the second colour reads only cells of the first; cells outside the list are never written and stay zero).
+__global__ void mgSmoothListKernel(MGLevelDevice L, const int* list, int count, bool openTop, bool first, const int* stop) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= count) return;
+    if (t >= count || pcgStopped(stop)) return;
     const int idx = list[t];
     int i, j, k;
     decode3(idx, L.nx, L.ny, i, j, k);
     float diag, sum;
-    if (!operatorRowDev(L, i, j, k, idx, L.x, diag, sum, openTop)) return;
+    if (!operatorRowDev(L, i, j, k, idx, L.x, diag, sum, openTop)) { if (first) L.x[idx] = 0.0f; return; }
+    if (first) sum = 0.0f;
     L.x[idx] = (diag <= 1.0e-12f) ? 0.0f : (L.b[idx] / L.invDx2 + sum) / diag;
 }
 
-__global__ void mgApplyListKernel(MGLevelDevice L, FluidList fl, const float* x, float* out, bool openTop) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= fl.count()) return;
-    const int idx = fl.at(t);
-    int i, j, k;
-    decode3(idx, L.nx, L.ny, i, j, k);
-    float diag, sum;
-    if (!operatorRowDev(L, i, j, k, idx, x, diag, sum, openTop)) { out[idx] = 0.0f; return; }
-    out[idx] = L.invDx2 * (diag * x[idx] - sum);
+// q = A d and d . q in one kernel (2026-12-04, speed work: one job instead of three); the sum is added into
+// PcgScalars::dq, which pcgControlKernel (or the solve's start) left at zero.
+__global__ void mgApplyDotListKernel(MGLevelDevice L, FluidList fl, const float* x, float* out, bool openTop,
+                                     PcgScalars* scalars) {
+    __shared__ double shared[kThreads];
+    const int tid = threadIdx.x;
+    if (scalars->done) return;
+    const int t = blockIdx.x * blockDim.x + tid;
+    double local = 0.0;
+    if (t < fl.count()) {
+        const int idx = fl.at(t);
+        int i, j, k;
+        decode3(idx, L.nx, L.ny, i, j, k);
+        float diag, sum;
+        float q = 0.0f;
+        if (operatorRowDev(L, i, j, k, idx, x, diag, sum, openTop)) q = L.invDx2 * (diag * x[idx] - sum);
+        out[idx] = q;
+        local = (double)x[idx] * (double)q;
+    }
+    shared[tid] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) shared[tid] += shared[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) atomicAdd(&scalars->dq, shared[0]);
 }
 
 // r on non-fluid cells is zeroed once per solve (the restriction reads it).
 __global__ void mgResidualListKernel(MGLevelDevice L, FluidList fl,
-                                     const float* x, const float* b, float* r, bool openTop) {
+                                     const float* x, const float* b, float* r, bool openTop, const int* stop) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= fl.count()) return;
+    if (t >= fl.count() || pcgStopped(stop)) return;
     const int idx = fl.at(t);
     int i, j, k;
     decode3(idx, L.nx, L.ny, i, j, k);
@@ -3951,22 +3985,65 @@ __device__ inline float pcgBetaDev(const PcgScalars* s) {
     return ::isfinite(bt) ? (float)bt : 0.0f;
 }
 
-__global__ void cgUpdateListKernel(float* x, float* r, const float* d, const float* q,
-                                   FluidList fl, const PcgScalars* scalars) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= fl.count()) return;
-    const int idx = fl.at(t);
-    const float alpha = pcgAlphaDev(scalars);
-    x[idx] += alpha * d[idx];
-    r[idx] -= alpha * q[idx];
+// x += alpha d, r -= alpha q and max |r| in one kernel (2026-12-04, speed work); alpha is formed once per block (a double
+// division per thread before).  A non-finite residual is reported as infinity (fmaxf skips NaN).  PcgScalars::rInf was
+// left at zero by pcgControlKernel or the solve's start.
+__global__ void cgUpdateMaxListKernel(float* x, float* r, const float* d, const float* q, FluidList fl, PcgScalars* scalars) {
+    __shared__ float shared[kThreads];
+    __shared__ float sAlpha;
+    const int tid = threadIdx.x;
+    if (scalars->done) return;
+    if (tid == 0) sAlpha = pcgAlphaDev(scalars);
+    __syncthreads();
+    const float alpha = sAlpha;
+    const int t = blockIdx.x * blockDim.x + tid;
+    float local = 0.0f;
+    if (t < fl.count()) {
+        const int idx = fl.at(t);
+        x[idx] += alpha * d[idx];
+        r[idx] -= alpha * q[idx];
+        const float av = fabsf(r[idx]);
+        local = ::isfinite(av) ? av : __int_as_float(0x7f800000);
+    }
+    shared[tid] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) shared[tid] = fmaxf(shared[tid], shared[tid + s]);
+        __syncthreads();
+    }
+    if (tid == 0) atomicMax(reinterpret_cast<int*>(&scalars->rInf), __float_as_int(shared[0]));
 }
 
 __global__ void cgDirectionListKernel(float* d, const float* z, FluidList fl, const PcgScalars* scalars) {
+    __shared__ float sBeta;
+    if (scalars->done) return;
+    if (threadIdx.x == 0) sBeta = pcgBetaDev(scalars);
+    __syncthreads();
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= fl.count()) return;
     const int idx = fl.at(t);
-    const float beta = pcgBetaDev(scalars);
-    d[idx] = z[idx] + beta * d[idx];
+    d[idx] = z[idx] + sBeta * d[idx];
+}
+
+// The stopping rule of one iteration, on the card (one thread; 2026-12-04, speed work).  The same tests in the same
+// order as the host made after its read-back: a non-finite scalar is a fault; a vanishing d . A d or r . z ends the loop
+// with the residual of the iteration before; otherwise the residual is kept and compared with the two tolerances.  When
+// the loop goes on, the old product is handed over and the sums the next kernels add into are zeroed.
+__global__ void pcgControlKernel(PcgScalars* s, float tolRhs, float relLimit) {
+    if (blockIdx.x != 0 || threadIdx.x != 0 || s->done) return;
+    s->iters += 1;
+    const double dq = s->dq;
+    const double dn = s->deltaNew;
+    const float rInf = s->rInf;
+    if (!::isfinite(dq) || !::isfinite(dn) || !::isfinite(rInf)) { s->bad = 1; s->done = 1; return; }
+    if (fabs(dq) < 1.0e-30 || dn <= 1.0e-30) { s->done = 1; return; }
+    s->rInfKept = rInf;
+    s->kept = 1;
+    if (rInf <= tolRhs || (relLimit >= 0.0f && rInf <= relLimit)) { s->done = 1; return; }
+    s->deltaOld = dn;
+    s->deltaNew = 0.0;
+    s->dq = 0.0;
+    s->rInf = 0.0f;
 }
 
 __global__ void maskToFluidKernel(float* a, const uint8_t* type, int count) {
@@ -5498,6 +5575,7 @@ bool uploadFaceWeights(MACWater3DCudaBackend* b, const MACWater3D& sim) {
     if (!uploadMapped(sim.faceOpenU(), b->d_faceOpenU, b->uCount)) return false;
     if (!uploadMapped(sim.faceOpenV(), b->d_faceOpenV, b->vCount)) return false;
     if (!uploadMapped(sim.faceOpenW(), b->d_faceOpenW, b->wCount)) return false;
+    b->coarseWeightsValid = false;   // the coarse levels' weights are rebuilt by the next solve
     if (!uploadSdfFields(b, sim)) return false;
     return uploadFriction(b, sim);   // plan step 11
 }
@@ -6107,21 +6185,24 @@ FluidList fluidListOf(const MACWater3DCudaBackend* b) {
     return fl;
 }
 
-void launchSmoothLevel0(MACWater3DCudaBackend* b, int color) {
+void launchSmoothLevel0(MACWater3DCudaBackend* b, int color, bool first, const int* stop) {
     const MGLevelDevice& L = b->levels[0];
     const FluidList fl = fluidListOf(b);
     const int* list = (color == 0) ? fl.list : fl.list + fl.blackStart;
     const int count = (color == 0) ? fl.redCount : fl.blackCount;
     if (count <= 0) return;
-    mgSmoothListKernel<<<gridFor(count), kThreads>>>(L, list, count, b->openTop);
+    mgSmoothListKernel<<<gridFor(count), kThreads>>>(L, list, count, b->openTop, first, stop);
 }
 
-void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
+// One V-cycle from level lev.  Level 0 starts from x = 0 without a zeroing pass (mgSmoothListKernel's `first`); stop:
+// the PCG loop's flag (kernels enqueued after the loop stopped return at once), or nullptr.
+void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps, const int* stop) {
     const bool openTop = b->openTop;
     if (b->fusedFirstLevel >= 0 && lev >= b->fusedFirstLevel && b->d_levelPack != nullptr) {
         // The remaining levels fit one thread block each (mgFusedVCycleKernel).
+        if (lev == 0) zeroListKernel<<<gridFor(std::max(1, b->fluidRedCount + b->fluidBlackCount)), kThreads>>>(b->d_cgZ, fluidListOf(b));
         mgFusedVCycleKernel<<<1, kFusedThreads, kFusedDynamicSharedBytes + (b->fusedRowCells > 0 ? kFusedRowBytes : 0)>>>(
-            b->d_levelPack, lev, (int)b->levels.size(), coarseSweeps, openTop, b->fusedRowCells);
+            b->d_levelPack, lev, (int)b->levels.size(), coarseSweeps, openTop, b->fusedRowCells, stop);
         return;
     }
     MGLevelDevice& L = b->levels[(std::size_t)lev];
@@ -6132,10 +6213,10 @@ void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
 
     if (last) {
         for (int s = 0; s < coarseSweeps; ++s) {
-            if (listed) { launchSmoothLevel0(b, 0); launchSmoothLevel0(b, 1); }
+            if (listed) { launchSmoothLevel0(b, 0, s == 0, stop); launchSmoothLevel0(b, 1, false, stop); }
             else {
-                mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop);
-                mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop);
+                mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop, stop);
+                mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop, stop);
             }
         }
         return;
@@ -6143,14 +6224,14 @@ void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
 
     // Pre-smoothing (red, black).
     for (int s = 0; s < kMGSmoothSweeps; ++s) {
-        if (listed) { launchSmoothLevel0(b, 0); launchSmoothLevel0(b, 1); }
+        if (listed) { launchSmoothLevel0(b, 0, s == 0, stop); launchSmoothLevel0(b, 1, false, stop); }
         else {
-            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop);
-            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop);
+            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop, stop);
+            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop, stop);
         }
     }
     if (listed) {
-        if (fluidCount > 0) mgResidualListKernel<<<gridFor(fluidCount), kThreads>>>(L, fluidListOf(b), L.x, L.b, L.r, openTop);
+        if (fluidCount > 0) mgResidualListKernel<<<gridFor(fluidCount), kThreads>>>(L, fluidListOf(b), L.x, L.b, L.r, openTop, stop);
     } else {
         mgResidualKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, L.r, openTop);
     }
@@ -6158,7 +6239,7 @@ void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
     MGLevelDevice& C = b->levels[(std::size_t)lev + 1];
     const int ccount = C.nx * C.ny * C.nz;
     mgRestrictKernel<<<gridFor(ccount), kThreads>>>(L.r, L.nx, L.ny, L.nz, C.type, C.b, C.x, C.nx, C.ny, C.nz);
-    mgVCycle(b, lev + 1, coarseSweeps);
+    mgVCycle(b, lev + 1, coarseSweeps, stop);
     if (listed) {
         if (fluidCount > 0) mgProlongateListKernel<<<gridFor(fluidCount), kThreads>>>(C.x, C.nx, C.ny, C.nz, fluidListOf(b), L.x, L.nx, L.ny);
     } else {
@@ -6167,18 +6248,17 @@ void mgVCycle(MACWater3DCudaBackend* b, int lev, int coarseSweeps) {
 
     // Post-smoothing in reverse colour order keeps the cycle symmetric.
     for (int s = 0; s < kMGSmoothSweeps; ++s) {
-        if (listed) { launchSmoothLevel0(b, 1); launchSmoothLevel0(b, 0); }
+        if (listed) { launchSmoothLevel0(b, 1, false, stop); launchSmoothLevel0(b, 0, false, stop); }
         else {
-            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop);
-            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop);
+            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 1, openTop, stop);
+            mgSmoothKernel<<<gridFor(count), kThreads>>>(L, L.x, L.b, 0, openTop, stop);
         }
     }
 }
 
 // Launch-only reductions into device scalars (no readback) over the compacted
-// fluid list: the PCG loop reads PcgScalars once per iteration.
+// fluid list.  launchDot ADDS into *out: the caller (the solve's start, pcgControlKernel) left it at zero.
 void launchDot(MACWater3DCudaBackend* b, const float* x, const float* y, double* out) {
-    (void)cudaMemsetAsync(out, 0, sizeof(double));
     const int count = b->fluidRedCount + b->fluidBlackCount;
     if (count <= 0) return;
     const int blocks = (int)std::min<long long>(1024, (long long)gridFor(count));
@@ -6239,9 +6319,7 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0)
     const float invDt = 1.0f / dtSafe;
     const bool openTop = b->openTop;
     PcgScalars* pcg = b->d_pcg;
-    double* pcgDq = devField<double>(pcg, offsetof(PcgScalars, dq));
     double* pcgDeltaNew = devField<double>(pcg, offsetof(PcgScalars, deltaNew));
-    double* pcgDeltaOld = devField<double>(pcg, offsetof(PcgScalars, deltaOld));
     float* pcgRInf = devField<float>(pcg, offsetof(PcgScalars, rInf));
     DeviceStats* st = b->d_stats;
 
@@ -6293,12 +6371,16 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0)
         MGLevelDevice& C = b->levels[lev];
         const int ccount = C.nx * C.ny * C.nz;
         coarsenTypeKernel<<<gridFor(ccount), kThreads>>>(F.type, F.nx, F.ny, F.nz, C.type, C.nx, C.ny, C.nz);
-        if (b->hasFaceWeights) {
+        // 2026-12-04 (speed work): the solids' face weights change only when they are uploaded (uploadFaceWeights) or
+        // the levels are rebuilt, so their coarse copies are built then and not in each of a step's three solves
+        if (b->hasFaceWeights && !b->coarseWeightsValid) {
             coarsenFaceWeightsKernel<<<gridFor((C.nx + 1) * C.ny * C.nz), kThreads>>>(F.wu, F.nx, F.ny, F.nz, C.wu, C.nx, C.ny, C.nz, 0);
             coarsenFaceWeightsKernel<<<gridFor(C.nx * (C.ny + 1) * C.nz), kThreads>>>(F.wv, F.nx, F.ny, F.nz, C.wv, C.nx, C.ny, C.nz, 1);
             coarsenFaceWeightsKernel<<<gridFor(C.nx * C.ny * (C.nz + 1)), kThreads>>>(F.ww, F.nx, F.ny, F.nz, C.ww, C.nx, C.ny, C.nz, 2);
         }
     }
+
+    b->coarseWeightsValid = true;
 
     // Density projection source term (see water3d_common.h).  Uses the bins
     // of the current particle positions (d_cellCounts) and the liquid mask.
@@ -6410,12 +6492,16 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0)
     W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_cgZ, 0, (std::size_t)n * sizeof(float)));
     W3D_CUDA_TRY(b, cudaMemsetAsync(b->d_cgD, 0, (std::size_t)n * sizeof(float)));
     const FluidList fl = fluidListOf(b);
-    mgResidualListKernel<<<gridFor(fluidCount), kThreads>>>(L0, fl, b->d_pressure, b->d_rhs, b->d_cgR, openTop);
+    mgResidualListKernel<<<gridFor(fluidCount), kThreads>>>(L0, fl, b->d_pressure, b->d_rhs, b->d_cgR, openTop, nullptr);
 
     const float tolRhs = std::max(0.0f, b->params.pressureTol) * invDt;   // scaled with the box (takeParams)
     const float relTol = std::max(0.0f, b->params.pressureMGRelativeTol);
     const int maxIters = clampi3D(b->params.pressureMGVCycles, 1, 500);
-    const int coarseSweeps = clampi3D(b->params.pressureMGCoarseIters, 4, 400);
+    // Params::pressureMGCoarseItersFreeSurface (2026-12-04): fewer sweeps of the coarsest level where the water has a
+    // free surface (measured: the same iteration counts there; not in a full box)
+    const int coarseSet = (!b->params.liquidFillsBox && b->params.pressureMGCoarseItersFreeSurface > 0)
+                              ? b->params.pressureMGCoarseItersFreeSurface : b->params.pressureMGCoarseIters;
+    const int coarseSweeps = clampi3D(coarseSet, 4, 400);
 
     float rInf = 0.0f;
     launchMaxAbsFluid(b, b->d_cgR, pcgRInf);
@@ -6425,43 +6511,49 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0)
     int iters = 0;
 
     if (rInf > tolRhs && std::isfinite(rInf)) {
-        // z = M^-1 r via one V-cycle (level 0 vectors alias cgZ / cgR / mgR0).
-        auto precondition = [&]() {
-            zeroListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_cgZ, fl);
-            mgVCycle(b, 0, coarseSweeps);
-        };
+        // z = M^-1 r via one V-cycle (level 0 vectors alias cgZ / cgR / mgR0); the cycle starts from z = 0 by itself.
+        const int* stop = devField<int>(pcg, offsetof(PcgScalars, done));
+        auto precondition = [&]() { mgVCycle(b, 0, coarseSweeps, stop); };
 
+        // The loop's scalars start at zero: the stop flag, the count and the sums its kernels add into.
+        W3D_CUDA_TRY(b, cudaMemsetAsync(pcg, 0, sizeof(PcgScalars)));
         precondition();
         if (sealed && !removeMeanFluid(b, b->d_cgZ, fluidCount)) return false;
         copyListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_cgZ, b->d_cgD, fl);
         launchDot(b, b->d_cgR, b->d_cgZ, pcgDeltaNew);
 
-        // One readback per iteration: alpha and beta are formed on the device
-        // (cgUpdateListKernel / cgDirectionListKernel); the host checks convergence
-        // and breakdown after the update.
-        for (int it = 0; it < maxIters; ++it) {
-            iters = it + 1;
-            mgApplyListKernel<<<gridFor(fluidCount), kThreads>>>(L0, fl, b->d_cgD, b->d_cgQ, openTop);
-            launchDot(b, b->d_cgD, b->d_cgQ, pcgDq);
-            cgUpdateListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_pressure, b->d_cgR, b->d_cgD, b->d_cgQ, fl, pcg);
-            launchMaxAbsFluid(b, b->d_cgR, pcgRInf);
-
-            PcgScalars h;
+        // 2026-12-04 (speed work, step 1): alpha, beta AND the stopping rule are formed on the card (pcgControlKernel:
+        // the tests the host made after each iteration's read-back, in the same order).  The host enqueues one iteration
+        // fewer than the last solve of this kind needed without waiting, then one per read-back; kernels of an iteration
+        // enqueued after the stop return at once, so a guess that is too high costs launches, never a different result.
+        // A sealed box reads a mean back in every iteration anyway and goes one by one.
+        const float relLimit = (relTol > 0.0f) ? relTol * rInf0 : -1.0f;
+        const int kind = mode & 3;
+        const int guess = sealed ? 0 : b->pcgPredict[kind];
+        int enqueued = 0;
+        PcgScalars h;
+        for (;;) {
+            int batch = (enqueued == 0) ? clampi3D(guess - 1, 1, maxIters) : 1;
+            batch = std::min(batch, maxIters - enqueued);
+            for (int k = 0; k < batch; ++k) {
+                if (enqueued + k > 0) {
+                    precondition();
+                    if (sealed && !removeMeanFluid(b, b->d_cgZ, fluidCount)) return false;
+                    launchDot(b, b->d_cgR, b->d_cgZ, pcgDeltaNew);
+                    cgDirectionListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_cgD, b->d_cgZ, fl, pcg);
+                }
+                mgApplyDotListKernel<<<gridFor(fluidCount), kThreads>>>(L0, fl, b->d_cgD, b->d_cgQ, openTop, pcg);
+                cgUpdateMaxListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_pressure, b->d_cgR, b->d_cgD, b->d_cgQ, fl, pcg);
+                pcgControlKernel<<<1, 1>>>(pcg, tolRhs, relLimit);
+            }
+            enqueued += batch;
             W3D_CUDA_TRY(b, cudaMemcpy(&h, pcg, sizeof(PcgScalars), cudaMemcpyDeviceToHost));
-            if (!std::isfinite(h.dq) || !std::isfinite(h.deltaNew) || !std::isfinite(h.rInf))
-                return solveNonFinite("the iteration's scalars or the residual are not finite", iters);
-            if (std::fabs(h.dq) < 1.0e-30) break;        // update skipped (alpha = 0)
-            if (h.deltaNew <= 1.0e-30) break;
-            rInf = h.rInf;
-            if (rInf <= tolRhs) break;
-            if (relTol > 0.0f && rInf <= relTol * rInf0) break;
-
-            precondition();
-            if (sealed && !removeMeanFluid(b, b->d_cgZ, fluidCount)) return false;
-            W3D_CUDA_TRY(b, cudaMemcpyAsync(pcgDeltaOld, pcgDeltaNew, sizeof(double), cudaMemcpyDeviceToDevice));
-            launchDot(b, b->d_cgR, b->d_cgZ, pcgDeltaNew);
-            cgDirectionListKernel<<<gridFor(fluidCount), kThreads>>>(b->d_cgD, b->d_cgZ, fl, pcg);
+            if (h.done != 0 || enqueued >= maxIters) break;
         }
+        iters = h.iters;
+        if (h.bad != 0) return solveNonFinite("the iteration's scalars or the residual are not finite", iters);
+        if (h.kept != 0) rInf = h.rInfKept;
+        b->pcgPredict[kind] = iters;
     }
     {   // review B9 (2026-12-03): how this solve ended (MACWater3D::Stats::pressureCapHits / pressureBreakdowns)
         const bool reached = !(rInf > tolRhs) || (relTol > 0.0f && rInf <= relTol * rInf0);
