@@ -50,6 +50,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include "Sim/mac_water3d.h"
 #include "Sim/Water3D/water3d_test_scenes.h"
 #include "src/water3d_setup.h"
+#include "Sim/Water3D/water3d_params_list.h"   // water3d_params::sameValues (the settings sync, 2026-12-04)
 #include "Sim/mac_smoke3d.h"
 #include "Sim/pressure_solver.h"
 #include "Renderer/smoke_renderer.h"
@@ -1153,11 +1154,16 @@ int main()
 
     // The Water 3D start scene, nozzle and step: src/water3d_setup.h, shared by the live workspace, the bake
     // of the workspace as set up and build/Water3DRun (the command-line run, plan step 7).
-    auto seedWater3DScene = [](MACWater3D& w3, UI::Settings& s) { Water3DSetup::seedScene(w3, s); };
     auto syncWater3DEmitter = [](MACWater3D& w3, UI::Settings& s, bool honourEditing) -> bool {
         return Water3DSetup::syncEmitter(w3, s, honourEditing);
     };
-    auto stepWater3D = [](MACWater3D& w3, UI::Settings& s, float dt) { Water3DSetup::step(w3, s, dt); };
+    auto stepWater3D = [](MACWater3D& w3, UI::Settings& s, float dt) {
+        Water3DSetup::step(w3, s, dt);
+        if (s.water3DFaultText[0] != '\0' && s.playing) {   // the simulation stopped on a fault: the live view pauses and says why
+            s.playing = false;
+            std::fprintf(stderr, "[viewer] the simulation stopped: %s\n", s.water3DFaultText);
+        }
+    };
 
     auto activateWorkspace = [&](int workspace) {
         workspace = std::clamp(workspace, (int)UI::kWorkspaceSmoke2D, (int)UI::kWorkspaceCoupled);
@@ -1182,13 +1188,21 @@ int main()
             const float cellSet = ui.water3DCellSizeMM;
             const bool preview = ui.water3DPreview && ui.water3DTankMode && cellSet > 0.0f;
             if (preview) ui.water3DCellSizeMM = 2.0f * cellSet;
-            applyWater3DTankToGrid(ui);
-            const int nx3 = std::max(1, ui.water3DNX);
-            const int ny3 = std::max(1, ui.water3DNY);
-            const int nz3 = std::max(1, ui.water3DNZ);
-            water3D.reset(nx3, ny3, nz3, water3DCellSizeOf(ui, nx3, ny3, nz3), water3D.dt);
-            seedWater3DScene(water3D, ui);
+            // The preview keeps its speed (2026-12-04): surface tension's explicit step limit at the solver's own factor
+            // would double the preview's steps (measured at 4 mm: 0.84 -> 0.43 x real time while filling); at factor 0.94 it
+            // costs none and ran sound.  Only when the factor is not set by hand; the preview is not for data.
+            const float stepFactorSet = ui.water3DSurfaceTensionStep;
+            if (preview && !(stepFactorSet > 0.0f)) ui.water3DSurfaceTensionStep = 0.94f;
+            // 2026-12-03 (bug scan P2-V1, review C2): the live view starts through THE start of the shared set-up, as its
+            // bake and Water3DRun do: default solver settings first (before, the previous scene's settings were kept), the
+            // grid, the scene (the rig's straightener before its water), every setting, the solver's recipe (the fixes, the
+            // film, the air above the rim, settings by name).  What the view shows is what a clip run with the same options
+            // computes.  A refused recipe (a card-only model on the CPU solver) is said on stderr and in the Inspector.
+            std::string recipeRefused;
+            if (!Water3DSetup::startAsSetUp(water3D, ui, &recipeRefused))
+                std::fprintf(stderr, "[viewer] the scene started WITHOUT its solver recipe: %s\n", recipeRefused.c_str());
             ui.water3DCellSizeMM = cellSet;
+            ui.water3DSurfaceTensionStep = stepFactorSet;
             if (preview) applyWater3DTankToGrid(ui);   // the grid counts shown are the set cell size's again
             ui.water3DPreviewRunning = preview;
         }
@@ -1311,12 +1325,24 @@ int main()
     //   The Water 3D start options VIZIOR_WATER3D_SCENE, _SOLID, _GRID, _BOX_SIZE, _TANK with _CELL_MM, _TWO_PHASE,
     //   _GEYSER, _BACKEND and the nozzle _EMITTER, _EMITTER_* (see Water3DSetup::applyStartOptions, which
     //   build/Water3DRun reads its scenes with): one parser for the viewer and the command-line run.
-    Water3DSetup::applyStartOptions(ui, [](const char* name) {
-        return std::getenv((std::string("VIZIOR_WATER3D_") + name).c_str());
-    });
+    {
+        // 2026-12-03 (bug scan P2-O2 / P2-O3): a start option that cannot be read or built stops the viewer with a message
+        // instead of being replaced without a word (VIZIOR_WATER3D_TWO_PHASE=0 had switched two-phase on).
+        std::vector<std::string> optionErrors;
+        Water3DSetup::applyStartOptions(ui, [](const char* name) {
+            return std::getenv((std::string("VIZIOR_WATER3D_") + name).c_str());
+        }, &optionErrors);
+        if (!optionErrors.empty()) {
+            for (const std::string& e : optionErrors) std::fprintf(stderr, "start option VIZIOR_WATER3D_%s\n", e.c_str());
+            return 2;
+        }
+    }
     //   VIZIOR_WATER3D_INLET_LPS=Q (2026-11-28) sets the channel's inlet (L/s; Inspector > Sources > Inlet changes it
     //   while the channel runs, 2026-11-29); the rig's: VIZIOR_WATER3D_RIG_LPS (a start option, above).
     if (const char* v = std::getenv("VIZIOR_WATER3D_INLET_LPS")) { const float q = (float)std::atof(v); if (q > 0.0f && q <= 2.0f) ui.water3DChannelLps = q; }
+    //   VIZIOR_WATER3D_RIG_STRAIGHTENER=1 (2026-12-03) turns on the rig's flow straightener (Inspector > Scene > Rig; the sizes of
+    //   Water3DRun's --straight-* defaults).  Since 2026-12-03 it is the start option RIG_STRAIGHTENER, read strictly with
+    //   the others (Water3DSetup::applyStartOptions); nothing is read here any more.
     //   The rig (2026-11-29) is filmed from above: its plates stand vertically, so their eddies turn about vertical axes.
     //   Started with VIZIOR_WATER3D_SCENE=rig and no VIZIOR_WATER3D_CAMERA, the view looks down on it (View > Camera has
     //   the side view and the 3/4 view as buttons).
@@ -1737,8 +1763,14 @@ int main()
     // Bake of the Water 3D workspace as set up: the bake's own solver goes through what a start of the live
     // workspace goes through (grid or tank, start scene, every setting, backend, nozzle through the guards).
     // The live solver is not touched.  Water3DSetup::startAsSetUp, shared with build/Water3DRun.
-    auto initializeWater3DSetupScene = [&](OfflineBakeRuntime& job) {
-        Water3DSetup::startAsSetUp(offlineWater3D, job.snapshot);
+    auto initializeWater3DSetupScene = [&](OfflineBakeRuntime& job, std::string& refused) {
+        // a refused recipe stops the bake: it must not run to the end with a solver that is not the one set up (2026-12-04,
+        // patch review F8; before, one line on stderr and the plain solver)
+        if (!Water3DSetup::startAsSetUp(offlineWater3D, job.snapshot, &refused)) {
+            std::fprintf(stderr, "[bake] refused: %s\n", refused.c_str());
+            return;
+        }
+        refused.clear();
         job.startLitres = Water3DSetup::liquidLitres(offlineWater3D);
     };
     // One line per baked frame in frames.txt: when it was taken and the state of the solver then.
@@ -1777,6 +1809,13 @@ int main()
             manifest << "Video FPS: " << job.videoFPS << "\n";
             if (job.asSetUp) {
                 manifest << Water3DSetup::manifestSetUpLines(offlineWater3D, job.snapshot, job);
+                if (job.snapshot.water3DRigStraightenerRunning) {   // 2026-12-03 (here, not in the shared lines: Water3DRun's job.txt stays as it was)
+                    const UI::Settings& c = job.snapshot;
+                    manifest << "Rig flow straightener: baffle at " << c.water3DRigStraightBaffleXMM << " mm (" << c.water3DRigStraightBaffleLoMM << "-"
+                             << c.water3DRigStraightBaffleHiMM << " mm over the floor), plate with holes at " << c.water3DRigStraightPlateXMM << " mm (holes "
+                             << c.water3DRigStraightHoleMM << " mm, bars " << c.water3DRigStraightBarMM << " mm, shift " << c.water3DRigStraightOffsetMM
+                             << " mm), " << c.water3DRigStraightThickMM << " mm thick (as Water3DRun --rig-straightener 1)\n";
+                }
             } else {
             manifest << "Sim steps per frame: " << job.simStepsPerFrame << "\n";
             manifest << "Fixed sim dt: " << job.fixedDt << "\n";
@@ -1977,7 +2016,13 @@ int main()
         }
 
         if (job.asSetUp) {
-            initializeWater3DSetupScene(job);
+            std::string refused;
+            initializeWater3DSetupScene(job, refused);
+            if (!refused.empty()) {
+                setOfflineStatus(std::string("Bake setup failed: the solver recipe was refused: ") + refused);
+                offlineBakeCheck.active = false;
+                return;
+            }
         } else if (!job.useLiveState) {
             std::string initError;
             initializeOfflineScene(job, initError);
@@ -2027,7 +2072,13 @@ int main()
             // Frame k belongs to the simulated time k x frameInterval (Water3DSetup::FrameClock, shared with
             // build/Water3DRun): until that time is reached the solver takes the steps its own rule gives, the
             // remainder before a frame split so the frame time is hit exactly.
-            if (!offlineBake.stepTowardsFrame(offlineWater3D, offlineBake.snapshot)) {
+            const bool steppedOn = offlineBake.stepTowardsFrame(offlineWater3D, offlineBake.snapshot);
+            if (offlineWater3D.fault() != MACWater3D::Fault::None) {
+                // a faulted solver does not advance its clock: without this the bake never reached its next frame (2026-12-04)
+                finishOfflineBake(std::string("Bake failed: the simulation stopped (") + MACWater3D::faultName(offlineWater3D.fault()) + "): " + offlineWater3D.faultMessage());
+                return;
+            }
+            if (!steppedOn) {
                 OfflineFrameImage frame;
                 std::string frameError;
                 if (!captureWorkspaceFrame(offlineBake.workspace, offlineBake.snapshot, bakeSmoke2D, bakeWater2D, bakeSmoke3D, offlineWater3D,
@@ -2743,6 +2794,16 @@ int main()
                 water3DRenderCache = {};
             }
 
+            // Solver settings by name (Settings::water3DParamOverrides) have the last word in the live view too (2026-12-04,
+            // patch review F4: this sync replaced an override of a setting the Inspector owns, such as the viscosity or the
+            // surface tension, on the first frame, while a bake and Water3DRun kept it).
+            if (ui.water3DParamOverrides[0] != '\0') {
+                MACWater3D::Params withOverrides = p3;
+                if (Water3DSetup::applyParamOverrides(withOverrides, ui.water3DParamOverrides, nullptr)) {
+                    p3 = withOverrides;
+                    p3Changed = !water3d_params::sameValues(p3, water3D.params);
+                }
+            }
             if (p3Changed) {
                 water3D.setParams(p3);
                 ++water3DSimVersion;
@@ -2937,12 +2998,11 @@ int main()
                     }
                     if (!more || glfwGetTime() >= sliceEnd) break;
                     syncWater3DSettings();
-                    const float maxSpeed = water3D.stats().maxSpeed;
-                    const MACWater3D::TimeStepLimits limits = water3D.timeStepLimits(ui.dtMax, ui.cfl, maxSpeed);
-                    const float dtCFL = std::min(limits.cellCrossing, limits.gravity);
-                    lastWater3DStepLimit = limits.binding;
-                    float dt = std::min(ui.dtMax, dtCFL);
-                    if (ui.dtMin <= dtCFL) dt = std::max(dt, ui.dtMin);
+                    // the step rule of the bake and of Water3DRun (2026-12-03, bug scan P2-V1: the live loop kept its own copy,
+                    // which ignored Params::stepSpeedWaterFaces and the capillary limit)
+                    MACWater3D::StepLimit binding = MACWater3D::StepLimit::Cap;
+                    const float dt = Water3DSetup::ruleStep(water3D, ui, binding);
+                    lastWater3DStepLimit = binding;
                     accumulator -= dt;
                     stepCoDt = dt;
                     stepCo.begin([&water3D, &ui, &stepCo, &stepWater3D, dt]() {
@@ -2988,16 +3048,15 @@ int main()
                     // Water 3D takes every limit below the cap from the solver's
                     // own time step rule (cell crossing and gravity,
                     // MACWater3D::timeStepLimits), the one the tools use.
-                    if (activeWorkspace == UI::kWorkspaceWater3D) {
-                        const MACWater3D::TimeStepLimits limits = water3D.timeStepLimits(ui.dtMax, ui.cfl, maxSpeed);
-                        dtCFL = std::min(limits.cellCrossing, limits.gravity);
-                        lastWater3DStepLimit = limits.binding;
-                    }
-
                     // CFL is a hard cap
                     float dt = std::min(ui.dtMax, dtCFL);
                     if (ui.dtMin <= dtCFL) {
                         dt = std::max(dt, ui.dtMin);
+                    }
+                    if (activeWorkspace == UI::kWorkspaceWater3D) {   // the shared step rule (2026-12-03, as the sliced loop above)
+                        MACWater3D::StepLimit binding = MACWater3D::StepLimit::Cap;
+                        dt = Water3DSetup::ruleStep(water3D, ui, binding);
+                        lastWater3DStepLimit = binding;
                     }
 
                     const double stepStartTime = glfwGetTime();

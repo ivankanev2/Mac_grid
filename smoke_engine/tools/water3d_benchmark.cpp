@@ -67,12 +67,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -80,6 +82,7 @@
 #include <vector>
 
 #include "Sim/mac_water3d.h"
+#include "Sim/Water3D/water3d_params_list.h"   // --fix-param: any Params field by name (2026-12-03)
 #include "Sim/Water3D/water3d_test_scenes.h"
 
 namespace {
@@ -671,7 +674,46 @@ Session openSession(const RunSpec& r, const Options& opt) {
         else if (kv.first == "extrapolationIters") p.extrapolationIters = (int)x;
         else if (kv.first == "densityDeadBand") p.densityDeadBand = x;
         else if (kv.first == "flipBlend") p.flipBlend = x;
-        else { std::fprintf(stderr, "--fix-param %s: not known here\n", kv.first.c_str()); std::exit(2); }
+        else if (kv.first == "levelSetGhost") p.levelSetGhost = x != 0.0f;     // 2026-12-02, plan step 30 (card only)
+        else if (kv.first == "levelSetMask") p.levelSetMask = x != 0.0f;       // 2026-12-02, plan step 30 (card only)
+        else if (kv.first == "levelSetKernel") p.levelSetKernel = x;           // 2026-12-02, plan step 30
+        else if (kv.first == "levelSetRadius") p.levelSetRadius = x;           // 2026-12-02, plan step 30
+        else if (kv.first == "capillaryPressure") p.capillaryPressure = x != 0.0f;            // 2026-12-02, plan step 31 (card only)
+        else if (kv.first == "capillarySmoothPasses") p.capillarySmoothPasses = (int)x;       // 2026-12-02, plan step 31
+        else if (kv.first == "capillaryKappaFade") p.capillaryKappaFade = x;                  // 2026-12-02, plan step 31
+        else if (kv.first == "capillaryFloorBand") p.capillaryFloorBand = (int)x;             // 2026-12-02, plan step 31
+        else if (kv.first == "capillaryStepFactor") p.capillaryStepFactor = x;                // 2026-12-02, plan step 31
+        else if (kv.first == "surfaceTension") p.surfaceTension = x;
+        else if (kv.first == "reseedInterval") p.reseedInterval = (int)x;                    // 2026-12-02, rig leftovers item 3
+        else if (kv.first == "reseedRelaxIters") p.reseedRelaxIters = (int)x;                // 2026-12-02, rig leftovers item 3
+        else if (kv.first == "viscosity") p.viscosity = x;                                   // 2026-12-02, rig leftovers item 3
+        else if (kv.first == "densityRelaxTime") p.densityRelaxTime = x;                     // 2026-12-02, rig leftovers item 3
+        else if (kv.first == "transferCompensationCutCells") p.transferCompensationCutCells = x;   // 2026-12-02, item 3
+        else if (kv.first == "maskDilations") p.maskDilations = (int)x;                      // 2026-12-02, rig leftovers item 3
+        else if (kv.first == "stepSpeedWaterFaces") p.stepSpeedWaterFaces = x != 0.0f;       // 2026-12-02, rig leftovers item 2
+        else if (kv.first == "solidSliverCellsClosed") p.solidSliverCellsClosed = x != 0.0f; // 2026-12-02, rig leftovers item 1
+        else if (kv.first == "isolatedDropsBallistic") p.isolatedDropsBallistic = x != 0.0f; // 2026-12-02, rig leftovers item 4
+        else if (kv.first == "densitySurfaceDepth") p.densitySurfaceDepth = x;            // 2026-12-02, rig leftovers item 3 (metres)
+        else if (kv.first == "densityNoMeanTerm") p.densityNoMeanTerm = x != 0.0f;        // 2026-12-02, rig leftovers item 3 (test)
+        else if (kv.first == "solidSurfaceFacesClosed") p.solidSurfaceFacesClosed = x != 0.0f; // 2026-12-02
+        else {   // any other Params field by its name, read strictly (the shared list, Sim/Water3D/water3d_params_list.h; 2026-12-03)
+            std::string err;
+            if (!water3d_params::setByName(p, kv.first, kv.second, &err)) {
+                std::fprintf(stderr, "--fix-param %s=%s: %s\n", kv.first.c_str(), kv.second.c_str(), err.c_str());
+                std::exit(2);
+            }
+        }
+        if ((p.levelSetGhost || p.levelSetMask || p.capillaryPressure) && !r.gpu) {
+            // the level set runs on the card only: refused for a CPU run; the CPU probe that prints the units record (never
+            // stepped) just leaves it off
+            if (opt.backend == "cpu") {
+                std::fprintf(stderr, "--fix-param levelSetGhost / levelSetMask / capillaryPressure: the level set runs on the card only (--backend gpu)\n");
+                std::exit(2);
+            }
+            p.levelSetGhost = false;
+            p.levelSetMask = false;
+            p.capillaryPressure = false;
+        }
     }
     sim.solidTest.noLiquidExtend = g_noLiquidExtend;
     if (r.twoPhase) {
@@ -1072,6 +1114,11 @@ SloshResult runSlosh(const RunSpec& r, const Options& opt) {
     out.gravity = gravity;
     out.liquidDensity = (double)sim.params.liquidDensity;
     double omega2 = gravity * out.k * std::tanh(out.k * out.depth);
+    if (sim.params.capillaryPressure && !r.twoPhase) {
+        // Params::capillaryPressure (2026-12-02, plan step 31): capillary-gravity waves, (g k + sigma k^3 / rho) tanh(k h)
+        const double sigma = sim.params.surfaceTension > 0.0f ? (double)sim.params.surfaceTension : 0.072;
+        omega2 = (gravity * out.k + sigma * out.k * out.k * out.k / (double)sim.params.liquidDensity) * std::tanh(out.k * out.depth);
+    }
     if (r.twoPhase && out.airDepth > 0.0) {
         const double rho1 = (double)sim.params.liquidDensity, rho2 = (double)sim.params.airDensity;
         omega2 = gravity * out.k * (rho1 - rho2) /
@@ -1845,6 +1892,12 @@ void scoreBubble(const RunSpec& r, const BubbleResult& b, double gravity) {
 
 // --- run lists -------------------------------------------------------------
 
+// plan step 50 (2026-12-01, off by default): --slosh-tilt A[,B...] runs the slosh at these tilts only (no viscous run),
+// --slosh-n N one grid of N cells along x and y, --slosh-nz N its width in cells (default n / 8 + 4), --column-a N the dam
+// break at a = N cells only (default 8, 16, 32).
+std::vector<float> g_sloshTilts;
+int g_sloshN = 0, g_sloshNz = 0, g_columnA = 0;
+
 RunSpec columnSpec(int aCells, float ratio, bool twoPhase, bool gpu, bool wide) {
     RunSpec r;
     r.scene = "column";
@@ -1864,6 +1917,7 @@ RunSpec sloshSpec(int n, float tilt, bool viscous, bool twoPhase, bool gpu, bool
     r.nx = n;
     r.ny = n;
     r.nz = cube ? n : n / 8 + 4;           // 1/8 of the box wide (thin) or the cube
+    if (!cube && g_sloshNz > 0) r.nz = g_sloshNz;   // --slosh-nz (plan step 50)
     r.tag = cube ? "3D" : "thin";
     r.tilt = tilt;
     r.viscosity = viscous ? 1.0e-3 : -1.0;
@@ -1902,7 +1956,8 @@ std::vector<RunSpec> buildRuns(const Options& opt) {
             }
         } else {
             for (float ratio : {2.0f, 1.0f}) {
-                for (int a : {8, 16, 32}) {
+                const std::vector<int> aList = g_columnA > 0 ? std::vector<int>{g_columnA} : std::vector<int>{8, 16, 32};   // --column-a (step 50)
+                for (int a : aList) {
                     for (bool tp : phases) {
                         if (wantGpu) runs.push_back(columnSpec(a, ratio, tp, true, false));
                         if (wantCpu && (cpuOnly ? true : (a == 8 && ratio > 1.5f))) runs.push_back(columnSpec(a, ratio, tp, false, false));
@@ -1917,6 +1972,10 @@ std::vector<RunSpec> buildRuns(const Options& opt) {
         // (0.05) with the default viscosity, then the viscous run at 0.05,
         // which needs the numerical rate of the inviscid 0.05 run before it.
         auto addKind = [&](int n, bool tp, bool gpu, bool cube, bool smallWave) {
+            if (!g_sloshTilts.empty()) {   // --slosh-tilt (plan step 50): these tilts only, no viscous run
+                for (float tl : g_sloshTilts) runs.push_back(sloshSpec(n, tl, false, tp, gpu, cube));
+                return;
+            }
             if (smallWave) runs.push_back(sloshSpec(n, 0.02f, false, tp, gpu, cube));
             runs.push_back(sloshSpec(n, 0.05f, false, tp, gpu, cube));
             runs.push_back(sloshSpec(n, 0.05f, true, tp, gpu, cube));
@@ -1924,7 +1983,8 @@ std::vector<RunSpec> buildRuns(const Options& opt) {
         if (opt.quick) {
             for (bool tp : phases) addKind(64, tp, !cpuOnly, false, true);
         } else {
-            for (int n : {32, 64, 128}) {
+            const std::vector<int> nList = g_sloshN > 0 ? std::vector<int>{g_sloshN} : std::vector<int>{32, 64, 128};   // --slosh-n (step 50)
+            for (int n : nList) {
                 for (bool tp : phases) {
                     if (wantGpu) addKind(n, tp, true, false, true);
                     if (wantCpu && (cpuOnly || n == 32)) addKind(n, tp, false, false, true);
@@ -2201,12 +2261,58 @@ void selfTestBubble(SelfTest& t, const Options& opt) {
     t.check("steady speed U/sqrt(g d_e)", b.froude, froude, 0.005 * froude);
 }
 
+// The CPU pressure solver and a warm start that no longer fits (2026-12-04, bug scan P2-N1).  A pool with an open top:
+// first a right-hand side with a known answer is solved (the warm start then holds that pressure); then the right-hand
+// side is zero, whose answer is zero pressure.  Before the fix both solvers returned the stale warm start unchecked
+// (largest value about 1 instead of 0): in a run that is last step's density correction, or last step's pressure, applied
+// again.  A warm start that IS the answer must be kept (third check).
+void selfTestPressureWarmStart(SelfTest& t) {
+    const int nx = 12, ny = 10, nz = 6;
+    const float dx = 0.01f, dt = 0.01f, tol = 1.0e-4f;
+    const std::size_t n = (std::size_t)nx * ny * nz;
+    std::vector<uint8_t> solid(n, 0), fluid(n, 0);
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const std::size_t c = (std::size_t)i + (std::size_t)nx * ((std::size_t)j + (std::size_t)ny * k);
+                const bool wall = i == 0 || k == 0 || j == 0 || i == nx - 1 || k == nz - 1;
+                solid[c] = wall ? 1 : 0;
+                fluid[c] = (!wall && j < ny - 3) ? 1 : 0;   // water under three rows of air
+            }
+    for (int mg = 0; mg < 2; ++mg) {
+        PressureSolver3D solver;
+        solver.configure(nx, ny, nz, dx, true, solid, fluid, false);
+        std::vector<float> rhs(n, 0.0f), p(n, 0.0f);
+        for (std::size_t c = 0; c < n; ++c) if (fluid[c]) rhs[c] = 50.0f * std::sin(0.7f * (float)(c % 97));
+        auto solve = [&]() { if (mg) solver.solveMG(p, rhs, 200, tol, dt); else (void)solver.solvePCG(p, rhs, 2000, tol, dt); };
+        solve();
+        float first = 0.0f;
+        for (float v : p) first = std::max(first, std::fabs(v));
+        const std::vector<float> answer = p;
+        std::fill(rhs.begin(), rhs.end(), 0.0f);
+        solve();   // the warm start is the pressure of the first solve; the answer is zero
+        float stale = 0.0f;
+        for (float v : p) stale = std::max(stale, std::fabs(v));
+        const char* name = mg ? "multigrid CG" : "plain CG";
+        t.check(std::string("pressure solver (") + name + "): the first solve gives a pressure, largest value over 0.001 (1 = yes)", first > 1.0e-3f ? 1.0 : 0.0, 1.0, 0.0);
+        t.check(std::string("pressure solver (") + name + "): zero right-hand side after it, largest pressure over the first solve's", (double)(stale / std::max(1.0e-30f, first)), 0.0, 1.0e-6);
+        // a warm start that solves the system is kept: the first right-hand side again, started from its own answer
+        for (std::size_t c = 0; c < n; ++c) if (fluid[c]) rhs[c] = 50.0f * std::sin(0.7f * (float)(c % 97));
+        p = answer;
+        solve();
+        float moved = 0.0f;
+        for (std::size_t c = 0; c < n; ++c) moved = std::max(moved, std::fabs(p[c] - answer[c]));
+        t.check(std::string("pressure solver (") + name + "): started from its own answer, change over the answer's size", (double)(moved / std::max(1.0e-30f, first)), 0.0, 1.0e-3);
+    }
+}
+
 int runSelfTest(const Options& opt) {
     std::cout << "Water3DBenchmark self-test: probes and analyses on inputs with known answers (no solver step).\n";
     SelfTest t;
     selfTestColumn(t, opt);
     selfTestSlosh(t, opt);
     selfTestBubble(t, opt);
+    selfTestPressureWarmStart(t);
     std::cout << "self_test checks=" << t.checks << " failed=" << t.failed << "\n";
     return t.failed == 0 ? 0 : 1;
 }
@@ -3990,6 +4096,7 @@ int runEmitterTest(const Options& opt) {
 #include "water3d_solid_tests.h"
 #include "water3d_thin_tests.h"
 #include "water3d_solid_audit.h"
+#include "water3d_levelset_tests.h"   // plan step 30 (2026-12-02): --ls-test
 
 // --- output ----------------------------------------------------------------
 
@@ -4106,6 +4213,12 @@ void printUsage(const char* argv0) {
         << "       [--emitter-test [--emitter-break NAME]]\n"
         << "       [--solid-test [--solid-break NAME]]\n"
         << "       [--thin-test [--thin-break NAME]] [--thin-explore --thin-case default|2mm|1mm --thin-depth CELLS ...]\n"
+        << "       [--ls-test [--ls-case sphere|sine|flat|all] [--ls-seed exact|lattice|jitter|all] [--ls-sizes 5,10,20]\n"
+        << "                  [--ls-kernel R] [--ls-radius r] [--ls-dump DIR]]  (plan step 30: the level set's position, normals and\n"
+        << "                  curvature on a drop, a sine wave and a flat pool; tools/water3d_levelset_tests.h; card only)\n"
+        << "       [--cap-test [--cap-sizes 5,10] [--cap-eps E] [--cap-periods N] [--cap-time S] [--cap-dt-max S] [--cap-frame-ms MS]\n"
+        << "                  [--cap-dump DIR]] (plan step 31: a drop under surface tension, no gravity, with --fix-param\n"
+        << "                  capillaryPressure=1; shape, volume, speeds, the mode-2 period against Rayleigh; card only)\n"
         << "       [--pocket-volume 0|1] [--pocket-tau S] [--pocket-min-cells N] [--solver-fixes 0|1] [--fix-param NAME=VALUE]\n"
         << "  Scorecard of the 3D water solver: dam break (Martin & Moyce 1952), sloshing period and decay\n"
         << "  (linear theory), bubble rise speed (Davies & Taylor 1950).  One table at the end plus BENCH lines.\n"
@@ -4126,6 +4239,8 @@ void printUsage(const char* argv0) {
         << "              correction on the positions, affine reseeding) in every single-phase solver; default off (2026-11-30).\n"
         << "              --fix-param NAME=VALUE changes one of them (or densityProjection, useAPIC) after that.\n"
         << "  --only      run only the runs whose label contains TEXT; --list prints the labels.\n"
+        << "  --slosh-tilt A[,B]  --slosh-n N  --slosh-nz N  --column-a N  (plan step 50, 2026-12-01): the slosh runs at these\n"
+        << "              tilts only (no viscous run), on one grid of N x N cells and N z cells wide; the dam break at a = N cells only.\n"
         << "  --dump      directory (must exist) that receives the time series of every run as CSV.\n"
         << "  --verbose   per-point comparison with the Martin & Moyce tables.\n"
         << "  --self-test run every probe and analysis on an input with a known answer (no solver step) and exit.\n"
@@ -4192,6 +4307,14 @@ int main(int argc, char** argv) {
         std::string text;
         if (stringArg(argc, argv, "--box-size", text)) opt.boxSize = std::strtof(text.c_str(), nullptr);
         if (stringArg(argc, argv, "--bubble-stretch", text)) g_bubbleStretch = std::strtof(text.c_str(), nullptr);
+        if (stringArg(argc, argv, "--slosh-tilt", text)) {   // plan step 50 (2026-12-01)
+            std::stringstream ss(text);
+            std::string item;
+            while (std::getline(ss, item, ',')) if (!item.empty()) g_sloshTilts.push_back(std::strtof(item.c_str(), nullptr));
+        }
+        if (stringArg(argc, argv, "--slosh-n", text)) g_sloshN = std::max(0, std::atoi(text.c_str()));
+        if (stringArg(argc, argv, "--slosh-nz", text)) g_sloshNz = std::max(0, std::atoi(text.c_str()));
+        if (stringArg(argc, argv, "--column-a", text)) g_columnA = std::max(0, std::atoi(text.c_str()));
         if (stringArg(argc, argv, "--ppc", text)) opt.particlesPerCell = std::atoi(text.c_str());
         if (stringArg(argc, argv, "--dt-cap", text)) opt.dtCap = std::strtof(text.c_str(), nullptr);
         if (stringArg(argc, argv, "--cfl", text)) opt.cfl = std::strtof(text.c_str(), nullptr);
@@ -4238,6 +4361,8 @@ int main(int argc, char** argv) {
     }
     if (hasFlag(argc, argv, "--thin-explore")) return runThinExploreFromArgs(argc, argv, opt);
     if (hasFlag(argc, argv, "--solid-audit")) return runSolidAuditFromArgs(argc, argv, opt);
+    if (hasFlag(argc, argv, "--ls-test")) return lstest::runLevelSetTest(argc, argv);   // plan step 30 (2026-12-02)
+    if (hasFlag(argc, argv, "--cap-test")) return lstest::runCapillaryTest(argc, argv, opt);   // plan step 31 (2026-12-02)
     if (hasFlag(argc, argv, "--thin-test")) {
         stringArg(argc, argv, "--thin-break", g_thinBreak);
         std::cout << std::setprecision(6);

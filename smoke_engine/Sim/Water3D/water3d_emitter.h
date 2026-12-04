@@ -548,6 +548,24 @@ inline void MACWater3D::rebuildEmitterGeometry() {
         e.quadratureScale = scale;
         e.valid = true;
     }
+    // Faces more than one emitter leaves through (overlapping openings): the later emitter's velocity is the one the face
+    // gets, the sources of both count.  Counted for the report only (EmitterReport::sharedFaces; 2026-12-04, bug scan P2-E1).
+    {
+        std::vector<long long> keys;
+        for (const EmitterRuntime& e : emitters) {
+            if (!e.valid) continue;
+            for (const EmitterFace& f : e.faces) keys.push_back(((long long)f.axis << 40) | (long long)f.faceIndex);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (EmitterRuntime& e : emitters) {
+            e.sharedFaces = 0;
+            if (!e.valid) continue;
+            for (const EmitterFace& f : e.faces) {
+                const auto range = std::equal_range(keys.begin(), keys.end(), ((long long)f.axis << 40) | (long long)f.faceIndex);
+                if (range.second - range.first > 1) ++e.sharedFaces;
+            }
+        }
+    }
     // The bodies go into the solid mask when they changed; the liquid in the
     // cells a body takes moves out, the cells it leaves under the liquid are
     // refilled (relocateForSolidChange).
@@ -671,8 +689,10 @@ inline void MACWater3D::rebuildInflowSides() {
     const bool inflowOn = params.inflowParticlesToFace && !params.twoPhase;   // two-phase is parked: unchanged
     const bool on = inflowOn || toWalls;
     if (on) {
-        key.reserve(emitterBC.faceIndex.size() * 2u + 3u);
-        key.push_back(nx + 7919 * (ny + 7919 * nz));
+        key.reserve(emitterBC.faceIndex.size() * 2u + 5u);
+        // the grid's size, one entry each (2026-12-03, bug scan P2-U1: nx + 7919 (ny + 7919 nz) overflowed int on every
+        // rig and channel grid, undefined behaviour that stopped each sanitizer run at step 1; the key is only compared)
+        key.push_back(nx); key.push_back(ny); key.push_back(nz);
         if (toWalls) {
             key.push_back(-1 - (params.openTop ? 1 : 0) - (params.outletPlusX ? 2 : 0) - (inflowOn ? 4 : 0));
             key.push_back(effectiveBorderThickness());
@@ -944,6 +964,11 @@ inline void MACWater3D::addParticlesRawCpu(const std::vector<Particle>& added, b
         if (desiredMass >= 0.0f) desiredMass += (float)added.size();
         if (params.twoPhase) removeAirInLiquidCells();
     }
+    // The count "now" (liquidParticleCountNow: the records' water inside) includes what was just added, as the card's
+    // does.  Before 2026-12-04 the CPU's count stayed at the last step's until the next step ended, so a CPU run's record
+    // showed the last step's inflow as lost (the rig's start, 0.3 s at 2 mm: 80 particles of 4248 "lost", none missing).
+    lastStats.particleCount = (int)particles.size();
+    if (liquidPhase && lastStats.twoPhaseActive) lastStats.liquidParticleCount += (int)added.size();
     derivedFieldsDirty = true;
     clearCudaHostStateDirtyAll();
 }

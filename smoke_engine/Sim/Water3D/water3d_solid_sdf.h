@@ -323,6 +323,8 @@ void MACWater3D::rebuildSdfSolids() {
         // own SDFs are exact or lower bounds inside, so "far inside" is safe
         // to declare closed only via the sub-samples: use the node values.
         const int fs = water3d_solid::kFaceSub;
+        const bool surfaceClosed = params.solidSurfaceFacesClosed;   // 2026-12-01 (off: as before)
+        const double surfaceTol = 1.0e-5 * h;
         auto faceFraction = [&](int axis, int i, int j, int k) -> float {
             // corners of the face in grid metres: the face at i (axis 0) spans j..j+1, k..k+1
             int c[4][3];
@@ -347,7 +349,12 @@ void MACWater3D::rebuildSdfSolids() {
                     double p[3] = {ax[0], ax[1], ax[2]};
                     p[da] += (double)a / fs;
                     p[db] += (double)b / fs;
-                    g[(std::size_t)a + (std::size_t)(fs + 1) * b] = phiGrid(p[0] * h, p[1] * h, p[2] * h);
+                    double gv = phiGrid(p[0] * h, p[1] * h, p[2] * h);
+                    // Params::solidSurfaceFacesClosed (2026-12-01): a sample on the solid's surface (within surfaceTol, the
+                    // rounding of the solid's float placement) counts as inside, so a face lying in a solid's surface
+                    // plane is closed instead of taking an open fraction from the signs of rounding errors
+                    if (surfaceClosed && std::fabs(gv) <= surfaceTol) gv = -surfaceTol;
+                    g[(std::size_t)a + (std::size_t)(fs + 1) * b] = gv;
                 }
             double open = 0.0;
             for (int b = 0; b < fs; ++b)
@@ -403,6 +410,21 @@ void MACWater3D::rebuildSdfSolids() {
             for (float& f : wFaceOpen) if (f > water3d_internal::kFaceClosedThreshold) f = 1.0f;
         }
         if (solidTest.wholeCells) std::fill(cellOpenFrac.begin(), cellOpenFrac.end(), 1.0f);
+        // Params::solidSliverCellsClosed (2026-12-02): a cut cell under one particle's share of open volume is closed, all six faces
+        // (the next loop then covers it); also the cells of exactly zero volume that rounding left with an open face
+        if (params.solidSliverCellsClosed) {
+            const float below = 1.0f / (float)std::max(1, params.particlesPerCell);
+            for (int k = 0; k < nz; ++k)
+                for (int j = 0; j < ny; ++j)
+                    for (int i = 0; i < nx; ++i) {
+                        float& f = cellOpenFrac[(std::size_t)idxCell(i, j, k)];
+                        if (!(f < below)) continue;
+                        f = 0.0f;
+                        uFaceOpen[(std::size_t)idxU(i, j, k)] = 0.0f; uFaceOpen[(std::size_t)idxU(i + 1, j, k)] = 0.0f;
+                        vFaceOpen[(std::size_t)idxV(i, j, k)] = 0.0f; vFaceOpen[(std::size_t)idxV(i, j + 1, k)] = 0.0f;
+                        wFaceOpen[(std::size_t)idxW(i, j, k)] = 0.0f; wFaceOpen[(std::size_t)idxW(i, j, k + 1)] = 0.0f;
+                    }
+        }
         // fully covered cells: every face closed
         for (int k = 0; k < nz; ++k)
             for (int j = 0; j < ny; ++j)
@@ -656,6 +678,9 @@ void MACWater3D::constrainSolidFaces(std::vector<float>& fu, std::vector<float>&
                 for (int i = 0; i < sx; ++i) {
                     const int id = i + sx * (j + sy * k);
                     if (water3d_internal::faceOpenCoeff(open[(std::size_t)id]) > 0.0f) continue;
+                    // Params::solidBoxFacesHeld: a closed face on a box wall's plane is that wall's face, held at zero and
+                    // not constrained (as the card's kernel, which skips held faces; patch review F4, 2026-12-04)
+                    if (boxPlaneFaceHeld(axis, i, j, k)) { f[(std::size_t)id] = 0.0f; continue; }
                     const float x = (i + (axis == 0 ? 0.0f : 0.5f)) * dx;
                     const float y = (j + (axis == 1 ? 0.0f : 0.5f)) * dx;
                     const float z = (k + (axis == 2 ? 0.0f : 0.5f)) * dx;

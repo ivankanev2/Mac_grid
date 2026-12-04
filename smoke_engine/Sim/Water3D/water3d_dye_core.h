@@ -157,7 +157,16 @@ W3D_HD inline void velocityAtDF(const Grid& g, const float* u, const float* v, c
 // it.  The price: the cut cells are read as a layer the water seeps through at velocity x open fraction, so the dye
 // within a cell of a plate moves slower than the solver's velocity there, and tracers may sit up to about a cell
 // inside the plate's surface (not drawn, not exported).  A NUMERICAL DEVICE of the dye's interpolation.
-struct WallBox { int lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}; int mirror[3][2] = {{0, 0}, {0, 0}, {0, 0}}; int inletLow = 0; };
+//
+// 2026-12-03 (bug scan P2-T1; review D-1, D-2), two rules at the open ends:
+//  - the inlet's wall (inletLow with mirror[0][0] = 1): only the faces behind a plane face that carries inflow take that
+//    face's value; behind the CLOSED part of the wall the faces mirror like any closed wall.  Before (mirror[0][0] = 0
+//    with inletLow) the whole wall copied its plane face, so the closed part let 1/8 of the first water face's speed
+//    through and tracers collected in a sheet on it (values over 3 in the first dye cell).
+//  - the open outlet (outletHigh): the mirrors of the floor, the side walls and a lid go on through the outlet's
+//    column to the grid's end.  Before they stopped at the last water column, the last half cell before the open
+//    plane was read half from unmirrored wall faces, and a tracer could dip under the floor there (moveTracer).
+struct WallBox { int lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}; int mirror[3][2] = {{0, 0}, {0, 0}, {0, 0}}; int inletLow = 0; int outletHigh = 0; };
 W3D_HD inline float mirroredFace(const WallBox& b, const float* q, const float* open, int axis, int sx, int sy, int i, int j, int k) {
     int p[3] = {i, j, k};
     float sign = 1.0f;
@@ -165,8 +174,12 @@ W3D_HD inline float mirroredFace(const WallBox& b, const float* q, const float* 
     for (int a = 0; a < 3; ++a) {
         if (a == axis) {   // the face index along its own axis: the wall planes are faces lo and hi
             if (p[a] < b.lo[a]) {
-                if (b.mirror[a][0]) { p[a] = 2 * b.lo[a] - p[a]; sign = -sign; changed = true; }
-                else if (a == 0 && b.inletLow) { p[a] = b.lo[a]; changed = true; }
+                // behind the inlet's plane: the inflow face's value where that face carries inflow (everywhere, with
+                // the rule before 2026-12-03: mirror[0][0] = 0), else the closed wall's mirror
+                const bool inflow = (a == 0 && b.inletLow != 0) &&
+                    (!b.mirror[a][0] || q[(long long)b.lo[a] + (long long)sx * ((long long)j + (long long)sy * k)] != 0.0f);
+                if (inflow) { p[a] = b.lo[a]; changed = true; }
+                else if (b.mirror[a][0]) { p[a] = 2 * b.lo[a] - p[a]; sign = -sign; changed = true; }
             } else if (p[a] > b.hi[a]) {
                 if (b.mirror[a][1]) { p[a] = 2 * b.hi[a] - p[a]; sign = -sign; changed = true; }
             }
@@ -180,7 +193,8 @@ W3D_HD inline float mirroredFace(const WallBox& b, const float* q, const float* 
     if (!changed) return own;
     // the image must lie in the water's box (a wall is two cells thick: one mirror layer is all the tracers read)
     for (int a = 0; a < 3; ++a) {
-        const int top = (a == axis) ? b.hi[a] : b.hi[a] - 1;
+        int top = (a == axis) ? b.hi[a] : b.hi[a] - 1;
+        if (a == 0 && b.outletHigh != 0) top = sx - 1;   // the open outlet's column: the other walls' mirrors go on through it
         if (p[a] < b.lo[a] || p[a] > top) return own;
     }
     const long long img = (long long)p[0] + (long long)sx * ((long long)p[1] + (long long)sy * p[2]);
@@ -357,7 +371,8 @@ W3D_HD inline float solidPhiNode(const Grid& g, const float* phiN, float x, floa
 }
 
 // Where the tracers may be: the water's box (the faces of the box walls), grid metres.
-struct TracerBox { float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}; };
+// legacy = 1: the outlet test before 2026-12-03 (moveTracer), kept for one release (MACWater3D::dyeWallsBefore).
+struct TracerBox { float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0}; int legacy = 0; };
 
 W3D_HD inline long long dyeCellOf(const Grid& g, float x, float y, float z) {
     const int i = clampI((int)(x / g.h), 0, g.fx - 1), j = clampI((int)(y / g.h), 0, g.fy - 1), k = clampI((int)(z / g.h), 0, g.fz - 1);
@@ -430,7 +445,16 @@ W3D_HD inline int moveTracer(const Grid& g, const float* u0, const float* v0, co
     tracerVelocity(g, u0, v0, w0, phiN, near, band, df, x0, y0, z0, a, b, c);
     tracerVelocity(g, um, vm, wm, phiN, near, band, df, x0 + 0.5f * dt * a, y0 + 0.5f * dt * b, z0 + 0.5f * dt * c, a, b, c);
     float x = x0 + dt * a, y = y0 + dt * b, z = z0 + dt * c;
-    if (flags[dyeCellOf(g, x, y, z)] == kOutlet) return 1;
+    if (box.legacy != 0) {
+        if (flags[dyeCellOf(g, x, y, z)] == kOutlet) return 1;
+    } else {
+        // Past the outlet's plane the tracer has left, wherever its y and z ended, as the water's particles do
+        // (2026-12-03, bug scan P2-T1 / review D-1).  Before, an end point past the plane but under the floor (or in a
+        // side wall) lay in a wall cell: the tracer was put back at the floor's edge 0.001 dye cell inside the plane,
+        // from where the same step repeats, so it never left (dye values of 18-42 on the catch chamber's floor).
+        const float e0 = 1.0e-3f * g.h;
+        if (flags[dyeCellOf(g, x, clampF(y, box.lo[1] + e0, box.hi[1] - e0), clampF(z, box.lo[2] + e0, box.hi[2] - e0))] == kOutlet) return 1;
+    }
     // where the push-out puts a tracer: just outside the surface (solidDepth 0), or, with the volume flux, no
     // deeper than solidDepth inside it (the flux field is zero deeper in: a guard against creeping through a plate)
     const float gap = solidDepth > 0.0f ? -solidDepth : 0.01f * g.dx;

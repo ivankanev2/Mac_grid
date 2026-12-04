@@ -88,6 +88,8 @@ public:
     virtual void syncHostAll(MACWater3D& sim) = 0;
     virtual void syncHostVolume(MACWater3D& sim) = 0;
     virtual void syncHostParticles(MACWater3D& sim) = 0;
+    // MACWater3D::lookOnlyState (2026-12-02): false = not done here (the CPU: the host state is the state)
+    virtual bool lookOnlyState(MACWater3D&, std::vector<float>&) { return false; }
     virtual void syncHostDebugField(MACWater3D& sim,
                                     MACWater3D::DebugField field) = 0;
     virtual bool blitVolumeToGL(MACWater3D&, unsigned int, unsigned int, int*) { return false; }
@@ -102,6 +104,8 @@ public:
     virtual bool dyeTracersDownload(MACWater3D&) { return false; }
     virtual bool dyeBlitToGL(MACWater3D&, unsigned int, std::vector<unsigned char>*, int, int*) { return false; }   // the display volume into an OpenGL 3D texture
     virtual void setWaitHook(void (*)(void*), void*) {}   // MACWater3D::setWaitHook
+    // Plan step 30 (2026-12-02): the single-phase level set of the current particles (MACWater3D::levelSetSnapshot); card only
+    virtual bool levelSetSnapshot(MACWater3D&, std::vector<float>*, std::vector<float>*, std::vector<float>*, float*, double*, std::vector<float>*) { return false; }
 };
 
 static inline void clearTransientStats(MACWater3D& sim, float stepMs = 0.0f) {
@@ -191,10 +195,10 @@ public:
     }
 };
 
-// CUDA backend facade.  Every entry point falls back to the CPU implementation
-// when the device backend is missing or has reported a failure, so a grid that
-// does not fit in device memory degrades to the CPU solver instead of
-// terminating the application.
+// CUDA backend facade.  With the backend preference Auto the entry points use the CPU implementation while the card is
+// missing or has failed.  A step is different since 2026-12-03 (MACWater3D::step, fault()): a card that fails during a
+// step, or holds no buffers for the grid because it did not fit, raises a fault and the simulation stops; it does not
+// go on with the CPU solver from stale data.
 class Water3DBackendCuda final : public MACWater3DBackend {
 public:
     Water3DBackendCuda() {
@@ -249,7 +253,7 @@ public:
         }
         water3dCudaStep(backend_, sim);
         if (!water3dCudaIsHealthy(backend_)) {
-            std::fprintf(stderr, "[water3d] CUDA backend failed during a step; continuing on the CPU.\n");
+            std::fprintf(stderr, "[water3d] CUDA backend failed during a step.\n");   // what happens next: MACWater3D::step (a fault)
             sim.clearCudaHostStateDirtyAll();
             sim.updateStats(0.0f);
             return;
@@ -387,6 +391,11 @@ public:
         sim.cudaHostParticlesDirty = false;
     }
 
+    bool lookOnlyState(MACWater3D& sim, std::vector<float>& posVel) override {
+        if (!available()) return false;
+        return water3dCudaLookOnlyState(backend_, sim, posVel);
+    }
+
     void syncHostDebugField(MACWater3D& sim, MACWater3D::DebugField field) override {
         if (!available()) {
             sim.clearCudaHostStateDirtyAll();
@@ -439,6 +448,10 @@ public:
         return available() && water3dCudaDyeBlitToGL(backend_, sim, texture, occupancy, occBlock, dims);
     }
     void setWaitHook(void (*hook)(void*), void* user) override { if (available()) water3dCudaSetWaitHook(backend_, hook, user); }
+    bool levelSetSnapshot(MACWater3D& sim, std::vector<float>* phi, std::vector<float>* kappa, std::vector<float>* grad,
+                          float* buildMs, double* volumeM3, std::vector<float>* rawPhi) override {
+        return available() && water3dCudaLevelSetSnapshot(backend_, sim, phi, kappa, grad, buildMs, volumeM3, rawPhi);
+    }
 
 private:
     MACWater3DCudaBackend* backend_ = nullptr;
@@ -485,6 +498,27 @@ bool MACWater3D::isCudaEnabled() const {
     return isCudaAvailable() && activeBackend() == cudaBackendImpl.get();
 }
 
+// ---- Faults (2026-12-03): what stops a simulation, said once and kept (mac_water3d.h, fault()) ----
+const char* MACWater3D::faultName(Fault f) {
+    switch (f) {
+        case Fault::None: return "none";
+        case Fault::NonFinite: return "non-finite values";
+        case Fault::DeviceFailed: return "graphics card failed";
+        case Fault::OutOfMemory: return "graphics card out of memory";
+        case Fault::BackendUnavailable: return "graphics card not available";
+        case Fault::Diverged: return "diverged";
+    }
+    return "unknown";
+}
+
+void MACWater3D::raiseFault(Fault f, const std::string& message) {
+    if (f == Fault::None || faultCode != Fault::None) return;   // the first fault is the one reported
+    faultCode = f;
+    faultText = message;
+    std::fprintf(stderr, "[water3d] FAULT (%s) at step %d, t = %.6f s: %s\n", faultName(f), stepCounter, emitterClock, message.c_str());
+    std::fflush(stderr);
+}
+
 void MACWater3D::markCudaHostStateDirtyAll() {
     cudaHostVelocityDirty = true;
     cudaHostPressureDirty = true;
@@ -502,6 +536,10 @@ void MACWater3D::clearCudaHostStateDirtyAll() {
 }
 
 void MACWater3D::reset() {
+    clearFault();   // a new scene starts clean (fault(), 2026-12-03)
+    cudaSteppedOnce = false;
+    reflectionTotals = ReflectionLimitTotals();
+    solveTotals = PressureSolveTotals();
     incDt = 0.0f;   // Params::viscosityPressurePredictor: no pressure push of a last step
     const int cellCount = std::max(1, nx * ny * nz);
     const int uCount = std::max(1, (nx + 1) * ny * nz);
@@ -664,6 +702,7 @@ void MACWater3D::reset() {
     emitterGeometryDirty = true;
     particlesLeftDomain = 0;
     particlesSpilledRim = 0;
+    particlesLeftTop = 0;
     reseededLastStep = 0;
     thinnedLastStep = 0;
     resetInkCounters();
@@ -729,6 +768,8 @@ float MACWater3D::boxLengthScale() const {
 MACWater3D::TimeStepLimits MACWater3D::timeStepLimits(float dtCap, float cfl, float maxSpeed, float dtFloor) const {
     TimeStepLimits out;
     const float inf = std::numeric_limits<float>::infinity();
+    out.capillary = capillaryTimeStep();   // Params::capillaryPressure (plan step 31): part of the cap; infinite when off
+    if (out.capillary < dtCap) dtCap = out.capillary;
     out.cap = dtCap;
     out.cellCrossing = (cfl > 0.0f) ? cfl * dx / std::max(maxSpeed, 1.0e-6f) : inf;
     // Nozzle streams (EmitterStatus): every stream on within the next cap
@@ -748,6 +789,14 @@ MACWater3D::TimeStepLimits MACWater3D::timeStepLimits(float dtCap, float cfl, fl
         out.binding = StepLimit::Floor;
     }
     return out;
+}
+
+float MACWater3D::capillaryTimeStep() const {
+    if (!params.capillaryPressure || params.twoPhase) return std::numeric_limits<float>::infinity();
+    const float sigma = params.surfaceTension > 0.0f ? params.surfaceTension : 0.072f;
+    const float rho = params.liquidDensity > 0.0f ? params.liquidDensity : 1000.0f;
+    const float factor = params.capillaryStepFactor > 0.0f ? params.capillaryStepFactor : 1.0f;
+    return factor * std::sqrt(rho * dx * dx * dx / (4.0f * 3.14159265f * sigma));
 }
 
 float MACWater3D::gravityTimeStep(float cellSize, float gravity, float gravityStepLimit) {
@@ -820,6 +869,89 @@ void MACWater3D::extrapolateReflectedChange() {
     } else {
         constrainSolidFaces(uDelta, vDelta, wDelta);
     }
+}
+
+// Params::pressureReflectionSmoothLimit (2026-12-03): uDelta = r (u - u_before) keeps only the share of the push that
+// is smooth in time; an impulse (an impact) is not handed on.  The rule is written out at the parameter; the CUDA step
+// does the same in reflectPushSpeedKernel, reflectShareKernel and reflectDeltaSharedKernel.
+void MACWater3D::limitReflectedChange() {
+    lastStats.reflectionLimitedCells = 0;
+    lastStats.reflectionStoppedCells = 0;
+    const float limitB = reflectionSmoothLimitInUse();
+    if (limitB <= 0.0f) return;
+    const std::size_t n = (std::size_t)nx * ny * nz;
+    if (liquid.size() != n || solid.size() != n) return;
+    reflectShare.assign(n, 0.0f);     // pass 1: the push, squared; pass 2: the share
+    reflectSpeedSq.assign(n, 0.0f);
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const std::size_t c = (std::size_t)idxCell(i, j, k);
+                if (!liquid[c] || solid[c]) continue;
+                const std::size_t fu0 = (std::size_t)idxU(i, j, k), fu1 = (std::size_t)idxU(i + 1, j, k);
+                const std::size_t fv0 = (std::size_t)idxV(i, j, k), fv1 = (std::size_t)idxV(i, j + 1, k);
+                const std::size_t fw0 = (std::size_t)idxW(i, j, k), fw1 = (std::size_t)idxW(i, j, k + 1);
+                float a[6] = {u[fu0], u[fu1], v[fv0], v[fv1], w[fw0], w[fw1]};
+                float r[6] = {uRef[fu0], uRef[fu1], vRef[fv0], vRef[fv1], wRef[fw0], wRef[fw1]};
+                // A face an SDF solid closes carries no flow and is no part of the push.  On the card the viscosity pass has
+                // set such faces to 0 before the reference is taken; here the reference still holds what the particles
+                // wrote there, which read as a push of that size and switched the reflection off along every plate where
+                // the water moves (2026-12-04, review G, difference 4: the CPU twin now counts what the card counts).
+                const bool shut[6] = {sdfClosedFace(uFaceOpen, (int)fu0), sdfClosedFace(uFaceOpen, (int)fu1), sdfClosedFace(vFaceOpen, (int)fv0),
+                                      sdfClosedFace(vFaceOpen, (int)fv1), sdfClosedFace(wFaceOpen, (int)fw0), sdfClosedFace(wFaceOpen, (int)fw1)};
+                for (int t = 0; t < 6; ++t) if (shut[t]) { a[t] = 0.0f; r[t] = 0.0f; }
+                float push = 0.0f, after = 0.0f, before = 0.0f;
+                for (int t = 0; t < 6; ++t) { const float d = a[t] - r[t]; push += d * d; after += a[t] * a[t]; before += r[t] * r[t]; }
+                reflectShare[c] = 0.5f * push;
+                reflectSpeedSq[c] = 0.5f * std::max(after, before);
+            }
+    const float allow = reflectionSmoothAllowance();
+    int limited = 0, stopped = 0;
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const std::size_t c = (std::size_t)idxCell(i, j, k);
+                if (!liquid[c] || solid[c]) { reflectShare[c] = 1.0f; continue; }
+                float fastest = 0.0f;
+                for (int dk = -1; dk <= 1; ++dk)
+                    for (int dj = -1; dj <= 1; ++dj)
+                        for (int di = -1; di <= 1; ++di) {
+                            const int qi = i + di, qj = j + dj, qk = k + dk;
+                            if (qi < 0 || qj < 0 || qk < 0 || qi >= nx || qj >= ny || qk >= nz) continue;
+                            fastest = std::max(fastest, reflectSpeedSq[(std::size_t)idxCell(qi, qj, qk)]);
+                        }
+                const float cap = limitB * std::sqrt(fastest) + allow;
+                const float push = std::sqrt(reflectShare[c]);
+                float share = 1.0f;
+                if (push > cap) share = (cap > 0.0f) ? std::max(0.0f, 2.0f - push / cap) : 0.0f;
+                reflectShare[c] = share;
+                if (share < 1.0f) { ++limited; if (share <= 0.0f) ++stopped; }
+            }
+    lastStats.reflectionLimitedCells = limited;
+    lastStats.reflectionStoppedCells = stopped;
+    if (limited == 0) return;   // nothing to change: the step as without the limit, to the bit
+    auto shareOf = [&](int i, int j, int k) -> float {
+        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return 1.0f;
+        return reflectShare[(std::size_t)idxCell(i, j, k)];
+    };
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i <= nx; ++i) {
+                const float s = std::min(shareOf(i - 1, j, k), shareOf(i, j, k));
+                if (s < 1.0f) uDelta[(std::size_t)idxU(i, j, k)] *= s;
+            }
+    for (int k = 0; k < nz; ++k)
+        for (int j = 0; j <= ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const float s = std::min(shareOf(i, j - 1, k), shareOf(i, j, k));
+                if (s < 1.0f) vDelta[(std::size_t)idxV(i, j, k)] *= s;
+            }
+    for (int k = 0; k <= nz; ++k)
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const float s = std::min(shareOf(i, j, k - 1), shareOf(i, j, k));
+                if (s < 1.0f) wDelta[(std::size_t)idxW(i, j, k)] *= s;
+            }
 }
 
 // Params::densityCorrectsPositions: the density target alone through the projection's solve, on a zero field.
@@ -1073,7 +1205,14 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << "liquid_density = " << p.liquidDensity << " kg/m^3  # physics\n"
        << "two_phase = " << onOff(p.twoPhase) << "\n"
        << "air_density = " << p.airDensity << " kg/m^3  # physics" << (p.twoPhase ? "" : " (unused: single phase)") << "\n"
-       << "surface_tension = " << p.surfaceTension << " N/m  # physics" << (p.twoPhase ? "" : " (unused: single phase)") << "\n"
+       << "surface_tension = " << ((!p.twoPhase && surfaceTensionUsedSinglePhase()) ? (p.surfaceTension > 0.0f ? p.surfaceTension : 0.072f) : p.surfaceTension)
+       << " N/m  # physics" << (p.twoPhase ? "" : surfaceTensionUsedSinglePhase()
+                                    ? " (single phase: used by the floor film's dry edge, its edge brake, the capillary pressure jump or the pinned drops, whichever is on; set to 0 it is water's 0.072)"
+                                    : " (unused: single phase with no film edge, capillary jump or pinned drops)") << "\n"
+       << ((p.isolatedDropsBallistic && !p.twoPhase) ? std::string("isolated_drops = ballistic") + (p.isolatedDropsPinned
+               ? ", held by their contact line where they touch a wall or solid (advancing " + std::to_string(p.dropAdvancingAngleDeg) + " deg, receding " + std::to_string(p.dropRecedingAngleDeg) + " deg: assumed angles)"
+               : ", sliding without friction where they touch a wall or solid")
+               + "  # model (card only): a drop smaller than a cell, alone in the air\n" : std::string())
        << "open_top = " << onOff(p.openTop) << "  # boundary: free surface + outflow on top when on\n"
        << "free_slip_walls = " << onOff(p.freeSlipWalls) << "  # boundary of the advection/projection\n"
        << "viscosity_wall_on_face = " << onOff(p.viscosityWallOnFace) << "  # no-slip wall of the viscosity solve on the cell face\n"
@@ -1133,6 +1272,8 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << " s  # device (PIC damping), used only without APIC; per step at dt_last " << flipBlendForStep(dt)
        << (p.flipBlendRefTime > 0.0f ? "" : " (reference time 0: per step)") << "\n"
        << "pressure_reflection = " << pressureReflectionInUse() << "  # device (time integration): share of the pressure push handed to the particles ahead of the move; 0 = off\n"
+       << "pressure_reflection_smooth_limit = " << reflectionSmoothLimitInUse() << " of the local speed + " << std::max(0.0f, p.pressureReflectionSmoothGravity)
+       << " x gravity's push  # device (time integration): a larger push in one step is an impulse (an impact) and is not handed on; 0 = off (every push handed on)\n"
        << "transfer_compensation_max_share = " << std::max(0.0f, p.transferCompensationMaxShare)
        << "  # device (transfer): each correction at most this share of the local speed; 0 = no bound\n"
        << "transfer_compensation_surface_band = " << std::max(0, p.transferCompensationSurfaceBand)
@@ -1149,6 +1290,8 @@ std::string MACWater3D::unitsRecord(const UnitsContext& ctx) const {
        << "film_floor_friction = " << onOff(p.filmFloorFriction && !p.twoPhase) << "  # physics + device (card only): laminar film friction 3 mu u / h on the floor row\n"
        << "rim_spill_height = " << p.rimSpillHeight << " m  # model choice (card only): above it the -x and z walls end; water reaching them leaves, counted; 0 = off\n"
        << "film_contact_angle = " << p.filmContactAngleDeg << " deg  # physics, assumed angle (card only): a film's dry edge spreads only with rho g h^2 / 2 > sigma (1 - cos theta); 0 = off\n"
+       << ((p.filmEdgeBrake && !p.twoPhase) ? std::string("film_edge_brake = on, Cox-Voinov ln(L/lambda) = ") + std::to_string(p.filmCoxVoinovLog) + "  # physics, assumed angle and log (card only, plan step 31): the dry edge's force also brakes an advancing edge (dynamic angle), never pulls it back\n" : std::string())
+       << ((p.capillaryPressure && !p.twoPhase) ? std::string("capillary_pressure = on, ") + std::to_string(p.capillarySmoothPasses) + " smoothing passes, fade from |kappa| dx = " + std::to_string(p.capillaryKappaFade) + ", none in " + std::to_string(p.capillaryFloorBand) + " floor rows, step limit " + std::to_string(capillaryTimeStep() * 1000.0f) + " ms  # physics where resolved + device (card only, plan step 31): air side at sigma kappa\n" : std::string())
        << "viscosity_pressure_predictor = " << onOff(pressurePredictorOn()) << "  # device (time splitting): the viscosity solve sees the last step's pressure push\n"
        << "reseed_affine = " << onOff(p.reseedAffine && p.useAPIC && !p.twoPhase) << "  # device: a particle the reseeding moves reads velocity and affine matrix with the transfer's kernel\n"
        << "density_corrects_positions = " << onOff(densitySeparateOn()) << "  # device: the density projection as its own solve, moving particles only\n"
@@ -1189,7 +1332,11 @@ void MACWater3D::setParams(const Params& newParams) {
     MACWater3DBackend* oldBackend = activeBackend();
     const bool wasTwoPhase = params.twoPhase;
     const bool wasPockets = params.twoPhasePocketVolume;
+    const bool wasSurfaceClosed = params.solidSurfaceFacesClosed;
+    const bool wasSliverClosed = params.solidSliverCellsClosed;
     params = newParams;
+    if (wasSurfaceClosed != params.solidSurfaceFacesClosed && !solidsRt.empty()) sdfSolidsDirty = true;   // the cut cells again (2026-12-01)
+    if (wasSliverClosed != params.solidSliverCellsClosed && !solidsRt.empty()) sdfSolidsDirty = true;   // the same (2026-12-02)
     diffusionStencilDirty = true;
     emitterGeometryDirty = true;   // borders, open top, particles per cell
     // The followed air pockets start over when the mode, the switch or the
@@ -1249,6 +1396,12 @@ void MACWater3D::refreshStats(float stepMs) {
     lastStats.timings.totalMs = stepMs;
 }
 
+bool MACWater3D::levelSetSnapshot(std::vector<float>* phi, std::vector<float>* kappa, std::vector<float>* grad,
+                                  float* buildMs, double* volumeM3, std::vector<float>* rawPhi) {
+    MACWater3DBackend* be = activeBackend();
+    return be != nullptr && be->levelSetSnapshot(*this, phi, kappa, grad, buildMs, volumeM3, rawPhi);
+}
+
 void MACWater3D::syncHostAll() {
     if (!isCudaEnabled()) {
         clearCudaHostStateDirtyAll();
@@ -1277,6 +1430,22 @@ void MACWater3D::syncHostParticles() {
     if (MACWater3DBackend* backend = activeBackend()) {
         backend->syncHostParticles(*this);
     }
+}
+
+bool MACWater3D::lookOnlyState(std::vector<float>& posVel) {
+    if (isCudaEnabled()) {
+        MACWater3DBackend* backend = activeBackend();
+        if (backend != nullptr && backend->lookOnlyState(*this, posVel)) return true;
+        if (isCudaEnabled()) return false;   // the card is there but the copy failed
+    }
+    posVel.resize(particles.size() * 8);
+    std::size_t m = 0;
+    for (const Particle& p : particles) {
+        float* o = &posVel[m]; m += 8;
+        o[0] = p.x; o[1] = p.y; o[2] = p.z; o[3] = (p.phase == kPhaseAir) ? 1.0f : 0.0f;
+        o[4] = p.u; o[5] = p.v; o[6] = p.w; o[7] = p.age;
+    }
+    return true;
 }
 
 void MACWater3D::hostParticlesEdited() {
@@ -1409,6 +1578,13 @@ void MACWater3D::setBackendPreference(BackendPreference newPreference) {
 }
 
 void MACWater3D::step() {
+    // A faulted simulation does not advance (fault(), 2026-12-03): its state is not to be trusted.
+    if (faultCode != Fault::None) return;
+    if (strictBackend && backendPreference == BackendPreference::CUDA && !isCudaAvailable()) {
+        if (cudaSteppedOnce) raiseFault(Fault::DeviceFailed, "the graphics card stopped working; the run does not go on with the CPU solver");
+        else raiseFault(Fault::BackendUnavailable, "the CUDA backend was asked for but no usable graphics card was found; the run does not start on the CPU solver");
+        return;
+    }
     // Emitters (plan row 4): this step's boundary before the step, the
     // particles of the step after it (Water3D/water3d_emitter.h).
     const double t0 = emitterClock, t1 = emitterClock + (double)dt;
@@ -1421,7 +1597,9 @@ void MACWater3D::step() {
     // after the step (it never feeds back into the flow).
     dyeCaptureThisStep = dyeActive();
     if (!dyeCaptureThisStep) dyePrevField = false;   // the tracers' "field of the step before" is only that when no step was skipped
+    stepPressureSolves = stepPressureIters = stepPressureCapHits = stepPressureBreakdowns = 0;   // notePressureSolve
     MACWater3DBackend* const stepBackend = activeBackend();
+    const bool onCard = (stepBackend != nullptr && stepBackend == cudaBackendImpl.get());
     if (stepBackend != nullptr) {
         // the viewer's wait hook (setWaitHook) for this step and its dye step only: display fetches wait as before
         if (waitHook != nullptr) stepBackend->setWaitHook(waitHook, waitHookUser);
@@ -1429,11 +1607,47 @@ void MACWater3D::step() {
     } else {
         stepCpu();
     }
+    // A card that failed inside the step is a fault whatever the backend preference: the host's copy of the state
+    // is stale, so going on with the CPU solver would continue from old data (before 2026-12-03 it did, silently).
+    if (onCard) {
+        if (!isCudaAvailable()) raiseFault(Fault::DeviceFailed, "the graphics card failed during the step");
+        else cudaSteppedOnce = true;
+    }
+    if (faultCode != Fault::None) {   // the step did not finish: no dye step, no emission, the clock stays
+        dyeCaptureThisStep = false;
+        if (stepBackend != nullptr && waitHook != nullptr && stepBackend->available()) stepBackend->setWaitHook(nullptr, nullptr);
+        return;
+    }
     if (dyeCaptureThisStep) stepDye(t0, t1);
     dyeCaptureThisStep = false;
     if (stepBackend != nullptr && waitHook != nullptr) stepBackend->setWaitHook(nullptr, nullptr);
     if (!emitters.empty()) emitAfterStep(t0, t1);
     emitterClock = t1;
+    // Fault::Diverged: finite numbers, but a particle was moved more than kDivergedCellsPerStep cells in this step
+    if (dx > 0.0f && lastStats.maxParticleMoveSpeed * dt > kDivergedCellsPerStep * dx) {
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "a particle was moved %.0f cells in one step (%.4g m/s, step %.4g ms, cell %.4g mm): the solution has blown up",
+                      (double)(lastStats.maxParticleMoveSpeed * dt / dx), (double)lastStats.maxParticleMoveSpeed, 1000.0 * (double)dt, 1000.0 * (double)dx);
+        raiseFault(Fault::Diverged, msg);
+    }
+    lastStats.pressureSolves = stepPressureSolves;   // pressureSolveTotals(), review B9
+    lastStats.pressureIterationsAll = stepPressureIters;
+    lastStats.pressureCapHits = stepPressureCapHits;
+    lastStats.pressureBreakdowns = stepPressureBreakdowns;
+    ++solveTotals.steps;
+    solveTotals.solves += stepPressureSolves;
+    solveTotals.iterations += stepPressureIters;
+    solveTotals.capHits += stepPressureCapHits;
+    solveTotals.breakdowns += stepPressureBreakdowns;
+    if (stepPressureCapHits > 0) ++solveTotals.stepsWithCapHit;
+    if (pressureReflectionInUse() > 0.0f) {   // reflectionLimitTotals()
+        ++reflectionTotals.steps;
+        if (lastStats.reflectionLimitedCells > 0) ++reflectionTotals.limitedSteps;
+        reflectionTotals.limitedCells += (double)lastStats.reflectionLimitedCells;
+        reflectionTotals.stoppedCells += (double)lastStats.reflectionStoppedCells;
+        reflectionTotals.liquidCells += (double)lastStats.liquidCells;
+        reflectionTotals.maxLimitedCells = std::max(reflectionTotals.maxLimitedCells, lastStats.reflectionLimitedCells);
+    }
 }
 
 // ---- Emitter API (plan row 4) ----
@@ -1521,6 +1735,8 @@ MACWater3D::EmitterReport MACWater3D::emitterReport(int index) const {
     r.gridInflowWholeFaces = e.gridInflowWholeFaces;
     r.gridScale = e.gridScale;
     r.openingOffset = e.openingOffset;
+    r.openShare = (e.valid && e.quadratureScale > 0.0) ? 1.0 / e.quadratureScale : 1.0;
+    r.sharedFaces = e.sharedFaces;
     r.faces = (int)e.faces.size();
     r.bodyCellCount = (int)e.bodyCells.size();
     r.activeLastStep = e.activeLastStep;
@@ -1566,6 +1782,11 @@ const std::vector<uint8_t>& MACWater3D::deviceSolidMask() const {
 }
 
 void MACWater3D::stepCpu() {
+    // this step's own statistics start at zero (a step that returns early, with no particles, must not report the
+    // step before it; 2026-12-04, patch review F7)
+    lastStats.reflectionLimitedCells = 0;
+    lastStats.reflectionStoppedCells = 0;
+    stepMaxMoveSq = 0.0f;
     if (params.twoPhase) {
         stepCpuTwoPhase();
         return;
@@ -1648,8 +1869,14 @@ void MACWater3D::stepCpu() {
         return;
     }
 
+    if (faultTestNaNParticleStep > 0 && stepCounter >= faultTestNaNParticleStep && !particles.empty()) {   // test device (--break nan_particle)
+        particles[0].u = std::numeric_limits<float>::quiet_NaN();
+        faultTestNaNParticleStep = 0;
+    }
     particleToGrid();
     markStage(timings.particleToGridMs);
+    if (faultTestNaNStep > 0 && stepCounter == faultTestNaNStep && !u.empty())   // test device (fault(), --break nan_face)
+        u[(std::size_t)idxU(nx / 2, ny / 2, nz / 2)] = std::numeric_limits<float>::quiet_NaN();
     debugStage("p2g");
 
     buildLiquidMask();
@@ -1809,7 +2036,10 @@ void MACWater3D::stepCpu() {
             for (std::size_t i = 0; i < u.size(); ++i) uDelta[i] = reflect * (u[i] - uRef[i]);
             for (std::size_t i = 0; i < v.size(); ++i) vDelta[i] = reflect * (v[i] - vRef[i]);
             for (std::size_t i = 0; i < w.size(); ++i) wDelta[i] = reflect * (w[i] - wRef[i]);
+            limitReflectedChange();   // Params::pressureReflectionSmoothLimit: an impulse is not handed on
         } else {
+            lastStats.reflectionLimitedCells = 0;
+            lastStats.reflectionStoppedCells = 0;
             std::fill(uDelta.begin(), uDelta.end(), 0.0f);
             std::fill(vDelta.begin(), vDelta.end(), 0.0f);
             std::fill(wDelta.begin(), wDelta.end(), 0.0f);
@@ -2229,6 +2459,17 @@ void MACWater3D::addWaterSourceSphereCpu(const Vec3& center, float radius, const
 
 void MACWater3D::addParticlesDirect(const std::vector<Vec3>& positions,
                                     const std::vector<Vec3>& velocities) {
+    // A particle with a non-finite position or velocity is refused, all of the call with it (fault(), 2026-12-03):
+    // on the card one NaN velocity made 79 % of the velocity field non-finite within a frame.
+    for (std::size_t n = 0; n < positions.size() && n < velocities.size(); ++n) {
+        const Vec3& p = positions[n];
+        const Vec3& q = velocities[n];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) {
+            raiseFault(Fault::NonFinite, "addParticlesDirect was given a particle with a non-finite position or velocity (index " + std::to_string(n) + ")");
+            return;
+        }
+    }
     if (MACWater3DBackend* backend = activeBackend()) {
         backend->addParticlesDirect(*this, positions, velocities);
     } else {

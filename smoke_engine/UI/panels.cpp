@@ -659,6 +659,14 @@ static void DrawStatusBar(Frame& f)
     ImGui::PushStyleColor(ImGuiCol_Text, live ? kVizAccent2 : kVizTextDim);
     FixedCell(RunStateLabel(ui), "SIM PAUSED");
     ImGui::PopStyleColor();
+    if (ui.activeWorkspace == kWorkspaceWater3D && ui.water3DFaultText[0] != '\0') {
+        // the simulation stopped on a fault (MACWater3D::fault): said first, in the warning colour; Restart clears it
+        ImGui::PushStyleColor(ImGuiCol_Text, kVizWarning);
+        char stopped[400];
+        std::snprintf(stopped, sizeof(stopped), "STOPPED: %s (restart to clear)", ui.water3DFaultText);
+        FixedCell(stopped, stopped);
+        ImGui::PopStyleColor();
+    }
     FixedCell(ActiveWorkspaceLabel(ui.activeWorkspace), "Smoke 3D");
     FixedCell(s.backend, s.backend);
     std::snprintf(cell, sizeof(cell), "grid %s", s.grid);
@@ -668,7 +676,10 @@ static void DrawStatusBar(Frame& f)
     if (ui.activeWorkspace == kWorkspaceWater3D && ui.water3DPreviewRunning) {
         // the real-time preview's coarse cells (ui.water3DPreview): said where the run's numbers are read
         ImGui::PushStyleColor(ImGuiCol_Text, kVizWarning);
-        FixedCell("PREVIEW (coarse cells, not for data)", "PREVIEW (coarse cells, not for data)");
+        // 2026-12-04: the label names the cells that run and the set size they stand in for (the real-time mode is the
+        // preview, the user's decision of that day; the set size keeps its accuracy rules)
+        std::snprintf(cell, sizeof(cell), "PREVIEW: %s cells instead of %.4g mm (not for data)", s.cell, (double)ui.water3DCellSizeMM);
+        FixedCell(cell, cell);
         ImGui::PopStyleColor();
     }
     std::snprintf(cell, sizeof(cell), "t %.3f s", LiveNum(s.time, 0.0, 3600.0));

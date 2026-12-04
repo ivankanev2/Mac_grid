@@ -21,6 +21,7 @@
 // All of them leave the solvers untouched: they only write UI::Settings and UI::Actions, like the controls do.
 
 #include "ui_internal.h"
+#include "src/water3d_setup.h"   // plan step 62: the plates' dye ports (rigPlateDyePorts)
 
 #include <algorithm>
 #include <cmath>
@@ -805,6 +806,29 @@ void BuildChecks() {
                if (i == 4) return w.dyePorts.empty() && !w.dyeEnabled;
                return w.dyePorts.size() == (i == 1 ? 0u : 4u);
            }, 3, 5);
+    Custom("Water 3D rig plate dye (plan step 62): Plate dye on with the holes' Dye off (3 ports open at the free edges, colours red / green / white, dye work on, no hole ports), plate B off (its port closed), place upstream face (3 new ports), Plate dye off (all closed)",
+           [](Frame& f, int i) {
+               f.ui.water3DDyeOn = false;
+               for (int q = 0; q < 3; ++q) { f.ui.water3DRigPlateDyePlate[q] = !(i == 1 && q == 1); f.ui.water3DRigPlateDyeColour[q] = q; }
+               f.ui.water3DRigPlateDyeWhere = (i >= 2) ? 2 : 1;
+               f.ui.water3DRigPlateDyeOn = (i != 3);
+           },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               int open = 0;
+               for (const MACWater3D::DyeSource& d : w.dyeSources) open += d.enabled ? 1 : 0;
+               t = "plate ports " + Num((int)w.dyeSources.size()) + ", open " + Num(open) + ", hole ports " + Num((int)w.dyePorts.size()) + ", dye work " + Num((int)w.dyeEnabled);
+               if (w.dyeSources.size() != 3 || !w.dyePorts.empty()) return false;
+               if (i == 0) {
+                   const std::vector<Water3DSetup::RigPlateDyePort> p = Water3DSetup::rigPlateDyePorts(f.ui, w);
+                   bool ok = w.dyeEnabled && open == 3 && p.size() == 3;
+                   for (int q = 0; ok && q < 3; ++q) ok = w.dyeSources[(std::size_t)q].colour == q && p[(std::size_t)q].where == 0 && w.dyeSources[(std::size_t)q].lo[0] == p[(std::size_t)q].source.lo[0];
+                   return ok;
+               }
+               if (i == 1) return w.dyeEnabled && open == 2 && !w.dyeSources[1].enabled;
+               if (i == 2) return w.dyeEnabled && open == 3 && Water3DSetup::rigPlateDyePorts(f.ui, w)[0].where == 1;
+               return open == 0;
+           }, 3, 4);
     Custom("Water 3D rig inflow live (2026-11-29): 0.4 L/s while running ramps every hole up (factor over 1, at most 2)",
            [](Frame& f, int) { f.ui.water3DRigLps = 0.4f; f.ui.water3DDyeOn = true; f.ui.water3DRigDyeOneColour = false; f.ui.playing = true; },
            [](Frame& f, int, std::string& t) {
@@ -840,6 +864,27 @@ void BuildChecks() {
                t = "running mode " + Num(f.ui.water3DRigModeRunning) + ", liquid particles " + Num(f.water3D.liquidParticleCountNow());
                return f.ui.water3DRigModeRunning == 0 && f.water3D.liquidParticleCountNow() == 0;
            }, 6);
+    // The flow straightener (2026-12-03): Water3DSetup::addRigStraightener, the builder Water3DRun --rig-straightener 1 uses.
+    Custom("Water 3D rig flow straightener (2026-12-03): on, Apply and restart (9 solids + the straightener's boxes, exactly the shared builder's, after the plates; overlay boxes added), then off (9 solids again)",
+           [](Frame& f, int i) { f.ui.playing = false; f.ui.water3DRigMode = 0; f.ui.water3DRigStraightener = (i == 0); f.actions.applyWater3DGridRequested = true; },
+           [](Frame& f, int i, std::string& t) {
+               const MACWater3D& w = f.water3D;
+               const std::vector<MACWater3D::SolidSpec> want = Water3DSetup::rigStraightenerSpecs(f.ui, w.tankInterior(),
+                   f.ui.water3DRigFriction < 0 ? f.ui.water3DRigModeRunning == 1 : f.ui.water3DRigFriction != 0);
+               t = "solids " + Num(w.solidCount()) + ", straightener boxes wanted " + Num((int)want.size()) + ", running " + Num((int)f.ui.water3DRigStraightenerRunning) +
+                   ", overlay boxes " + Num((int)Water3DSetup::rigOverlayBoxes(f.ui, w).size());
+               if (i == 1) return w.solidCount() == 9 && !f.ui.water3DRigStraightenerRunning && Water3DSetup::rigOverlayBoxes(f.ui, w).size() == 6u;
+               bool same = want.size() == 15u && w.solidCount() == 9 + (int)want.size() && f.ui.water3DRigStraightenerRunning &&
+                           Water3DSetup::rigOverlayBoxes(f.ui, w).size() == 6u + want.size();
+               for (std::size_t q = 0; same && q < want.size(); ++q) {
+                   const MACWater3D::SolidSpec& a = w.solidSpec(9 + (int)q);
+                   const MACWater3D::SolidSpec& b = want[q];
+                   same = a.name == b.name && a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
+                          a.halfExtents.x == b.halfExtents.x && a.halfExtents.y == b.halfExtents.y && a.halfExtents.z == b.halfExtents.z &&
+                          a.wallFriction == b.wallFriction;
+               }
+               return same;
+           }, 6, 2);
     Custom("Water 3D back to the default grid, Reset workspace",
            [](Frame& f, int) {
                const Settings d;

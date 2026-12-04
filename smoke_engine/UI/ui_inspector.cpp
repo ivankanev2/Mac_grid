@@ -124,6 +124,77 @@ void Multigrid2DRows(Settings& ui) {
 // Water 3D
 // ------------------------------------------------------------------------------------------------------------
 
+// The solver's recipe (2026-12-04; Scene tab, shown for EVERY scene: Water3DSetup::applyRecipe applies it to whatever scene
+// starts.  It stood in the rig's group first, so a dam break started after a rig session inherited the rig's solver fixes,
+// film model and settings by name with no control or note on screen: patch review F5).
+static void Water3DRecipeGroup(Frame& f) {
+    Settings& ui = f.ui;
+    Anchor("water3d-recipe");
+    Group("Solver recipe (every scene; applied on restart)");
+    // The solver's recipe (2026-12-03, bug scan P2-V1): the settings behind Water3DRun's --solver-fixes, --film, --film-until,
+    // --rig-air-mm, --rig-fill-mm and --param.  Water3DSetup::applyRecipe turns them into solver settings at every start, for
+    // the live view, a bake and Water3DRun alike; before, only Water3DRun had them.
+    static const char* const fixesItems[] = { "The mode's default", "Off", "On" };
+    int fixes = std::clamp(ui.water3DSolverFixes, -1, 1) + 1;
+    if (RowCombo("Solver fixes##w3drig", &fixes, fixesItems, 3)) ui.water3DSolverFixes = fixes - 1;
+    Help(K::Device, "Settings::water3DSolverFixes (VIZIOR_WATER3D_FIXES=0|1; Water3DRun --solver-fixes 0|1)",
+         "The fixes of the solver's own damping (plan step 14 and later): pressure reflection, transfer compensation, the gravity move, the "
+         "free surface placed by the liquid fraction, closed sliver cells, the step rule from the water's faces, ballistic lone drops. "
+         "The mode's default: on when the trough starts full (as the channel), off when it starts empty or filled. On is the set the "
+         "benchmarks and the videos of 2026-12 ran with at a free surface; it needs the graphics card there. Off when full is refused "
+         "(a full box needs them). Applied on restart.");
+    Check("Floor film model##w3drig", &ui.water3DFilm);
+    Help(K::Physics, "Settings::water3DFilm (VIZIOR_WATER3D_FILM=1; Water3DRun --film 1)",
+         "Water thinner than half a cell on the floor (the sheet the jets throw ahead on a dry floor) is carried as a film: no pressure cell, "
+         "a shallow-water push, laminar film friction, a dry edge with a contact angle. Box walls are free slip in the transport while it is "
+         "on. Graphics card only. Meant for filling from empty; in a filled trough it has nothing to do. Applied on restart.");
+    if (ui.water3DFilm) {
+        RowSliderFloat("Film contact angle (deg)##w3drig", &ui.water3DFilmAngleDeg, 0.0f, 90.0f, ui.water3DFilmAngleDeg <= 0.0f ? "%.0f (no edge force)" : "%.0f");
+        ui.water3DFilmAngleDeg = std::clamp(ui.water3DFilmAngleDeg, 0.0f, 120.0f);
+        Help(K::Physics, "Settings::water3DFilmAngleDeg (VIZIOR_WATER3D_FILM_ANGLE; Water3DRun --film-angle)",
+             "The advancing contact angle of water on the floor at the film's dry edge (30 degrees: an assumption for glass that is not "
+             "perfectly clean; confirm it for the real floor). 0 = no edge force.");
+        Check("Film edge brake##w3drig", &ui.water3DFilmEdgeBrake);
+        Help(K::Physics, "Settings::water3DFilmEdgeBrake (VIZIOR_WATER3D_FILM_BRAKE=1; Water3DRun --param filmEdgeBrake=1)",
+             "The dry edge also brakes an advancing film (Cox-Voinov law for a moving contact line). Recommended with the film model "
+             "(plan step 31: the film's area on the dry floor 27 % smaller).");
+        RowSliderFloat("Film until (s)##w3drig", &ui.water3DFilmUntilS, -1.0f, 60.0f, ui.water3DFilmUntilS <= 0.0f ? "the whole run" : "%.1f");
+        Help(K::Device, "Settings::water3DFilmUntilS (VIZIOR_WATER3D_FILM_UNTIL; Water3DRun --film-until S)",
+             "From this simulated time on the film model is switched off and the box walls hold the water (no-slip), in the transport and in "
+             "the viscosity alike: for a fill whose floor is covered by then. -1 or 0: the film model stays on for the whole run.");
+    }
+    static const char* const surfaceItems[] = { "The recipe's (with the fixes: calm layer + surface tension)", "None (as before 2026-12-04)",
+                                                "Calm top layer (8.5 mm)", "Calm top layer + surface tension", "Surface tension alone" };
+    int surfaceSet = std::clamp(ui.water3DSurfaceSet, -1, 3) + 1;   // the list starts at -1
+    if (RowCombo("Pool surface##w3drig", &surfaceSet, surfaceItems, 5)) ui.water3DSurfaceSet = surfaceSet - 1;
+    Help(K::Device, "Settings::water3DSurfaceSet (VIZIOR_WATER3D_SURFACE=0|1|2|3, not given = the recipe's; Water3DRun --surface-set)",
+         "The recipe's: with the solver fixes at a free surface, the calm top layer and surface tension together (the default since "
+         "2026-12-04); without the fixes, nothing. "
+         "The creased pool surface around the jets has two measured causes: the transfer compensation acting at the surface of a deep pool, "
+         "and no surface tension in the run. Calm top layer: no compensation in the top 8.5 mm of water at all air (a numerical device; a "
+         "slosh then loses 1.19 instead of 0.83 % of its energy per period, real water in the tank 4 %). With surface tension: the pressure "
+         "jump sigma x curvature at the surface (physics where the curvature is resolved; graphics card only). Share of the pool top steeper "
+         "than 30 degrees, near the jets / away: as before 47 / 38 at 2 mm, 50 / 58 at 1.25 mm; calm layer 29 / 14 and 35 / 29; with "
+         "surface tension 22 / 0.5 and 21 / 5; surface tension alone (no device) 33 / 14-28 at 2 mm in two single runs. Needs the solver "
+         "fixes at a free surface. Applied on restart.");
+    if (ui.water3DSurfaceSet >= 2 || (ui.water3DSurfaceSet < 0 && ui.water3DSolverFixes == 1)) {
+        RowSliderFloat("Surface tension step factor##w3drig", &ui.water3DSurfaceTensionStep, 0.0f, 1.0f, ui.water3DSurfaceTensionStep <= 0.0f ? "%.2f (the solver's 0.235)" : "%.2f");
+        ui.water3DSurfaceTensionStep = (ui.water3DSurfaceTensionStep <= 0.0f) ? 0.0f : std::clamp(ui.water3DSurfaceTensionStep, 0.05f, 1.0f);
+        Help(K::Device, "Settings::water3DSurfaceTensionStep (VIZIOR_WATER3D_SURFACE_STEP; Water3DRun --surface-step; Params::capillaryStepFactor)",
+             "Surface tension as an explicit force limits the time step to this factor times sqrt(rho dx^3 / (4 pi sigma)): 0.235 gives 0.69 ms "
+             "at 2 mm (2.4 times the steps) and 0.34 ms at 1.25 mm (2.7 times). Measured: at 2 mm 0.94 costs no extra steps and the pool is as "
+             "smooth (22 / 3); at 1.25 mm the pool away from the jets gets rougher as the factor grows (5 % steeper than 30 degrees at 0.235, "
+             "17 % at 0.47, 28 % at 0.94).");
+    }
+    RowInputText("Solver settings by name##w3drig", ui.water3DParamOverrides, sizeof(ui.water3DParamOverrides));
+    Help(K::Device, "Settings::water3DParamOverrides (VIZIOR_WATER3D_PARAM=\"name=value;name=value\"; Water3DRun --param NAME=VALUE)",
+         "Any solver setting by its name in MACWater3D::Params, applied last, after everything above; separate several with ';'. A name or "
+         "value that cannot be read, or a setting the scene was built with (cell count, border, two-phase), refuses the start with a "
+         "message below. Applied on restart.");
+    if (ui.water3DRecipeRefused[0] != '\0') KeyValueWarn(true, "Last start refused", "%s", ui.water3DRecipeRefused);
+    KeyValue("Takes effect", "%s", "at the next restart of the scene");
+}
+
 // The rig's set-up (2026-11-29, Scene tab, shown while the start scene is the rig; applied on restart; Water3DSetup::seedRig).
 // Every dimension the CAD drawing does not give is an estimate (reports/rig-scene-2026-11-29.md lists them).
 static void Water3DRigSceneGroup(Frame& f) {
@@ -205,6 +276,63 @@ static void Water3DRigSceneGroup(Frame& f) {
          "Whether the walls, the plates and the outlet wall hold the water at their surface (no-slip, real water) or let it slide (free slip, a "
          "simplification). Default: no-slip when full (as the channel, plan step 11), free slip when empty (as every free-surface scene so far; "
          "wall friction at a free surface is not tested yet).");
+    RowSliderFloat("Air above the rim (mm)##w3drig", &ui.water3DRigAirMM, 0.0f, 60.0f, ui.water3DRigAirMM <= 0.0f ? "%.0f (a lid at the rim)" : "%.0f");
+    ui.water3DRigAirMM = std::clamp(ui.water3DRigAirMM, 0.0f, 200.0f);
+    Help(K::Setup, "Settings::water3DRigAirMM (VIZIOR_WATER3D_RIG_AIR_MM; Water3DRun --rig-air-mm H)",
+         "0: the grid ends at the trough's rim (a lid there: water that reaches it is held back, which a real open trough does not do). Above "
+         "0: that much open air above the rim; water that goes over the side or inlet walls, or out of the top, is removed and counted as "
+         "spilled. Graphics card only; start empty or filled. Applied on restart.");
+    RowSliderFloat("Fill height at the start (mm)##w3drig", &ui.water3DRigFillMM, 0.0f, 100.0f, ui.water3DRigFillMM <= 0.0f ? "%.0f (the mode's own)" : "%.0f");
+    ui.water3DRigFillMM = std::clamp(ui.water3DRigFillMM, 0.0f, Water3DSetup::kRigHeightMM);
+    Help(K::Setup, "Settings::water3DRigFillMM (VIZIOR_WATER3D_RIG_FILL_MM; Water3DRun --rig-fill-mm H)",
+         "Above 0: the trough starts at rest filled to this height above the floor (start empty or filled; not start full). 0: the mode's "
+         "own start (empty: dry; filled: up to the notch's sill).");
+    // The flow straightener (plan step 61; viewer switch 2026-12-03): Water3DSetup::rigStraightenerSpecs, the same builder and
+    // defaults as Water3DRun --rig-straightener 1 --straight-*; built before the water is put in (Water3DSetup::seedRig).
+    Anchor("water3d-rig-straightener");
+    Check("Flow straightener##w3drig", &ui.water3DRigStraightener);
+    Help(K::Setup, "Settings::water3DRigStraightener (Water3DSetup::addRigStraightener; VIZIOR_WATER3D_RIG_STRAIGHTENER=1; Water3DRun --rig-straightener 1)",
+         "Adds two solids behind the inlet wall that calm the flow before it reaches the plates: a solid baffle across the trough that the holes' jets "
+         "hit, then a plate full of square holes from the floor to the top. Not part of the user's CAD: an addition of plan step 61, which measured "
+         "the turbulence before plate A 4-5 times lower at 0.2 L/s and clean vortex shedding at 0.1 L/s with no-slip walls. It holds the water back a "
+         "little (about 1 mm higher at the inlet end at 0.2 L/s), so above about 0.3 L/s the inlet end of a real open trough would overflow. Applied "
+         "on restart. It stands in the trough before the water is put in (since 2026-12-03; before, a filled or full start put the water first "
+         "and the straightener pushed about 31 mL of it aside at the first step, so the start was not at rest).");
+    if (ui.water3DRigStraightener) {
+        RowSliderFloat("Baffle at (mm)##w3drigsbx", &ui.water3DRigStraightBaffleXMM, 0.0f, 120.0f, ui.water3DRigStraightBaffleXMM <= 0.0f ? "%.0f (no baffle)" : "%.0f");
+        ui.water3DRigStraightBaffleXMM = std::clamp(ui.water3DRigStraightBaffleXMM, 0.0f, Water3DSetup::kRigTroughMM);
+        Help(K::Setup, "Settings::water3DRigStraightBaffleXMM (Water3DRun --straight-baffle-x)",
+             "The baffle's upstream face, in mm from the inlet wall (21). 0 = no baffle. Keep it upstream of the plate with holes and of plate A.");
+        RowSliderFloat("Baffle bottom (mm)##w3drigsblo", &ui.water3DRigStraightBaffleLoMM, 0.0f, 100.0f, "%.0f");
+        RowSliderFloat("Baffle top (mm)##w3drigsbhi", &ui.water3DRigStraightBaffleHiMM, 0.0f, 100.0f, "%.0f");
+        ui.water3DRigStraightBaffleLoMM = std::clamp(ui.water3DRigStraightBaffleLoMM, 0.0f, Water3DSetup::kRigHeightMM);
+        ui.water3DRigStraightBaffleHiMM = std::clamp(ui.water3DRigStraightBaffleHiMM, ui.water3DRigStraightBaffleLoMM, Water3DSetup::kRigHeightMM);
+        Help(K::Setup, "Settings::water3DRigStraightBaffleLoMM / HiMM (Water3DRun --straight-baffle-y LO,HI)",
+             "The baffle's lower and upper edge above the floor (21 and 67 mm): it covers the holes' height, the water passes under it along the "
+             "floor and over it.");
+        RowSliderFloat("Plate with holes at (mm)##w3drigspx", &ui.water3DRigStraightPlateXMM, 0.0f, 120.0f, ui.water3DRigStraightPlateXMM <= 0.0f ? "%.0f (no plate)" : "%.0f");
+        ui.water3DRigStraightPlateXMM = std::clamp(ui.water3DRigStraightPlateXMM, 0.0f, Water3DSetup::kRigTroughMM);
+        Help(K::Setup, "Settings::water3DRigStraightPlateXMM (Water3DRun --straight-plate-x)",
+             "The plate with holes, its upstream face in mm from the inlet wall (57). 0 = no plate. It stands across the whole width, from the floor "
+             "to the top.");
+        RowSliderFloat("Hole size (mm)##w3drigsh", &ui.water3DRigStraightHoleMM, 4.0f, 30.0f, "%.1f");
+        ui.water3DRigStraightHoleMM = std::clamp(ui.water3DRigStraightHoleMM, 1.0f, Water3DSetup::kRigWidthMM);
+        Help(K::Setup, "Settings::water3DRigStraightHoleMM (Water3DRun --straight-hole-mm)",
+             "The plate's square holes (12 mm, 6 cells at 2 mm). Smaller holes are not resolved by the grid: below about 3 cells the plate acts as "
+             "a wall with leaks, not as a screen.");
+        RowSliderFloat("Bar width (mm)##w3drigsb", &ui.water3DRigStraightBarMM, 2.0f, 20.0f, "%.1f");
+        ui.water3DRigStraightBarMM = std::clamp(ui.water3DRigStraightBarMM, 0.5f, Water3DSetup::kRigWidthMM);
+        Help(K::Setup, "Settings::water3DRigStraightBarMM (Water3DRun --straight-bar-mm)", "The bars between the holes (4 mm, 2 cells).");
+        RowSliderFloat("Thickness (mm)##w3drigst", &ui.water3DRigStraightThickMM, 2.0f, 20.0f, "%.1f");
+        ui.water3DRigStraightThickMM = std::clamp(ui.water3DRigStraightThickMM, 0.5f, 50.0f);
+        Help(K::Setup, "Settings::water3DRigStraightThickMM (Water3DRun --straight-thick-mm)", "The baffle's and the plate's thickness along the flow (4 mm, 2 cells).");
+        RowSliderFloat("Hole pattern shift (mm)##w3drigso", &ui.water3DRigStraightOffsetMM, 0.0f, 10.0f, "%.1f");
+        ui.water3DRigStraightOffsetMM = std::clamp(ui.water3DRigStraightOffsetMM, 0.0f, 20.0f);
+        Help(K::Device, "Settings::water3DRigStraightOffsetMM (Water3DRun --straight-offset-mm)",
+             "Where the hole pattern starts, from the front wall and the floor (1 mm). At 2 mm cells 1 mm puts every face of the plate in the middle "
+             "of a cell, so no face lies on a cell boundary, where rounding would decide whether a row of faces is open.");
+    }
+    KeyValue("Straightener running", "%s", ui.water3DRigStraightenerRunning ? "yes" : "no");
     float sig[kWater3DRigSigLen];
     Water3DSetup::rigSignature(ui, sig);
     bool pending = ui.water3DSceneRunning != kWater3DSceneRig;
@@ -272,6 +400,7 @@ void Water3DSceneTab(Frame& f) {
         KeyValue("Solids in the tank", "%d", LiveInt(w.solidCount()));
     }
 
+    Water3DRecipeGroup(f);
     if (ui.water3DScene == kWater3DSceneRig) Water3DRigSceneGroup(f);
 
     Group("Tank and grid (applied on restart)");
@@ -471,7 +600,12 @@ void Water3DInletGroup(Frame& f) {
     const MACWater3D::Vec3 tank = w.tankInterior();
     double area = 0.0, d = 0.0, delivered = 0.0;
     const int openings = channel ? std::min(1, w.emitterCount()) : (rig ? w.emitterCount() : 0);
-    for (int e = 0; e < openings; ++e) { const MACWater3D::EmitterReport r = w.emitterReport(e); area += r.area; delivered += r.delivered; d = r.hydraulicDiameter; }
+    double openMin = 1.0;   // the least open share of the openings (2026-12-04, bug scan P2-E1)
+    for (int e = 0; e < openings; ++e) {
+        const MACWater3D::EmitterReport r = w.emitterReport(e);
+        area += r.area; delivered += r.delivered; d = r.hydraulicDiameter;
+        if (r.valid) openMin = std::min(openMin, r.openShare);
+    }
     const double setQ = 0.001 * (double)*q;
     const double speed = area > 0.0 ? setQ / area : 0.0;
     KeyValue("Flow now", "%.5f L/s", LiveNum(applied, 0.0, 99.0));
@@ -481,6 +615,9 @@ void Water3DInletGroup(Frame& f) {
     Help(K::Physics, "U x D / nu", "Channel: the mean speed over the face and the duct's hydraulic diameter (100 mm). Rig: a hole's jet speed and the jet's diameter.");
     KeyValueWarn(rig && d / std::max(1.0e-9, (double)w.dx) < 6.0, "Cells across an opening", "%.2f", LiveNum(d / std::max(1.0e-9, (double)w.dx), 0.0, 9999.0));
     Help(K::Limit, "diameter / cell size", "How many cells a hole's jet spans. Under about 6 the jet's shear layer is not resolved (warning colour): smaller cells or larger holes fix it.");
+    KeyValueWarn(openMin < Water3DSetup::kOpeningOpenShareWarn, "Open part of an opening (least)", "%.1f %%", LiveNum(100.0 * std::min(1.0, openMin), 0.0, 100.0));
+    Help(K::Limit, "MACWater3D::EmitterReport::openShare", "The share of an opening that emits. Under 98 % (warning colour) a part of the opening lies in a wall, "
+         "in a solid or outside the tank: the open part then carries the opening's whole flow rate. Move the opening or make it smaller.");
     KeyValue("Delivered", "%.5f L", LiveNum(1000.0 * delivered, 0.0, 1.0e4));
     const double outL = 1000.0 * (double)w.stats().particlesLeftDomain * w.particleVolume();
     KeyValue("Left through the outlet", "%.5f L", LiveNum(outL, 0.0, 1.0e4));
@@ -976,6 +1113,72 @@ void Water3DDyeGroup(Frame& f) {
     Readout("mL of dye at full strength (concentration 1). Tracer particles: nothing blurs the dye; the grain is sampling noise. Grid field: the spreading is numerical blur, far larger than real dye's.");
 }
 
+// The plates' dye ports (plan step 62, 2026-12-01): a switch of its own, next to the holes' Dye, so the two can be used
+// together or alone.  Water3DSetup::syncRigDye -> syncRigPlateDye turns these settings into MACWater3D::dyeSources every
+// step (live); the dye is drawn with the holes' dye (Show dye above).
+void Water3DRigPlateDyeGroup(Frame& f) {
+    Settings& ui = f.ui;
+    const MACWater3D& w = f.water3D;
+    Anchor("water3d-plate-dye");
+    Group("Plate dye (ports at the plates' edges: marks each plate's vortices)");
+    const bool rigScene = (ui.water3DSceneRunning == kWater3DSceneRig);
+    const char* why = !rigScene ? "Rig only: Scene tab > Start scene > Rig, then Apply and restart."
+                    : ui.water3DTwoPhase ? "Needs single phase (Fluid tab)." : nullptr;
+    if (why != nullptr) WarningText(why);
+    ImGui::BeginDisabled(why != nullptr);
+    Check("Plate dye##w3dpd", &ui.water3DRigPlateDyeOn);
+    Help(K::Tool, "Settings::water3DRigPlateDyeOn (Water3DSetup::syncRigPlateDye; VIZIOR_WATER3D_RIG_PLATE_DYE=MASK; Water3DRun --plate-dye MASK)",
+         "Dye that comes out of small ports at the plates' free edges and marks the vortices each plate sheds. Its own switch: "
+         "the holes' Dye above can stay off (clear water from the inlet) or be on as well. Passive: the dye is born in the water "
+         "that passes the port at the rate below, no water is added, so the water moves the same with it on or off. A port above "
+         "the water gives no dye (it starts when the level reaches it). Off: the ports stop; the dye already in the water keeps moving.");
+    static const char* const plateNames[3] = { "Plate A##w3dpdp0", "Plate B##w3dpdp1", "Plate C##w3dpdp2" };
+    for (int q = 0; q < 3; ++q) {
+        if (q > 0) ImGui::SameLine();
+        Check(plateNames[q], &ui.water3DRigPlateDyePlate[q]);
+        Help(K::Tool, "Settings::water3DRigPlateDyePlate", "This plate's port open (with Plate dye on). A is nearest the inlet, then B, then C.");
+    }
+    static const char* const whereItems[] = { "Free edge (tip)", "Upstream face, 2 mm from the edge", "Lee face, 2 mm from the edge" };
+    int whereIndex = (ui.water3DRigPlateDyeWhere & 1) ? 0 : ((ui.water3DRigPlateDyeWhere & 2) ? 1 : 2);
+    if (RowCombo("Port place##w3dpd", &whereIndex, whereItems, 3)) ui.water3DRigPlateDyeWhere = 1 << whereIndex;
+    Help(K::Tool, "Settings::water3DRigPlateDyeWhere (VIZIOR_WATER3D_RIG_PLATE_DYE_WHERE=tip|up|down; Water3DRun --plate-dye-where)",
+         "Where the port sits. Free edge: holes in the plate's edge face, the dye goes straight into the layer that rolls up into "
+         "vortices (measured best, plan step 62). Upstream face: about the same. Lee face: the dye also fills the still water behind "
+         "the plate (shows the recirculation, hazes the vortices).");
+    RowSliderFloat("Port from (mm over the floor)##w3dpd", &ui.water3DRigPlateDyeYLoMM, 0.0f, 98.0f, "%.0f");
+    Help(K::Tool, "Settings::water3DRigPlateDyeYLoMM (VIZIOR_WATER3D_RIG_PLATE_DYE_Y=LO,HI)",
+         "The lowest hole of the port's row, mm over the inner floor.");
+    RowSliderFloat("Port to (mm over the floor)##w3dpd", &ui.water3DRigPlateDyeYHiMM, 1.0f, 100.0f, "%.0f");
+    Help(K::Tool, "Settings::water3DRigPlateDyeYHiMM (VIZIOR_WATER3D_RIG_PLATE_DYE_Y=LO,HI)",
+         "The highest hole. 6 to 80 mm: a row of holes over the whole wetted depth (the water stands about 80 mm deep). "
+         "Set both 2 mm apart for a single hole at one height.");
+    if (ui.water3DRigPlateDyeYHiMM < ui.water3DRigPlateDyeYLoMM + 1.0f) ui.water3DRigPlateDyeYHiMM = ui.water3DRigPlateDyeYLoMM + 1.0f;
+    RowSliderFloat("Bleed rate (mL/min per mm of port)##w3dpd", &ui.water3DRigPlateDyeRate, 0.05f, 5.0f, "%.2f");
+    Help(K::Tool, "Settings::water3DRigPlateDyeRate (VIZIOR_WATER3D_RIG_PLATE_DYE_RATE; Water3DRun --plate-dye-rate)",
+         "mL of water dyed at full strength per minute and per mm of the port's height. 0.5 = 1 mL/min from each 1 mm hole at 2 mm "
+         "pitch: a hole's exit speed is then about 2 cm/s, the speed of the water passing the edge at 0.1 L/s.");
+    RowSliderFloat("Port size across (mm)##w3dpd", &ui.water3DRigPlateDyeSizeMM, 0.5f, 6.0f, "%.1f");
+    Help(K::Tool, "Settings::water3DRigPlateDyeSizeMM (Water3DRun --plate-dye-mm)", "The size of the box in which the dye is born, across the flow.");
+    static const char* const colourNames[] = { "Red", "Green", "White" };
+    static const char* const colourLabels[3] = { "Plate A colour##w3dpdc0", "Plate B colour##w3dpdc1", "Plate C colour##w3dpdc2" };
+    for (int q = 0; q < 3; ++q) {
+        ui.water3DRigPlateDyeColour[q] = std::clamp(ui.water3DRigPlateDyeColour[q], 0, 2);
+        RowCombo(colourLabels[q], &ui.water3DRigPlateDyeColour[q], colourNames, 3);
+        Help(K::Tool, "Settings::water3DRigPlateDyeColour (VIZIOR_WATER3D_RIG_PLATE_DYE_COLOURS=a,b,c)",
+             "The colour of this plate's dye: one colour per plate shows whose vortex is whose (display colours only).");
+    }
+    const double perPortMlMin = (double)ui.water3DRigPlateDyeRate * (double)std::max(0.1f, ui.water3DRigPlateDyeYHiMM - ui.water3DRigPlateDyeYLoMM);
+    KeyValue("Bleed per plate", "%.1f mL/min", perPortMlMin);
+    int open = 0;
+    unsigned long long born = 0;
+    for (const MACWater3D::DyeSource& d : w.dyeSources) { open += d.enabled ? 1 : 0; born += d.serial; }
+    KeyValue("Ports open", "%d", LiveInt(open, 0, 9));
+    KeyValue("Dye born at the plates", "%.3f mL", LiveNum((double)born * std::pow((double)w.dyeTracerSpacing(), 3.0) * 1.0e6, 0.0, 1.0e6));
+    Readout("A real rig: a row of 1 mm holes in the plate's edge, fed from a bottle through a channel drilled down the edge. "
+            "The pictures show the dye seen through the water; Show dye and the slab settings are above.");
+    ImGui::EndDisabled();
+}
+
 void Water3DSourcesTab(Frame& f) {
     Settings& ui = f.ui;
     const MACWater3D& w = f.water3D;
@@ -984,6 +1187,7 @@ void Water3DSourcesTab(Frame& f) {
     Water3DEmitterGroup(f);
     Water3DInkGroup(f);
     Water3DDyeGroup(f);
+    Water3DRigPlateDyeGroup(f);   // plan step 62: the plates' dye ports, a switch of their own
 
     Group("Brush (left mouse button in the view)");
     {
@@ -1073,6 +1277,13 @@ void Water3DSourcesTab(Frame& f) {
         ui.water3DSourceVelX = d.water3DSourceVelX;
         ui.water3DSourceVelY = d.water3DSourceVelY;
         ui.water3DDyeOn = d.water3DDyeOn;
+        ui.water3DRigPlateDyeOn = d.water3DRigPlateDyeOn;   // plan step 62
+        for (int q = 0; q < 3; ++q) { ui.water3DRigPlateDyePlate[q] = d.water3DRigPlateDyePlate[q]; ui.water3DRigPlateDyeColour[q] = d.water3DRigPlateDyeColour[q]; }
+        ui.water3DRigPlateDyeWhere = d.water3DRigPlateDyeWhere;
+        ui.water3DRigPlateDyeYLoMM = d.water3DRigPlateDyeYLoMM;
+        ui.water3DRigPlateDyeYHiMM = d.water3DRigPlateDyeYHiMM;
+        ui.water3DRigPlateDyeSizeMM = d.water3DRigPlateDyeSizeMM;
+        ui.water3DRigPlateDyeRate = d.water3DRigPlateDyeRate;
         ui.water3DDyePortKind = d.water3DDyePortKind;
         ui.water3DDyeLines = d.water3DDyeLines;
         ui.water3DDyeStripeMM = d.water3DDyeStripeMM;
@@ -2063,7 +2274,9 @@ void DrawTabs(Frame& f, const char* workspaceName, TabFn scene, TabFn fluid, Tab
 // first 2.5 s, VIZIOR_UI_OPEN=all opens every header of the Advanced tab (headless frame grabs).
 //   water3d -> Scene | water3d-twophase -> Fluid, at "Air" | water3d-emitter -> Sources, at the nozzle |
 //   water3d-geyser -> Sources, at the geyser | water3d-ink, water3d-dye -> Sources, at the Ink / Dye group (2026-11-27) |
+//   water3d-plate-dye -> Sources, at the plates' dye ports (plan step 62) |
 //   water3d-inlet -> Sources, at the inlet's flow; water3d-rig -> Scene, at the rig's set-up (2026-11-29) |
+//   water3d-rig-straightener -> Scene, at the rig's flow straightener (2026-12-03) |
 //   water3d-view -> View | water3d-pressure, water3d-density ->
 //   Advanced with that header open.  VIZIOR_SETTINGS=grid -> Scene (the grid lives there now).
 void RequestInspectorFromEnv() {
@@ -2078,10 +2291,11 @@ void RequestInspectorFromEnv() {
         if (const char* v = std::getenv("VIZIOR_INSPECTOR_SECTION")) {
             r.any = true;
             r.anchor = v;
-            if (std::strcmp(v, "water3d") == 0 || std::strcmp(v, "water3d-rig") == 0) r.tab = kTabScene;
+            if (std::strcmp(v, "water3d") == 0 || std::strcmp(v, "water3d-rig") == 0 || std::strcmp(v, "water3d-rig-straightener") == 0) r.tab = kTabScene;
             else if (std::strcmp(v, "water3d-twophase") == 0) r.tab = kTabFluid;
             else if (std::strcmp(v, "water3d-emitter") == 0 || std::strcmp(v, "water3d-geyser") == 0 ||
-                     std::strcmp(v, "water3d-ink") == 0 || std::strcmp(v, "water3d-dye") == 0 || std::strcmp(v, "water3d-inlet") == 0) r.tab = kTabSources;
+                     std::strcmp(v, "water3d-ink") == 0 || std::strcmp(v, "water3d-dye") == 0 || std::strcmp(v, "water3d-inlet") == 0 ||
+                     std::strcmp(v, "water3d-plate-dye") == 0) r.tab = kTabSources;
             else if (std::strcmp(v, "water3d-view") == 0) r.tab = kTabView;
             else if (std::strncmp(v, "water3d-", 8) == 0) r.tab = kTabAdvanced;
         }

@@ -429,6 +429,148 @@ int main(int argc, char** argv) {
             if (df && !(sd[0] < 2.0 / std::sqrt(even) && lo[0] > 0.75 && hi[0] < 1.25 && std::fabs(m[1] - 1.0) < 0.03)) ++failures;
         }
     }
+    // ---- 2026-12-03 (bug scan P2-T1; review D-1): the open outlet.  A box of 12 x 8 x 6 water cells with a one-cell
+    // wall, the +x wall open (outlet cells behind the plane, inside the cross-section), u = U everywhere, and water
+    // that sinks in the last water column and in the outlet's column (v = -V above the floor, the floor's own faces
+    // 0): the flow of a drawdown towards an open end.  Four tracers start 0.1 cell before the plane, 0.001 to 0.3 cell
+    // over the floor.  Physics: each crosses the plane within one step (U dt = 0.25 cell) and has left.  The rules
+    // before 2026-12-03 put the lowest ones back at the floor's edge for ever (the check that this test can fail).
+    for (int rules = 0; rules < 2; ++rules) {
+        Grid og;
+        og.nx = 14; og.ny = 10; og.nz = 8;
+        og.dx = 0.002f; og.f = 2; og.fx = og.nx * 2; og.fy = og.ny * 2; og.fz = og.nz * 2; og.h = og.dx / 2.0f;
+        const int lo = 1, hx = og.nx - 1, hy = og.ny - 1, hz = og.nz - 1;
+        std::vector<uint8_t> flags((std::size_t)og.fx * og.fy * og.fz, water3d_dye::kSolid);
+        for (int k = 0; k < og.fz; ++k)
+            for (int j = 0; j < og.fy; ++j)
+                for (int i = 0; i < og.fx; ++i) {
+                    const int ci = i / 2, cj = j / 2, ck = k / 2;
+                    const bool cross = cj >= lo && cj < hy && ck >= lo && ck < hz;
+                    uint8_t t = water3d_dye::kSolid;
+                    if (cross && ci >= lo && ci < hx) t = water3d_dye::kFluid;
+                    else if (cross && ci >= hx) t = water3d_dye::kOutlet;
+                    flags[(std::size_t)i + (std::size_t)og.fx * ((std::size_t)j + (std::size_t)og.fy * k)] = t;
+                }
+        const float U = 0.5f * og.dx, V = 0.2f * og.dx, dt = 0.5f;   // cells per time unit, as review D-1's port
+        std::vector<float> su((std::size_t)(og.nx + 1) * og.ny * og.nz, U), sv((std::size_t)og.nx * (og.ny + 1) * og.nz, 0.0f), sw((std::size_t)og.nx * og.ny * (og.nz + 1), 0.0f);
+        for (int k = 0; k < og.nz; ++k)
+            for (int j = lo + 1; j <= og.ny; ++j)
+                for (int i = hx - 1; i < og.nx; ++i) sv[(std::size_t)i + (std::size_t)og.nx * ((std::size_t)j + (std::size_t)(og.ny + 1) * k)] = -V;
+        water3d_dye::WallBox wb;
+        wb.lo[0] = wb.lo[1] = wb.lo[2] = lo; wb.hi[0] = hx; wb.hi[1] = hy; wb.hi[2] = hz;
+        for (int a = 0; a < 3; ++a) wb.mirror[a][0] = wb.mirror[a][1] = 1;
+        wb.mirror[0][1] = 0;
+        wb.outletHigh = rules == 0 ? 1 : 0;
+        std::vector<float> u(su.size()), v(sv.size()), w(sw.size());
+        for (int k = 0; k < og.nz; ++k)
+            for (int j = 0; j < og.ny; ++j)
+                for (int i = 0; i <= og.nx; ++i) u[(std::size_t)i + (std::size_t)(og.nx + 1) * ((std::size_t)j + (std::size_t)og.ny * k)] = water3d_dye::mirroredFace(wb, su.data(), nullptr, 0, og.nx + 1, og.ny, i, j, k);
+        for (int k = 0; k < og.nz; ++k)
+            for (int j = 0; j <= og.ny; ++j)
+                for (int i = 0; i < og.nx; ++i) v[(std::size_t)i + (std::size_t)og.nx * ((std::size_t)j + (std::size_t)(og.ny + 1) * k)] = water3d_dye::mirroredFace(wb, sv.data(), nullptr, 1, og.nx, og.ny + 1, i, j, k);
+        for (int k = 0; k <= og.nz; ++k)
+            for (int j = 0; j < og.ny; ++j)
+                for (int i = 0; i < og.nx; ++i) w[(std::size_t)i + (std::size_t)og.nx * ((std::size_t)j + (std::size_t)og.ny * k)] = water3d_dye::mirroredFace(wb, sw.data(), nullptr, 2, og.nx, og.ny, i, j, k);
+        water3d_dye::TracerBox box;
+        box.lo[0] = box.lo[1] = box.lo[2] = (float)lo * og.dx;
+        box.hi[0] = (float)hx * og.dx; box.hi[1] = (float)hy * og.dx; box.hi[2] = (float)hz * og.dx;
+        box.legacy = rules == 0 ? 0 : 1;
+        const float over[4] = {0.001f, 0.004f, 0.02f, 0.3f};
+        int left = 0, lastStep = 0;
+        for (int q = 0; q < 4; ++q) {
+            float p[4] = {((float)hx - 0.1f) * og.dx, ((float)lo + over[q]) * og.dx, 0.5f * (float)og.nz * og.dx, 0.0f};
+            for (int n = 0; n < 200; ++n)
+                if (water3d_dye::moveTracer(og, u.data(), v.data(), w.data(), u.data(), v.data(), w.data(), flags.data(), nullptr, nullptr, 0.0f, 1, 0.0f, box, dt, p) == 1) {
+                    ++left; lastStep = std::max(lastStep, n + 1);
+                    break;
+                }
+        }
+        std::printf("DYE_TEST_OUTLET rules=%s tracers=4 left_through_the_outlet=%d latest_step=%d (physics: 4, within 1 step)%s\n",
+                    rules == 0 ? "2026-12-03" : "before", left, lastStep, rules == 0 ? "" : "  [the defect: must NOT be 4]");
+        if (rules == 0 && !(left == 4 && lastStep <= 2)) ++failures;
+        if (rules == 1 && left == 4) ++failures;   // the test must be able to fail
+    }
+    // ---- 2026-12-03 (bug scan P2-T1; review D-2): the closed part of an inlet's wall.  A box of 24 x 40 x 8 water
+    // cells, the low x wall an inlet's wall (one inflow column far away at the top), and the stagnation flow
+    // u = -a (x - x_wall), v = a (y - y_c) against it (divergence-free on the grid; the wall's own face is 0).  The whole
+    // box starts full of tracers, 216 per water cell.  Physics: a divergence-free flow keeps the tracers' density, so
+    // after a time 2 / a (the water next to the wall was squeezed e^2 = 7.4 times towards it) the layer within 0.1 cell
+    // of the wall, 5 cells either side of y_c, still holds 1 x its share.  The rule before 2026-12-03 lets 1/8 of the
+    // first face's speed through the wall plane and the tracers collect there.
+    for (int rules = 0; rules < 2; ++rules) {
+        Grid ig;
+        ig.nx = 26; ig.ny = 42; ig.nz = 10;
+        ig.dx = 0.002f; ig.f = 2; ig.fx = ig.nx * 2; ig.fy = ig.ny * 2; ig.fz = ig.nz * 2; ig.h = ig.dx / 2.0f;
+        const int lo = 1, hx = ig.nx - 1, hy = ig.ny - 1, hz = ig.nz - 1;
+        std::vector<uint8_t> flags((std::size_t)ig.fx * ig.fy * ig.fz, water3d_dye::kSolid);
+        for (int k = 2 * lo; k < 2 * hz; ++k)
+            for (int j = 2 * lo; j < 2 * hy; ++j)
+                for (int i = 2 * lo; i < 2 * hx; ++i) flags[(std::size_t)i + (std::size_t)ig.fx * ((std::size_t)j + (std::size_t)ig.fy * k)] = water3d_dye::kFluid;
+        const float a = 1.0f, yc = 0.5f * (float)ig.ny * ig.dx, dt = 0.05f;
+        std::vector<float> su((std::size_t)(ig.nx + 1) * ig.ny * ig.nz, 0.0f), sv((std::size_t)ig.nx * (ig.ny + 1) * ig.nz, 0.0f), sw((std::size_t)ig.nx * ig.ny * (ig.nz + 1), 0.0f);
+        for (int k = 0; k < ig.nz; ++k)
+            for (int j = 0; j < ig.ny; ++j)
+                for (int i = lo; i <= ig.nx; ++i) su[(std::size_t)i + (std::size_t)(ig.nx + 1) * ((std::size_t)j + (std::size_t)ig.ny * k)] = -a * (float)(i - lo) * ig.dx;
+        for (int k = 0; k < ig.nz; ++k)
+            for (int j = 0; j <= ig.ny; ++j)
+                for (int i = 0; i < ig.nx; ++i) sv[(std::size_t)i + (std::size_t)ig.nx * ((std::size_t)j + (std::size_t)(ig.ny + 1) * k)] = a * ((float)j * ig.dx - yc);
+        // the one inflow face that makes this wall "the inlet's wall": top corner, far from the window that is measured
+        su[(std::size_t)lo + (std::size_t)(ig.nx + 1) * ((std::size_t)(hy - 1) + (std::size_t)ig.ny * (std::size_t)(hz - 1))] = 0.01f;
+        water3d_dye::WallBox wb;
+        wb.lo[0] = wb.lo[1] = wb.lo[2] = lo; wb.hi[0] = hx; wb.hi[1] = hy; wb.hi[2] = hz;
+        for (int q = 0; q < 3; ++q) wb.mirror[q][0] = wb.mirror[q][1] = 1;
+        wb.mirror[1][0] = wb.mirror[1][1] = 0;   // the flow leaves through the y ends (not judged)
+        wb.mirror[0][1] = 0;                     // and comes in through the far x end
+        wb.inletLow = 1;
+        if (rules == 1) wb.mirror[0][0] = 0;     // before 2026-12-03: the whole wall copies its plane face
+        std::vector<float> u(su.size()), v(sv.size()), w(sw.size());
+        for (int k = 0; k < ig.nz; ++k)
+            for (int j = 0; j < ig.ny; ++j)
+                for (int i = 0; i <= ig.nx; ++i) u[(std::size_t)i + (std::size_t)(ig.nx + 1) * ((std::size_t)j + (std::size_t)ig.ny * k)] = water3d_dye::mirroredFace(wb, su.data(), nullptr, 0, ig.nx + 1, ig.ny, i, j, k);
+        for (int k = 0; k < ig.nz; ++k)
+            for (int j = 0; j <= ig.ny; ++j)
+                for (int i = 0; i < ig.nx; ++i) v[(std::size_t)i + (std::size_t)ig.nx * ((std::size_t)j + (std::size_t)(ig.ny + 1) * k)] = water3d_dye::mirroredFace(wb, sv.data(), nullptr, 1, ig.nx, ig.ny + 1, i, j, k);
+        for (int k = 0; k <= ig.nz; ++k)
+            for (int j = 0; j < ig.ny; ++j)
+                for (int i = 0; i < ig.nx; ++i) w[(std::size_t)i + (std::size_t)ig.nx * ((std::size_t)j + (std::size_t)ig.ny * k)] = water3d_dye::mirroredFace(wb, sw.data(), nullptr, 2, ig.nx, ig.ny, i, j, k);
+        // the two rules as numbers: the face behind the closed wall, and the face behind the inflow face
+        const float behindClosed = u[(std::size_t)(lo - 1) + (std::size_t)(ig.nx + 1) * ((std::size_t)(ig.ny / 2) + (std::size_t)ig.ny * (std::size_t)(ig.nz / 2))];
+        const float firstWater = su[(std::size_t)(lo + 1) + (std::size_t)(ig.nx + 1) * ((std::size_t)(ig.ny / 2) + (std::size_t)ig.ny * (std::size_t)(ig.nz / 2))];
+        const float behindInflow = u[(std::size_t)(lo - 1) + (std::size_t)(ig.nx + 1) * ((std::size_t)(hy - 1) + (std::size_t)ig.ny * (std::size_t)(hz - 1))];
+        water3d_dye::TracerBox box;
+        box.lo[0] = box.lo[1] = box.lo[2] = (float)lo * ig.dx;
+        box.hi[0] = (float)hx * ig.dx; box.hi[1] = (float)hy * ig.dx; box.hi[2] = (float)hz * ig.dx;
+        box.legacy = rules;
+        const int M3 = 3;
+        const float sp = ig.h / (float)M3;
+        std::vector<float> tr;
+        for (int kk = 2 * lo * M3; kk < 2 * hz * M3; ++kk)
+            for (int jj = 2 * lo * M3; jj < 2 * hy * M3; ++jj)
+                for (int ii = 2 * lo * M3; ii < 2 * hx * M3; ++ii) {
+                    const uint32_t col = (uint32_t)(ii + (ig.fx * M3) * (jj + (ig.fy * M3) * kk));
+                    tr.push_back(((float)ii + water3d_dye::hash01(col, 1u)) * sp); tr.push_back(((float)jj + water3d_dye::hash01(col, 2u)) * sp);
+                    tr.push_back(((float)kk + water3d_dye::hash01(col, 3u)) * sp); tr.push_back(0.0f);
+                }
+        const int steps = (int)std::lround(2.0 / (a * dt));
+        for (int n = 0; n < steps; ++n)
+            for (std::size_t q = 0; q + 3 < tr.size(); q += 4)
+                (void)water3d_dye::moveTracer(ig, u.data(), v.data(), w.data(), u.data(), v.data(), w.data(), flags.data(), nullptr, nullptr, 0.0f, 1, 0.0f, box, dt, &tr[q]);
+        const float xw = (float)lo * ig.dx, depth = 0.1f * ig.dx, half = 5.0f * ig.dx;
+        long long inLayer = 0, onPlane = 0;
+        for (std::size_t q = 0; q + 3 < tr.size(); q += 4) {
+            if (std::fabs(tr[q + 1] - yc) >= half) continue;
+            if (tr[q] - xw < depth) ++inLayer;
+            if (tr[q] - xw < 2.5e-3f * ig.h) ++onPlane;
+        }
+        const double even = 216.0 * 0.1 * 10.0 * (double)(hz - lo);   // tracers per water cell x the layer's volume in water cells
+        const double density = (double)inLayer / even;
+        std::printf("DYE_TEST_INLET_WALL rules=%s face_behind_closed_wall_over_first_water_face=%.4f (mirror: -1) face_behind_inflow_face=%.4f (the inflow: 0.0100) "
+                    "wall_layer_density=%.4f (physics: 1; chance alone +-%.3f) tracers_on_the_wall_plane=%lld of %.0f%s\n",
+                    rules == 0 ? "2026-12-03" : "before", firstWater != 0.0f ? behindClosed / firstWater : 0.0f, behindInflow, density, 1.0 / std::sqrt(even), onPlane, even,
+                    rules == 0 ? "" : "  [the defect: density must be over 1.10]");
+        if (rules == 0 && !(std::fabs(density - 1.0) < 0.08 && std::fabs(behindInflow - 0.01f) < 1.0e-6f && std::fabs(behindClosed / firstWater + 1.0f) < 1.0e-5f)) ++failures;
+        if (rules == 1 && !(density > 1.10)) ++failures;   // the test must be able to fail
+    }
     std::printf("DYE_TEST_RESULT %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

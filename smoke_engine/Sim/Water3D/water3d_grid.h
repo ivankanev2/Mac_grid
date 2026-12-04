@@ -197,6 +197,7 @@ inline void MACWater3D::particleToGrid() {
     using water3d_internal::QuadraticStencil;
 
     const bool apic = params.useAPIC;
+    const bool edgeTrue = params.transferEdgeTruePositions;   // 2026-12-01 (off: as before)
 
     // Scatter one velocity component of one particle onto its 27-face stencil.
     auto scatterFace = [&](const Particle& p,
@@ -210,13 +211,16 @@ inline void MACWater3D::particleToGrid() {
         for (int c = 0; c < 3; ++c) {
             const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
             const float pzFace = ((float)kk + L.oz) * dx;
+            if (edgeTrue && kk != s.base[2] + c) continue;   // Params::transferEdgeTruePositions: no node past the edge (as the card)
             for (int b = 0; b < 3; ++b) {
                 const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
                 const float pyFace = ((float)jj + L.oy) * dx;
+                if (edgeTrue && jj != s.base[1] + b) continue;
                 const float wyz = s.wy[b] * s.wz[c];
                 for (int a = 0; a < 3; ++a) {
                     const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
                     const float pxFace = ((float)ii + L.ox) * dx;
+                    if (edgeTrue && ii != s.base[0] + a) continue;
                     const int id = L.index(ii, jj, kk);
                     const float open = water3dGridFaceOpenSample(faceOpen, id);
                     if (open <= 0.0f) continue;
@@ -930,7 +934,7 @@ inline void MACWater3D::extrapolateMacField(std::vector<float>& fu, std::vector<
         // faces an SDF solid closes are filled (then constrained), never held
         if (sdfSolidsPresent) {
             const int id = (axis == 0) ? idxU(i, j, k) : (axis == 1) ? idxV(i, j, k) : idxW(i, j, k);
-            if (sdfClosedFace(axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen, id)) return true;
+            if (sdfClosedFace(axis == 0 ? uFaceOpen : axis == 1 ? vFaceOpen : wFaceOpen, id)) return !boxPlaneFaceHeld(axis, i, j, k);
         }
         return !water3d_internal::faceHeldAtZero(water3d_internal::classifyFace(axis, i, j, k, nx, ny, nz, openTop, solidAt), freeSlip);
     };
@@ -1055,17 +1059,18 @@ inline void MACWater3D::sampleApic(Particle& p, const std::vector<float>& fu, co
     auto gather = [&](const FaceLattice& L, const std::vector<float>& field, const std::vector<float>& faceOpen,
                       float& outPic, float& outC0, float& outC1, float& outC2) {
         const QuadraticStencil s = water3d_internal::quadraticStencil(L, p.x, p.y, p.z, dx);
+        const bool edgeTrue = params.transferEdgeTruePositions;   // 2026-12-01: the moment at the true node position
         float pic = 0.0f, sumDx = 0.0f, sumDy = 0.0f, sumDz = 0.0f;
         for (int c = 0; c < 3; ++c) {
             const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
-            const float pzFace = ((float)kk + L.oz) * dx;
+            const float pzFace = ((float)(edgeTrue ? s.base[2] + c : kk) + L.oz) * dx;
             for (int b = 0; b < 3; ++b) {
                 const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
-                const float pyFace = ((float)jj + L.oy) * dx;
+                const float pyFace = ((float)(edgeTrue ? s.base[1] + b : jj) + L.oy) * dx;
                 const float wyz = s.wy[b] * s.wz[c];
                 for (int a = 0; a < 3; ++a) {
                     const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
-                    const float pxFace = ((float)ii + L.ox) * dx;
+                    const float pxFace = ((float)(edgeTrue ? s.base[0] + a : ii) + L.ox) * dx;
                     const int id = L.index(ii, jj, kk);
                     const float wght = s.wx[a] * wyz;
                     const float faceVal = field[(std::size_t)id] * water3dGridFaceOpenSample(faceOpen, id);
@@ -1114,16 +1119,17 @@ inline void MACWater3D::gridToParticles() {
         float sumDx = 0.0f;
         float sumDy = 0.0f;
         float sumDz = 0.0f;
+        const bool edgeTrue = params.transferEdgeTruePositions;   // 2026-12-01: the moment at the true node position
         for (int c = 0; c < 3; ++c) {
             const int kk = water3d_internal::clampi(s.base[2] + c, 0, L.sz - 1);
-            const float pzFace = ((float)kk + L.oz) * dx;
+            const float pzFace = ((float)(edgeTrue ? s.base[2] + c : kk) + L.oz) * dx;
             for (int b = 0; b < 3; ++b) {
                 const int jj = water3d_internal::clampi(s.base[1] + b, 0, L.sy - 1);
-                const float pyFace = ((float)jj + L.oy) * dx;
+                const float pyFace = ((float)(edgeTrue ? s.base[1] + b : jj) + L.oy) * dx;
                 const float wyz = s.wy[b] * s.wz[c];
                 for (int a = 0; a < 3; ++a) {
                     const int ii = water3d_internal::clampi(s.base[0] + a, 0, L.sx - 1);
-                    const float pxFace = ((float)ii + L.ox) * dx;
+                    const float pxFace = ((float)(edgeTrue ? s.base[0] + a : ii) + L.ox) * dx;
                     const int id = L.index(ii, jj, kk);
                     const float open = water3dGridFaceOpenSample(faceOpen, id);
                     const float wght = s.wx[a] * wyz;

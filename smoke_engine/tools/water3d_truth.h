@@ -17,6 +17,7 @@
 // The full description is in run.json ("arrays") and in the step-15 report.
 
 #include "Sim/mac_water3d.h"
+#include "Sim/Water3D/water3d_params_list.h"   // W3D_PARAMS_LIST: every Params field by name (2026-12-03)
 
 #include <algorithm>
 #include <cctype>
@@ -306,29 +307,8 @@ inline bool writeText(const std::filesystem::path& path, const std::string& text
 }
 
 // ---------------------------------------------------------------- every MACWater3D::Params field, by name
-// The list must follow the struct (Sim/mac_water3d.h) field by field; ParamsMirror below fails to compile when a
-// field was added or removed without this list (a bool added into existing padding would slip through: check the
-// list when the struct changes).
-#define W3D_TRUTH_PARAMS(X) \
-    X(f, waterDissipation) X(f, gravity) X(f, velDamping) X(f, referenceBoxSize) X(f, gravityStepLimit) X(f, viscosity) \
-    X(b, viscosityWallOnFace) X(b, viscositySlipWalls) X(f, frictionThetaMin) X(b, viscosityConverge) X(f, viscosityRelTol) \
-    X(f, viscosityAbsTol) X(i, viscosityMaxIters) X(i, viscosityCheckSweeps) X(f, flipBlend) X(f, flipBlendRefTime) \
-    X(f, pressureReflection) X(f, transferCompensation) X(b, pressureReflectionGravityMove) X(i, transferCompensationIters) X(b, transferCompensationGhosts) \
-    X(f, transferCompensationCutCells) X(i, transferCompensationSurfaceBand) X(b, transferCompensationThinOnly) X(f, transferCompensationMaxShare) X(b, particlesToWalls) X(b, liquidSurfaceByFraction) X(b, wallGhostMirror) X(b, filmFloorPressure) X(b, filmFloorFriction) X(f, filmContactAngleDeg) X(f, rimSpillHeight) X(b, reseedAffine) X(b, viscosityPressurePredictor) \
-    X(i, subgridModel) X(f, subgridConstant) X(f, subgridMaxCfl) \
-    X(i, particlesPerCell) X(i, borderThickness) X(i, maxParticles) X(i, maskDilations) X(i, extrapolationIters) \
-    X(i, pressureIters) X(i, pressureMGVCycles) X(i, pressureMGCoarseIters) X(i, diffuseIters) X(i, pressureSolverMode) \
-    X(i, reseedRelaxIters) X(i, reseedInterval) X(f, pressureTol) X(f, pressureOmega) X(f, pressureMGOmega) \
-    X(b, pressureMGKeepSurface) X(b, pressureFlexibleCG) X(f, pressureMGRelativeTol) X(f, diffuseOmega) \
-    X(f, reseedRelaxStrength) X(b, openTop) X(b, liquidFillsBox) X(b, outletPlusX) X(b, useAPIC) X(b, freeSlipWalls) \
-    X(b, ghostFluidSurface) X(b, densityProjection) X(f, densityRelaxTime) X(f, densityDeadBand) X(f, densityMaxError) \
-    X(b, inflowParticlesToFace) X(b, densityCorrectsPositions) X(b, densityMeanWithOutlet) X(f, densityMeanOutletBand) \
-    X(b, twoPhase) X(f, liquidDensity) X(f, airDensity) X(f, surfaceTension) X(f, twoPhaseParticleRadius) \
-    X(f, twoPhaseEscapeRadius) X(b, twoPhaseBumping) X(f, twoPhaseCarveRadius) X(b, twoPhaseVolumeControl) \
-    X(f, twoPhaseVolumeGain) X(f, twoPhaseVolumeRefDt) X(f, twoPhaseAirMaxSpeed) X(b, twoPhaseLiquidInterface) \
-    X(b, twoPhaseLiquidFaces) X(b, twoPhasePhaseCoefficients) X(b, twoPhaseRefillLiquid) X(f, twoPhaseRefillClearance) \
-    X(b, twoPhasePocketVolume) X(f, twoPhasePocketRelaxTime) X(f, twoPhasePocketMinCells) X(b, emitterCoveredInflow) \
-    X(b, twoPhaseUseMultigrid) X(i, twoPhasePCGIters)
+// The list is W3D_PARAMS_LIST in Sim/Water3D/water3d_params_list.h (shared with --param and the viewer since 2026-12-03).
+#define W3D_TRUTH_PARAMS(X) W3D_PARAMS_LIST(X)   // the list itself: Sim/Water3D/water3d_params_list.h (2026-12-03)
 
 struct ParamsMirror {
 #define W3D_TRUTH_MIRROR(t, n) decltype(MACWater3D::Params::n) n;
@@ -365,6 +345,34 @@ inline int paramsFromJson(const J& o, MACWater3D::Params& p, std::string& change
 #undef W3D_TRUTH_IN_i
 #undef W3D_TRUTH_IN_b
     return diff;
+}
+
+// Two records' sections compared where both have a value (2026-12-04, the rig's --rerun): false, with the first place in
+// `where`, when a value both hold differs (a number by its text, as written).  A key only one of them has is counted, not
+// a difference: a newer writer adds keys.  `skip`: keys that hold a result of the run, not its set-up.
+inline bool sameWhereBoth(const J& a, const J& b, const std::string& path, std::string& where, int& onlyA, int& onlyB,
+                          const std::vector<std::string>* skip = nullptr) {
+    if (a.t != b.t) { where = path; return false; }
+    if (a.t == J::T::Obj) {
+        for (const auto& kv : a.o) {
+            if (skip != nullptr && std::find(skip->begin(), skip->end(), kv.first) != skip->end()) continue;
+            const J* other = b.get(kv.first);
+            if (!other) { ++onlyA; continue; }
+            if (!sameWhereBoth(kv.second, *other, path + "." + kv.first, where, onlyA, onlyB, skip)) return false;
+        }
+        for (const auto& kv : b.o) if (!a.get(kv.first)) ++onlyB;
+        return true;
+    }
+    if (a.t == J::T::Arr) {
+        if (a.a.size() != b.a.size()) { where = path + " (length)"; return false; }
+        for (std::size_t q = 0; q < a.a.size(); ++q)
+            if (!sameWhereBoth(a.a[q], b.a[q], path + "[" + std::to_string(q) + "]", where, onlyA, onlyB, skip)) return false;
+        return true;
+    }
+    if (a.t == J::T::Bool) { if (a.b != b.b) { where = path; return false; } return true; }
+    if (a.t == J::T::Null) return true;
+    if (a.s != b.s) { where = path; return false; }
+    return true;
 }
 
 // ---------------------------------------------------------------- float16 (round to nearest even)

@@ -383,6 +383,39 @@ inline void MACWater3D::updateStats(float stepMs) {
     for (float value : u) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
     for (float value : v) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
     for (float value : w) lastStats.maxSpeed = std::max(lastStats.maxSpeed, std::fabs(value));
+    // Non-finite faces (fault(), 2026-12-03): std::max above skips a NaN, so they are counted on their own.
+    long long nonFiniteFaces = 0;
+    for (float value : u) if (!std::isfinite(value)) ++nonFiniteFaces;
+    for (float value : v) if (!std::isfinite(value)) ++nonFiniteFaces;
+    for (float value : w) if (!std::isfinite(value)) ++nonFiniteFaces;
+    // Params::stepSpeedWaterFaces (2026-12-02): the fastest face of a liquid cell or of a cell next to one
+    lastStats.maxWaterFaceSpeed = lastStats.maxSpeed;
+    if (params.stepSpeedWaterFaces && !params.twoPhase && liquid.size() == (std::size_t)nx * ny * nz) {
+        std::vector<uint8_t> nearW(liquid.size(), 0);
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    if (!liquid[(std::size_t)idxCell(i, j, k)]) continue;
+                    for (int c = std::max(0, k - 1); c <= std::min(nz - 1, k + 1); ++c)
+                        for (int b = std::max(0, j - 1); b <= std::min(ny - 1, j + 1); ++b)
+                            for (int a = std::max(0, i - 1); a <= std::min(nx - 1, i + 1); ++a) nearW[(std::size_t)idxCell(a, b, c)] = 1;
+                }
+        auto nearAt = [&](int i, int j, int k) { return i >= 0 && j >= 0 && k >= 0 && i < nx && j < ny && k < nz && nearW[(std::size_t)idxCell(i, j, k)]; };
+        float m = 0.0f;
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i <= nx; ++i)
+                    if (nearAt(i - 1, j, k) || nearAt(i, j, k)) m = std::max(m, std::fabs(u[(std::size_t)idxU(i, j, k)]));
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j <= ny; ++j)
+                for (int i = 0; i < nx; ++i)
+                    if (nearAt(i, j - 1, k) || nearAt(i, j, k)) m = std::max(m, std::fabs(v[(std::size_t)idxV(i, j, k)]));
+        for (int k = 0; k <= nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i)
+                    if (nearAt(i, j, k - 1) || nearAt(i, j, k)) m = std::max(m, std::fabs(w[(std::size_t)idxW(i, j, k)]));
+        lastStats.maxWaterFaceSpeed = m;
+    }
     lastStats.twoPhaseActive = params.twoPhase;
     if (params.twoPhase) {
         // The air field counts towards the CFL speed.
@@ -394,15 +427,23 @@ inline void MACWater3D::updateStats(float stepMs) {
         // RMS speed of the liquid particles; the air phase is reported apart.
         double sumSq = 0.0, sumSqAir = 0.0;
         long long nLiquid = 0, nAir = 0;
+        float maxSq = 0.0f;   // Stats::maxParticleSpeed (2026-12-03)
         for (const Particle& p : particles) {
             const double s2 = (double)(p.u * p.u + p.v * p.v + p.w * p.w);
             if (p.phase == kPhaseAir) { sumSqAir += s2; ++nAir; }
-            else { sumSq += s2; ++nLiquid; }
+            else { sumSq += s2; ++nLiquid; if ((float)s2 > maxSq) maxSq = (float)s2; }
         }
+        lastStats.maxParticleSpeed = std::sqrt(maxSq);
+        lastStats.maxParticleMoveSpeed = std::sqrt(std::max(0.0f, stepMaxMoveSq));
         lastStats.rmsParticleSpeed = (nLiquid > 0) ? (float)std::sqrt(sumSq / (double)nLiquid) : 0.0f;
         lastStats.rmsAirSpeed = (nAir > 0) ? (float)std::sqrt(sumSqAir / (double)nAir) : 0.0f;
         lastStats.liquidParticleCount = (int)nLiquid;
         lastStats.airParticleCount = (int)nAir;
+        // fault() (2026-12-03): a non-finite face or particle velocity stops the run with a message
+        if (nonFiniteFaces > 0 || !std::isfinite(sumSq) || !std::isfinite(sumSqAir)) {
+            raiseFault(Fault::NonFinite, "CPU solver: " + std::to_string(nonFiniteFaces) + " non-finite velocity faces, particle speed sum " +
+                                         ((std::isfinite(sumSq) && std::isfinite(sumSqAir)) ? "finite" : "non-finite"));
+        }
     }
     lastStats.liquidVolume = liquidVolumeLast;
     lastStats.liquidVolumeTarget = liquidVolumeTargetLast;

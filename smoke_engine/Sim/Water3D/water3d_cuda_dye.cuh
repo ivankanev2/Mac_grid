@@ -512,7 +512,7 @@ bool dyeTracerStepDevice(MACWater3DCudaBackend* b, MACWater3D& sim, float dt) {
     if (df || flux) {   // the tracers' copy: velocity x open face fraction (the volume flux), and the wall cells' faces the
                         // mirror image of the water beside the wall (d->um.. are free until the mean below)
         water3d_dye::WallBox wb = sim.dyeWallBox();
-        if (!df) for (int a = 0; a < 3; ++a) { wb.mirror[a][0] = wb.mirror[a][1] = 0; wb.inletLow = 0; }
+        if (!df) for (int a = 0; a < 3; ++a) { wb.mirror[a][0] = wb.mirror[a][1] = 0; wb.inletLow = 0; wb.outletHigh = 0; }
         W3D_CUDA_TRY(b, cudaMemcpyAsync(d->um, d->u, (std::size_t)d->uCount * sizeof(float), cudaMemcpyDeviceToDevice));
         W3D_CUDA_TRY(b, cudaMemcpyAsync(d->vm, d->v, (std::size_t)d->vCount * sizeof(float), cudaMemcpyDeviceToDevice));
         W3D_CUDA_TRY(b, cudaMemcpyAsync(d->wm, d->w, (std::size_t)d->wCount * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -535,6 +535,7 @@ bool dyeTracerStepDevice(MACWater3DCudaBackend* b, MACWater3D& sim, float dt) {
     W3D_CUDA_TRY(b, cudaMemcpy(d->trFreeCount, &fc, sizeof(int), cudaMemcpyHostToDevice));
     water3d_dye::TracerBox box;
     sim.dyeTracerBox(box.lo, box.hi);
+    box.legacy = sim.dyeWallsBefore ? 1 : 0;
     // dyeFreeSurface (2026-11-29): the step's liquid cells and the per-colour count of tracers that left the water
     const bool freeSurface = sim.dyeFreeSurface && b->d_liquid != nullptr;
     if (freeSurface) {

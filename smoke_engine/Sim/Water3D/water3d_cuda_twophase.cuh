@@ -3453,7 +3453,7 @@ bool reseedTwoPhaseDevice(MACWater3DCudaBackend* b, MACWater3D& sim, int& liquid
                 nullptr, nullptr, nullptr, b->d_relaxMask,
                 b->nx, b->ny, b->nz, b->dx, ppc, lowBand, sim.stepCounter, b->d_particleCell, b->d_particleRank, b->d_reseedPlan,
                 nullptr, -1, nullptr,   // two-phase: no ink transfer (out of scope, plan step 9)
-                nullptr, nullptr, nullptr);   // no Params::reseedAffine
+                nullptr, nullptr, nullptr, false);   // no Params::reseedAffine
             tpThinPlanKernel<<<gridFor(n), kThreads>>>(b->d_binCountL, b->d_reseedPlan, n, b->d_binKillL);
             win.killL = b->d_binKillL;
             win.highBandL = 0;

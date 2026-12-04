@@ -111,7 +111,10 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i <= nx; ++i) {
                 const int faceId = idxU(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(uFaceOpen, faceId) <= 0.0f);
-                if (sdfClosedFace(uFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
+                if (sdfClosedFace(uFaceOpen, faceId)) {   // SDF solids: constrained, not held, except on a box wall's plane (Params::solidBoxFacesHeld)
+                    if (boxPlaneFaceHeld(0, i, j, k)) u[(std::size_t)faceId] = 0.0f;
+                    continue;
+                }
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(0, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     u[(std::size_t)faceId] = 0.0f;
@@ -125,7 +128,10 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxV(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(vFaceOpen, faceId) <= 0.0f);
-                if (sdfClosedFace(vFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
+                if (sdfClosedFace(vFaceOpen, faceId)) {
+                    if (boxPlaneFaceHeld(1, i, j, k)) v[(std::size_t)faceId] = 0.0f;
+                    continue;
+                }
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(1, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     v[(std::size_t)faceId] = 0.0f;
@@ -139,7 +145,10 @@ inline void MACWater3D::applyBoundary() {
             for (int i = 0; i < nx; ++i) {
                 const int faceId = idxW(i, j, k);
                 const bool closed = partial && (water3dFaceOpenClamped(wFaceOpen, faceId) <= 0.0f);
-                if (sdfClosedFace(wFaceOpen, faceId)) continue;   // SDF solids: constrained, never held
+                if (sdfClosedFace(wFaceOpen, faceId)) {
+                    if (boxPlaneFaceHeld(2, i, j, k)) w[(std::size_t)faceId] = 0.0f;
+                    continue;
+                }
                 if (closed || water3d_internal::faceHeldAtZero(
                         water3d_internal::classifyFace(2, i, j, k, nx, ny, nz, params.openTop, solidAt), params.freeSlipWalls)) {
                     w[(std::size_t)faceId] = 0.0f;
@@ -147,6 +156,10 @@ inline void MACWater3D::applyBoundary() {
             }
         }
     }
-    // Inflow faces of the emitters carry their prescribed velocity.
-    if (!emitterBC.faceIndex.empty()) applyEmitterFaces(u, v, w);
+    // Inflow faces of the emitters carry their prescribed velocity.  Not in the density correction's solve
+    // (solveDensityCorrection: u, v, w are then the CORRECTION field, whose inflow faces are 0, as the card's are).
+    // Before 2026-12-04 the CPU wrote the inflow velocity into the correction field too, and with
+    // Params::densityCorrectsPositions every particle within a cell of an inflow face was moved by up to one extra
+    // inflow step per step (review G, difference 8; MACWater3D::correctionKeepsInflowFaces gives that back for the test).
+    if (!emitterBC.faceIndex.empty() && !(projectionDensityOnly && !correctionKeepsInflowFaces)) applyEmitterFaces(u, v, w);
 }

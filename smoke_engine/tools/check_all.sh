@@ -628,8 +628,10 @@ H1=$($W --scene channel --inlet 1 --backend cpu --time 0.4 --fps 10 --plate-fric
 H2=$($W --scene slot --slot-angle 30 --backend cpu --viscosity-x 100 --time 1 --fps 10 --plate-friction 0 --inlet-density-fix 0 --solver-fixes 0 --hash 1 --state 0 --pictures 0 --quiet 1 --out "$OUT/run_hash_sl" 2>&1 | grep -E "^HASH" | cut -d" " -f2-3)
 H3=$($W --scene glass --backend cpu --time 0.2 --fps 10 --hash 1 --state 0 --pictures 0 --quiet 1 --out "$OUT/run_hash_gl" 2>&1 | grep -E "^HASH" | cut -d" " -f2-3)
 H4=$($W --scene glass --backend cpu --time 0.2 --fps 10 --hash 1 --break friction_all_solids --state 0 --pictures 0 --quiet 1 --out "$OUT/run_hash_gb" 2>&1 | grep -E "^HASH" | cut -d" " -f2-3)
+# H3 (glass) re-recorded 2026-12-04: the CPU pressure solve no longer re-applies a stale warm start when the right-hand
+# side is under the tolerance (bug scan P2-N1; was particles=1fb1d41d2ff1f32b grid=4fe630bc5489f5ed).  H1, H2 unchanged.
 if [ "$H1" = "particles=db766ea7c4af19d8 grid=7f429b835eaed54d" ] && [ "$H2" = "particles=19a43cf163cc34c0 grid=eec102070abf5201" ] \
-   && [ "$H3" = "particles=1fb1d41d2ff1f32b grid=4fe630bc5489f5ed" ] && [ -n "$H4" ] && [ "$H4" != "$H3" ]; then
+   && [ "$H3" = "particles=c5297214fc54cb10 grid=d55bda2113783638" ] && [ -n "$H4" ] && [ "$H4" != "$H3" ]; then
   row "friction off: as before (CPU, bits)" PASS "channel, slot, glass identical to the recorded hashes; friction_all_solids: glass differs"
 else
   row "friction off: as before (CPU, bits)" FAIL "channel ${H1:-?}, slot ${H2:-?}, glass ${H3:-?}, all_solids ${H4:-?} (run_hash_*)"
@@ -724,9 +726,11 @@ $W --scene plate --cyl-d-mm 26 --plate-angle 60 --plate-thick-mm 4 --time 10 --f
 fpm=$(num max_speed_m_s "$OUT/fix_plate.log"); fpc=$(grep "^CHANNEL" "$OUT/fix_plate.log" | grep -o -E "crossings=[0-9]+" | cut -d= -f2)
 H7=$($W --scene channel --inlet 1 --backend cpu --time 0.4 --fps 10 --hash 1 --state 0 --pictures 0 --quiet 1 --out "$OUT/run_hash_ch14" 2>&1 | grep -E "^HASH" | cut -d" " -f2-3)
 H8=$($W --scene slot --slot-angle 30 --backend cpu --viscosity-x 100 --time 1 --fps 10 --hash 1 --state 0 --pictures 0 --quiet 1 --out "$OUT/run_hash_sl14" 2>&1 | grep -E "^HASH" | cut -d" " -f2-3)
+# H7, H8 re-recorded 2026-12-04: the CPU's density-correction field no longer carries the inflow velocity on the inflow
+# faces (review G, difference 8; row 8ov-h).  Were 7877e97b3814f741 / a5c8c7989dbff541 and 1a201c9f99359d20 / 28fe08fdb553d55b.
 if awk -v q="${fpq:-0}" -v o="${fpo:-1}" -v b="${fsb:-1}" -v x="${fsx:-0}" -v m="${fpm:-9}" \
      'function ab(v) { return v < 0 ? -v : v } BEGIN{ exit !(ab(q - 1) <= 0.01 && ab(o - 1) > 0.01 && b <= 0.02 && x > 0.02 && m > 0 && m <= 0.1) }' \
-   && [ "${fpc:-1}" = "0" ] && [ "$H7" = "particles=7877e97b3814f741 grid=a5c8c7989dbff541" ] && [ "$H8" = "particles=1a201c9f99359d20 grid=28fe08fdb553d55b" ]; then
+   && [ "${fpc:-1}" = "0" ] && [ "$H7" = "particles=9a599c5d539d9580 grid=df170291e229d3ef" ] && [ "$H8" = "particles=4ff4205588afc46b grid=64a9af6baa1fd17e" ]; then
   row "fixes after step 14" PASS "pipe flux $fpq Q (without $fpo); plate flow 100 x water at 20 ms: bins $fsb (limit 0.02; predictor + reflection off $fsx); thin plate 10 s: fastest $fpm m/s (limit 0.1 = 5 x 2 cm/s), 0 through; CPU hashes as recorded"
 else
   row "fixes after step 14" FAIL "pipe ${fpq:-?} (without ${fpo:-?}); slot 20 ms bins ${fsb:-?}, off ${fsx:-?}; plate fastest ${fpm:-?} through ${fpc:-?}; hashes ${H7:-?} / ${H8:-?} (fix_*.log, run_hash_*14)"
@@ -929,6 +933,153 @@ if awk -v d="${fd2:-0}" -v o="${fo2:-0}" -v s="${fs2:-999999}" -v v="${fv2:-1}" 
   row "rig: start full, out = in, nothing leaks" PASS "delivered $fd2 L, out $fo2 L, tank volume change $fv2, in solids at most $fs2, dye balance $fb2 (none removed)"
 else
   row "rig: start full, out = in, nothing leaks" FAIL "delivered ${fd2:-?}, out ${fo2:-?}, change ${fv2:-?}, solids ${fs2:-?}, dye ${fb2:-?} lost ${fl2:-?} (rig_f.log)"
+fi
+
+# 8ov. the simulator overhaul of 2026-12 (reports/sim-overhaul-2026-12/report.md on the project's notes machine): rows
+#     for the defects of the rig bug scan of 2026-12-03 that had no test.
+# 8ov-a. bad input is refused and a stopped run says so (tools/check_run_options.sh; the card is hidden, CPU only).
+#     Before 2026-12-03, 37 of its first 40 cases ran to the end with exit 0 and a silently replaced value (a rate of 0
+#     became 0.2 L/s, TWO_PHASE=0 switched two-phase on, an unknown option of another scene was ignored, a missing card
+#     gave a CPU run without the card-only physics, a stalled run wrote "complete": true).
+tools/check_run_options.sh "$W" > "$OUT/options.log" 2>&1
+l=$(grep -E "^OPTIONS_RESULT" "$OUT/options.log" | tail -1)
+if echo "$l" | grep -q " fail=0"; then row "run tool: bad input refused" PASS "$l"; else row "run tool: bad input refused" FAIL "${l:-no result} (options.log)"; fi
+# 8ov-b. a non-finite value stops the run on the card (bug scan P2-N3: one NaN particle velocity made 79 % of the card's
+#     field non-finite within a frame, the water stood still, exit 0).  Deliberate errors: a NaN particle velocity in the
+#     filled rig, a NaN face in the full channel.  Each must end with exit 3 and a RUN_ERROR line naming non-finite values;
+#     the rig run without the error exits 0.  (That a stopped run's record says "complete": false is a case of 8ov-a.)
+NR="--scene rig --rig-mode filled --rig-lps 0.2 --solver-fixes 1 --surface-set 0 --set RIG_FRICTION=1 --time 0.2 --fps 30 --pictures 0 --quiet 1"   # --surface-set 0: as this row was measured (2026-12-04)
+$W $NR --break nan_particle --out "$OUT/nan_rig" > "$OUT/nan_rig.log" 2>&1; n1=$?
+$W --scene channel --inlet 1 --time 0.3 --fps 30 --pictures 0 --state 0 --quiet 1 --break nan_face --out "$OUT/nan_ch" > "$OUT/nan_ch.log" 2>&1; n2=$?
+$W $NR --out "$OUT/nan_ok" > "$OUT/nan_ok.log" 2>&1; n3=$?
+rm -rf "$OUT/nan_rig" "$OUT/nan_ch" "$OUT/nan_ok"
+if [ $n1 -eq 3 ] && [ $n2 -eq 3 ] && [ $n3 -eq 0 ] && grep -q "^RUN_ERROR non-finite values" "$OUT/nan_rig.log" && grep -q "^RUN_ERROR non-finite values" "$OUT/nan_ch.log" \
+   && ! grep -q "^RUN_ERROR" "$OUT/nan_ok.log"; then
+  row "non-finite values stop the run" PASS "NaN particle (rig) and NaN face (channel): exit 3 with RUN_ERROR; the same rig run without the error: exit 0"
+else
+  row "non-finite values stop the run" FAIL "exits $n1 $n2 (want 3 3), clean run $n3 (want 0) (nan_rig.log, nan_ch.log, nan_ok.log)"
+fi
+# 8ov-c. the dye's own rules with prescribed velocities (build/Water3DDyeTest, CPU; the tool's header describes each test):
+#     the slotted disk and the swirl, the divergence-free interpolation, and since 2026-12-03 the open ends (bug scan
+#     P2-T1): tracers that reach the outlet's plane just over the floor in sinking water leave (4 of 4 within one step;
+#     with the rule before, 2 of 4 stayed for ever: the dye values of 18-42 on the catch chamber's floor), and the closed
+#     part of an inlet's wall keeps the tracers' density in a stagnation flow (physics 1; measured 0.995, chance +-0.024;
+#     the rule before gave 1.32 with two thirds of the layer's tracers on the wall plane).  The tool checks that each old
+#     rule still shows its defect, so these two tests can fail.
+build/Water3DDyeTest > "$OUT/dyetest.log" 2>&1
+l=$(grep -E "^DYE_TEST_RESULT" "$OUT/dyetest.log" | tail -1)
+do=$(grep "^DYE_TEST_OUTLET rules=2026-12-03" "$OUT/dyetest.log" | grep -o "left_through_the_outlet=[0-9]*" | cut -d= -f2)
+di=$(grep "^DYE_TEST_INLET_WALL rules=2026-12-03" "$OUT/dyetest.log" | grep -o "wall_layer_density=[0-9.]*" | cut -d= -f2)
+if echo "$l" | grep -q "PASS"; then row "dye rules (known answers)" PASS "outlet: $do of 4 tracers left; inlet wall layer density $di (physics 1)"; else row "dye rules (known answers)" FAIL "${l:-no result}; outlet ${do:-?} of 4, wall density ${di:-?} (dyetest.log)"; fi
+
+# 8ov-d. the speed kicks of the pressure reflection (bug scan P2-S5).  The rig started empty with the set of
+#     the videos, 0.2 L/s, 2 mm, 4 s, twice.  Bound: sqrt(U_jet^2 + 2 g H) = 1.22 m/s (energy; H the holes' top edge);
+#     an impact may throw a thin sheet somewhat faster than its own speed, so the limit is 1.15 x the bound.  RIG_SPEED
+#     counts, for EVERY step, the fastest velocity a particle carries and the fastest velocity a particle was moved with.
+#     The runs scatter (the card is not bit-reproducible and the events are rare), so three runs are summed.  Measured
+#     2026-12-03/04, steps of about 2,430 with a particle CARRYING a velocity over 1.15 x the bound, per run: before 4-18
+#     (mean 10.5 over 11 runs, single particles at 1.7-2.8 m/s), with the limit 0-3 (mean 0.7 over 10 runs; one earlier run
+#     had 5, and 12 more runs of 2.2 s gave 0-3 and once 6); MOVED that fast: before mean 6, with the limit mean 1.8.
+#     Judged: the three runs with the limit sum to at most 12 carried steps (expected about 3), the three runs of the set
+#     before to at least 13 (expected about 30; so this row can fail), and the limit acts on under 1 % of the liquid cells
+#     (measured 0.04 %).  What is left with the limit is one event in some runs, at 1.3 s: the floor sheet's first arrival
+#     in the acute corner between plate B and the back glass, where water is thrown upward at 1.5-3 m/s (found with
+#     --fast-diag 2026-12-04).  A converging corner can throw water faster than it arrives, so the energy bound is not a
+#     law there; how much of it is the under-resolved corner is open (a grid-convergence check).  Cause and fix: the pressure
+#     reflection handed the particles 0.9 x an IMPACT's pressure push, a rebound that then rang for tens of steps;
+#     Params::pressureReflectionSmoothLimit hands on only a push that is smooth in time (a numerical device; an impact is
+#     one plain projection, pressure-impulse theory).
+#     The same runs give 8ov-g: the box walls' faces that lie inside SDF solids carry no flow (RIG_WALLFACES; physics 0).
+RS="--scene rig --rig-mode empty --rig-lps 0.2 --solver-fixes 1 --surface-set 0 --set RIG_FRICTION=1 --film 1 --param filmEdgeBrake=1 --set RIG_CC=0.62 --time 4 --fps 10 --pictures 0 --quiet 1"   # --surface-set 0: as this row was measured (2026-12-04)
+RSOLD="--param pressureReflectionSmoothLimit=0 --param isolatedDropsPinned=0 --param solidBoxFacesHeld=0"
+for t in 1 2 3; do
+  $W $RS --out "$OUT/spd_$t" > "$OUT/spd_$t.log" 2>&1
+  $W $RS $RSOLD --out "$OUT/spdo_$t" > "$OUT/spdo_$t.log" 2>&1
+  rm -rf "$OUT/spd_$t" "$OUT/spdo_$t"
+done
+sumkey() { local key=$1; shift; local s=0 v; for f in "$@"; do v=$(tget RIG_SPEED "$key" "$f"); [ -z "$v" ] && { echo ""; return; }; s=$((s + v)); done; echo $s; }
+sc=$(sumkey steps_over_1.15_bound "$OUT"/spd_[123].log); sm=$(sumkey steps_move_over_1.15_bound "$OUT"/spd_[123].log)
+so=$(sumkey steps_over_1.15_bound "$OUT"/spdo_[123].log); som=$(sumkey steps_move_over_1.15_bound "$OUT"/spdo_[123].log)
+sf=$(for t in 1 2 3; do tget RIG_SPEED fastest_move_m_s "$OUT/spd_$t.log"; done | sort -g | tail -1)
+sof=$(for t in 1 2 3; do tget RIG_SPEED fastest_particle_m_s "$OUT/spdo_$t.log"; done | sort -g | tail -1)
+sl1=$(tget RIG_REFLECTION limited_share_of_liquid "$OUT/spd_1.log")
+if awk -v a="${sc:-999}" -v l="${sl1:-1}" -v o="${so:-0}" 'BEGIN{ exit !(a <= 12 && l < 0.01 && o >= 13) }'; then
+  row "rig: speed kicks of the reflection" PASS "three runs, steps over 1.15 x 1.22 m/s: carried $sc (limit 12), moved $sm, fastest move $sf m/s; limit on $sl1 of the liquid cells; set before: carried $so (13 or more), moved $som, up to $sof m/s"
+else
+  row "rig: speed kicks of the reflection" FAIL "three runs: carried ${sc:-?} (limit 12), moved ${sm:-?}, limited share ${sl1:-?}; set before ${so:-?} (want 13 or more) (spd_*.log, spdo_*.log)"
+fi
+# 8ov-g. (review E3) from the runs above: the largest velocity through a floor or glass face that lies inside an SDF solid
+#     (plate feet, pins, the outlet wall).  Physics: 0.  Before, such faces were never held (measured 0.03 m/s with
+#     no-slip solids, 0.18-0.24 with free-slip ones).
+wf() { grep -E "^RIG_WALLFACES " "$1" | tail -1 | grep -o -E "largest_through_m_s=[0-9.eE+-]+" | cut -d= -f2 | sort -g | tail -1; }
+wn=$(for t in 1 2 3; do wf "$OUT/spd_$t.log"; done | sort -g | tail -1); wo=$(for t in 1 2 3; do wf "$OUT/spdo_$t.log"; done | sort -g | tail -1)
+if awk -v n="${wn:-9}" -v o="${wo:-0}" 'BEGIN{ exit !(n == 0 && o > 0.001) }'; then
+  row "rig: walls under solids carry no flow" PASS "largest velocity through such faces $wn m/s (physics 0); before: $wo m/s"
+else
+  row "rig: walls under solids carry no flow" FAIL "now ${wn:-?} (want 0), before ${wo:-?} (want over 0.001) (spd_*.log, spdo_*.log)"
+fi
+# 8ov-h. (review G, difference 8; CPU) the first cell layer behind the channel's inlet keeps its water.  Before 2026-12-04
+#     the CPU's density correction carried the inflow velocity on the inflow faces and moved every particle within a
+#     cell of the inlet one extra inflow step per step: the layer held 0.67 of its particles (the card never did this).
+#     A 4 mm channel, 3 s, both runs side by side on the CPU (about 2 minutes); --break corr_inflow is the old rule.
+IL="--scene channel --inlet 1 --set CELL_MM=4 --backend cpu --time 3 --fps 10 --pictures 0 --state 0"
+( CUDA_VISIBLE_DEVICES= SMOKE_MAX_WORKERS=8 $W $IL --out "$OUT/inl_a" > "$OUT/inl_a.log" 2>&1 ) &
+( CUDA_VISIBLE_DEVICES= SMOKE_MAX_WORKERS=8 $W $IL --break corr_inflow --out "$OUT/inl_b" > "$OUT/inl_b.log" 2>&1 ) &
+wait
+rm -rf "$OUT/inl_a" "$OUT/inl_b"
+ia=$(tget FLOW_INLET_LAYER fill "$OUT/inl_a.log"); ib=$(tget FLOW_INLET_LAYER fill "$OUT/inl_b.log")
+if awk -v a="${ia:-0}" -v b="${ib:-9}" 'BEGIN{ exit !(a >= 0.93 && a <= 1.07 && b <= 0.80) }'; then
+  row "CPU: inlet layer keeps its water" PASS "first cell layer behind the inlet $ia of its particles (0.93-1.07); old correction field: $ib"
+else
+  row "CPU: inlet layer keeps its water" FAIL "fill ${ia:-?} (want 0.93-1.07), old rule ${ib:-?} (want 0.80 or less) (inl_*.log)"
+fi
+# 8ov-i. the pool-surface set of the free-surface recipe (2026-12-04, the user's decision; bug scan IZ1): with the solver
+#     fixes at a free surface the top 8.5 mm run without transfer compensation and surface tension acts, unless
+#     --surface-set says otherwise; --surface-set 0 is the set before.  A 2 s fill each way: the record names the set,
+#     the default takes surface tension's steps (over 1.8 x those of the set before at 2 mm), no water is lost, no
+#     solve hits its cap, and no step moves water over 1.15 x the energy bound more than twice.
+PS="--scene rig --rig-mode empty --rig-lps 0.2 --solver-fixes 1 --set RIG_FRICTION=1 --film 1 --param filmEdgeBrake=1 --set RIG_CC=0.62 --time 2 --fps 10 --pictures 0 --quiet 1"
+$W $PS --out "$OUT/pool_a" > "$OUT/pool_a.log" 2>&1; pa=$?
+$W $PS --surface-set 0 --out "$OUT/pool_b" > "$OUT/pool_b.log" 2>&1; pb=$?
+rm -rf "$OUT/pool_a" "$OUT/pool_b"
+psa=$(tget RIG_SURFACE_SET set "$OUT/pool_a.log"); psb=$(tget RIG_SURFACE_SET set "$OUT/pool_b.log")
+pna=$(tget RIG_SPEED steps "$OUT/pool_a.log"); pnb=$(tget RIG_SPEED steps "$OUT/pool_b.log")
+pla=$(tget RIG_FLOW lost_share "$OUT/pool_a.log"); pca=$(tget RIG_SOLVE cap_hits "$OUT/pool_a.log"); pma=$(tget RIG_SPEED steps_move_over_1.15_bound "$OUT/pool_a.log")
+if [ $pa -eq 0 ] && [ $pb -eq 0 ] && [ "$psa" = 2 ] && [ "$psb" = 0 ] && [ "${pca:-1}" = 0 ] \
+   && awk -v a="${pna:-0}" -v b="${pnb:-1}" -v l="${pla:-1}" -v m="${pma:-9}" 'BEGIN{ exit !(a > 1.8 * b && l < 1e-6 && l > -1e-6 && m <= 2) }'; then
+  row "rig: pool-surface set of the recipe" PASS "default: set $psa (band + surface tension), $pna steps, lost share $pla, $pma steps over 1.15 x the bound; --surface-set 0: set $psb, $pnb steps"
+else
+  row "rig: pool-surface set of the recipe" FAIL "exit $pa / $pb; set ${psa:-?} (want 2) / ${psb:-?} (want 0); steps ${pna:-?} / ${pnb:-?}; lost ${pla:-?}; cap hits ${pca:-?}; over 1.15 x ${pma:-?} (pool_*.log)"
+fi
+# 8ov-e. a lone drop on a surface (bug scan S2).  One particle (1 mm^3 of water) put 0.3 mm over the dry floor at 0.5 m/s
+#     along it, 0.3 s: held by its contact line it must be at rest at the end (model: sigma w (cos theta_R - cos theta_A)
+#     / m = 23 m/s^2 with the assumed angles 10 and 30 degrees, so it stops within about 22 ms); with the rule off it
+#     still slides at 0.5 m/s (the defect).  A particle falling freely for 0.1 s must have g t = 0.98 m/s with the rule on
+#     (it must not brake a drop that touches nothing).
+TS="--scene rig --rig-mode empty --rig-no-inflow 1 --solver-fixes 1 --surface-set 0 --set RIG_FRICTION=1 --film 1 --param filmEdgeBrake=1 --fps 30 --pictures 0 --quiet 1"   # --surface-set 0: as this row was measured (2026-12-04)
+$W $TS --time 0.3 --test-particle 250,0.3,50,0.5,0,0 --out "$OUT/drop_a" > "$OUT/drop_a.log" 2>&1
+$W $TS --time 0.3 --test-particle 250,0.3,50,0.5,0,0 --param isolatedDropsPinned=0 --out "$OUT/drop_b" > "$OUT/drop_b.log" 2>&1
+$W $TS --time 0.1 --test-particle 250,90,50,0,0,0 --out "$OUT/drop_c" > "$OUT/drop_c.log" 2>&1
+rm -rf "$OUT/drop_a" "$OUT/drop_b" "$OUT/drop_c"
+da=$(tget RIG_SPEED fastest_in_last_step_m_s "$OUT/drop_a.log"); db=$(tget RIG_SPEED fastest_in_last_step_m_s "$OUT/drop_b.log"); dc=$(tget RIG_SPEED fastest_in_last_step_m_s "$OUT/drop_c.log")
+if awk -v a="${da:-9}" -v b="${db:-0}" -v c="${dc:-0}" 'BEGIN{ d = c - 0.98; if (d < 0) d = -d; exit !(a <= 0.001 && b >= 0.45 && d <= 0.01) }'; then
+  row "lone drop held by its contact line" PASS "on the floor at 0.5 m/s: $da m/s after 0.3 s (rule off: $db); free fall 0.1 s: $dc m/s (g t = 0.98)"
+else
+  row "lone drop held by its contact line" FAIL "floor ${da:-?} (want 0), rule off ${db:-?} (want 0.5), free fall ${dc:-?} (want 0.98) (drop_*.log)"
+fi
+# 8ov-f. a filled start with the flow straightener is at rest (bug scan S3).  The straightener stands in the trough before
+#     the water is put in; holes closed, 2 s: the particles' rms speed stays under 2 mm/s (measured 1.2: the trickle of
+#     the top millimetre over the sill).  Built after the water, as before (the test switch RIG_STRAIGHTENER_LATE=1),
+#     about 31 mL is pushed aside at the first step and the rms speed reaches 7 mm/s: must be over 4.
+FS="--scene rig --rig-mode filled --rig-straightener 1 --rig-no-inflow 1 --solver-fixes 1 --surface-set 0 --set RIG_FRICTION=1 --time 2 --fps 10 --pictures 0 --quiet 1"   # --surface-set 0: as this row was measured (2026-12-04)
+$W $FS --out "$OUT/strt_a" > "$OUT/strt_a.log" 2>&1
+$W $FS --set RIG_STRAIGHTENER_LATE=1 --out "$OUT/strt_b" > "$OUT/strt_b.log" 2>&1
+rm -rf "$OUT/strt_a" "$OUT/strt_b"
+fa=$(tget RIG_STABLE rms_max_m_s "$OUT/strt_a.log"); fb=$(tget RIG_STABLE rms_max_m_s "$OUT/strt_b.log")
+if awk -v a="${fa:-9}" -v b="${fb:-0}" 'BEGIN{ exit !(a <= 0.002 && b >= 0.004) }'; then
+  row "rig: filled start with straightener rests" PASS "rms speed at most $fa m/s (limit 0.002); straightener added after the water: $fb"
+else
+  row "rig: filled start with straightener rests" FAIL "rms ${fa:-?} (limit 0.002), late ${fb:-?} (want 0.004 or more) (strt_*.log)"
 fi
 
 # 9 and 10 need a desktop session

@@ -107,6 +107,9 @@ private:
 
     float dotCompact(const std::vector<float>& a, const std::vector<float>& b) const;
     float maxAbsCompact(const std::vector<float>& a) const;
+    // The right-hand side is within the tolerance (zero is a solution): m_pCompact, the warm start, is kept only if it
+    // is the better solution, else set to zero (2026-12-04, bug scan P2-N1).
+    void dropStaleWarmStart(float bInf);
     void removeMeanCompact(std::vector<float>& p) const;
 
     int m_nx = 0;

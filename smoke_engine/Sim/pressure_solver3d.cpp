@@ -546,6 +546,23 @@ float PressureSolver3D::dotCompact(const std::vector<float>& a, const std::vecto
     return (float)sum;
 }
 
+// The solves' early exit when the right-hand side is within the tolerance.  Zero is then a solution; before 2026-12-04
+// the warm start was returned unchecked, so a stale one was applied again every step: last step's density-correction
+// potential while this step's density error sits inside the dead band (right-hand side exactly 0), or last step's
+// pressure when nothing is left to project (bug scan P2-N1, review B6).  The card never did this: it starts from the
+// warm start's residual.  Kept only if the warm start's own residual is not larger than the right-hand side's.
+void PressureSolver3D::dropStaleWarmStart(float bInf)
+{
+    if (!std::isfinite(bInf) || m_pCompact.size() != m_rhsCompact.size()) return;
+    applyACompact(m_pCompact, m_Ap);
+    float rWarm = 0.0f;
+    for (std::size_t q = 0; q < m_pCompact.size(); ++q) {
+        const float r = std::fabs(m_rhsCompact[q] - m_Ap[q]);
+        if (!(r <= rWarm)) rWarm = r;   // a non-finite residual makes rWarm non-finite: the warm start goes
+    }
+    if (!(rWarm <= bInf)) std::fill(m_pCompact.begin(), m_pCompact.end(), 0.0f);
+}
+
 float PressureSolver3D::maxAbsCompact(const std::vector<float>& a) const
 {
     const int fluidCount = (int)m_compactStencils.size();
@@ -643,6 +660,7 @@ int PressureSolver3D::solvePCG(std::vector<float>& p,
 
     const float bInf = maxAbsCompact(m_rhsCompact);
     if (!std::isfinite(bInf) || bInf <= tolRhs) {
+        dropStaleWarmStart(bInf);   // 2026-12-04: the warm start only if it is the better solution
         removeMeanCompact(m_pCompact);
         unpackFluidField(m_pCompact, p);
         m_lastIters = 0;
@@ -1829,6 +1847,7 @@ void PressureSolver3D::solveMG(std::vector<float>& p,
 
     const float bInf = maxAbsCompact(m_rhsCompact);
     if (!(bInf > 0.0f) || bInf <= tolRhs) {
+        dropStaleWarmStart(bInf);   // 2026-12-04: the warm start only if it is the better solution
         removeMeanCompact(m_pCompact);
         unpackFluidField(m_pCompact, p);
         m_lastIters = 0;

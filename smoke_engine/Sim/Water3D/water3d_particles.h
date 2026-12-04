@@ -248,12 +248,14 @@ inline void MACWater3D::advectParticles() {
     // move, back along its path (pushParticleOutOfSolid; the CUDA pass too).
     const bool sdfPush = sdfSolidsPresent && !solidPhiNode.empty() && !solidTest.noPush;
     std::atomic<int> sdfPushed{0};
+    std::atomic<float> moveMaxSq{0.0f};   // Stats::maxParticleMoveSpeed (2026-12-03)
     const bool densCorr = densityCorrectionReady && !twoPhaseFields && corrU.size() == u.size();
 
     auto advectRange = [&](int begin, int end) {
         int localNear = 0;
         int localInside = 0;
         int localPushed = 0;
+        float localMoveSq = 0.0f;
         for (int pi = begin; pi < end; ++pi) {
             Particle& p = particles[(std::size_t)pi];
             const bool air = twoPhaseFields && p.phase == kPhaseAir;
@@ -269,6 +271,7 @@ inline void MACWater3D::advectParticles() {
 
             float u2, v2, w2;
             velAt(midX, midY, midZ, fu, fv, fw, u2, v2, w2);
+            if (!air) { const float m2 = u2 * u2 + v2 * v2 + w2 * w2; if (m2 > localMoveSq) localMoveSq = m2; }   // the flow's move (no relocation)
 
             const float start[3] = {p.x, p.y, p.z};
             if (densCorr) {
@@ -310,6 +313,8 @@ inline void MACWater3D::advectParticles() {
         nearWall.fetch_add(localNear, std::memory_order_relaxed);
         insideWall.fetch_add(localInside, std::memory_order_relaxed);
         sdfPushed.fetch_add(localPushed, std::memory_order_relaxed);
+        float seen = moveMaxSq.load(std::memory_order_relaxed);
+        while (localMoveSq > seen && !moveMaxSq.compare_exchange_weak(seen, localMoveSq, std::memory_order_relaxed)) {}
     };
 
     const bool parallelParticles = (sharedChunkWorkerPool().maxWorkers() > 1) && (particles.size() >= 4096u);
@@ -322,6 +327,7 @@ inline void MACWater3D::advectParticles() {
     particlesNearWallCount = nearWall.load();
     particlesInsideWallCount = insideWall.load();
     if (sdfPush) solidPushedLastStep = sdfPushed.load();
+    stepMaxMoveSq = moveMaxSq.load();
 }
 
 inline void MACWater3D::applyDissipation() {

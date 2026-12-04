@@ -74,8 +74,8 @@ water3d_dye::WallBox MACWater3D::dyeWallBox() const {
     b.lo[0] = b.lo[1] = b.lo[2] = bt;
     b.hi[0] = nx - bt; b.hi[1] = ny - bt; b.hi[2] = nz - bt;
     for (int a = 0; a < 3; ++a) b.mirror[a][0] = b.mirror[a][1] = 1;
-    if (dyeIn > 0) { b.mirror[0][0] = 0; b.inletLow = 1; }
-    if (dyeOut > 0) b.mirror[0][1] = 0;
+    if (dyeIn > 0) { b.inletLow = 1; if (dyeWallsBefore) b.mirror[0][0] = 0; }   // closed part mirrored, inflow faces copied (2026-12-03)
+    if (dyeOut > 0) { b.mirror[0][1] = 0; b.outletHigh = dyeWallsBefore ? 0 : 1; }
     if (params.openTop) { b.mirror[1][1] = 0; b.hi[1] = ny; }
     return b;
 }
@@ -109,6 +109,27 @@ void MACWater3D::dyeTracersStepDone(long long born, const long long gone[3], lon
 // the counts).  The columns start out of step with each other (a random first phase).
 void MACWater3D::dyeSeedTracers(float stepDt) {
     dyeTrNew.clear();
+    // plan step 62 (2026-12-01): the dye sources inside the water (empty by default: nothing here runs), after the inlet's
+    struct SourcesAfter {
+        MACWater3D& w;
+        float dt;
+        ~SourcesAfter() {
+            if (w.dyeSources.empty()) return;
+            const float s = w.dyeTracerSpacing();
+            const double perTracer = (double)s * s * s;
+            for (DyeSource& d : w.dyeSources) {
+                if (!d.enabled || !(d.rate > 0.0) || !d.openAt(w.dyeSeedTimeMid)) continue;
+                d.carry += d.rate * (double)dt / perTracer;
+                while (d.carry >= 1.0) {
+                    d.carry -= 1.0;
+                    const uint32_t sr = d.serial++;
+                    for (int a = 0; a < 3; ++a)
+                        w.dyeTrNew.push_back(d.lo[a] + (d.hi[a] - d.lo[a]) * water3d_dye::hash01(d.seed, 3u * sr + (uint32_t)a));
+                    w.dyeTrNew.push_back((float)std::clamp(d.colour, 0, kDyeChannels - 1));
+                }
+            }
+        }
+    } sourcesAfter{*this, stepDt};
     if (dyeIn <= 0 || dyeInlet.empty()) return;
     const water3d_dye::Grid g = water3d_dye_host::gridOf(*this);
     const int m = dyeTracersPerAxisClamped();
@@ -153,7 +174,13 @@ void MACWater3D::dyeSeedTracers(float stepDt) {
 
 // The tracers' step on the host (the CPU backend, or when the card cannot take it).
 void MACWater3D::stepDyeTracersCpu(float stepDt) {
-    if (dyeU.size() != u.size() || dyeV.size() != v.size() || dyeW.size() != w.size() || dyeFlags.empty()) return;
+    if (dyeU.size() != u.size() || dyeV.size() != v.size() || dyeW.size() != w.size() || dyeFlags.empty()) {
+        // no field this step (e.g. the first step of an empty start: no water, no projection): the step's new tracers are
+        // not born; counted as dropped so that the books close (born = in + dropped; plan step 62, 2026-12-01)
+        dyeTracersDropped += (long long)(dyeTrNew.size() / 4);
+        dyeTrNew.clear();
+        return;
+    }
     const auto wall0 = std::chrono::steady_clock::now();
     const water3d_dye::Grid g = water3d_dye_host::gridOf(*this);
     applyEmitterFaces(dyeU, dyeV, dyeW);   // the inlet's prescribed velocity (the solve sees them as a source)
@@ -162,7 +189,7 @@ void MACWater3D::stepDyeTracersCpu(float stepDt) {
     if (df || flux) {   // the tracers' copy: velocity x open face fraction (the volume flux), and the wall cells'
                         // faces the mirror image of the water beside the wall (water3d_dye::mirroredFace)
         water3d_dye::WallBox wb = dyeWallBox();
-        if (!df) for (int a = 0; a < 3; ++a) { wb.mirror[a][0] = wb.mirror[a][1] = 0; wb.inletLow = 0; }
+        if (!df) for (int a = 0; a < 3; ++a) { wb.mirror[a][0] = wb.mirror[a][1] = 0; wb.inletLow = 0; wb.outletHigh = 0; }
         if (flux && (dyeOpenSdf != sdfVersion || dyeOpenU.size() != u.size())) {   // the solver's own coefficients (1 whole, 0 closed), once per solid change
             dyeOpenU.resize(u.size()); dyeOpenV.resize(v.size()); dyeOpenW.resize(w.size());
             for (std::size_t q = 0; q < u.size(); ++q) dyeOpenU[q] = water3d_internal::faceOpenCoeff(uFaceOpen[q]);
@@ -194,6 +221,7 @@ void MACWater3D::stepDyeTracersCpu(float stepDt) {
     for (std::size_t q = 0; q < dyeW.size(); ++q) dyeWm[q] = 0.5f * (dyeW0[q] + dyeW[q]);
     water3d_dye::TracerBox box;
     dyeTracerBox(box.lo, box.hi);
+    box.legacy = dyeWallsBefore ? 1 : 0;
     const bool sdfOn = sdfSolidsPresent && solidPhiNode.size() == (std::size_t)(nx + 1) * (ny + 1) * (nz + 1);
     const float* phiN = sdfOn ? solidPhiNode.data() : nullptr;
     const long long n = (long long)(dyeTr.size() / 4);
@@ -572,6 +600,7 @@ void MACWater3D::stepDye(double t0, double t1) {
     dyeEnsureGeometry();
     dyeUpdateInlet(0.5 * (t0 + t1));
     const float stepDt = (float)(t1 - t0);
+    dyeSeedTimeMid = 0.5 * (t0 + t1);   // the sources' clock (plan step 62)
     if (dyeTracersOn()) dyeSeedTracers(stepDt);
     MACWater3DBackend* backend = activeBackend();
     if (backend == nullptr || !backend->dyeStep(*this, stepDt)) {

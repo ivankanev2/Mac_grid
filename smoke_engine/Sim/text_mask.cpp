@@ -33,9 +33,18 @@ std::vector<uint8_t> rasterizeTextMask(
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
 
+    if (fsize <= 0) {   // (2026-12-04, work list X6: an empty or unreadable file went on into the font parser)
+        std::fprintf(stderr, "[text_mask] Font file is empty or unreadable: %s\n", fontPath.c_str());
+        fclose(f);
+        return mask;
+    }
     std::vector<unsigned char> fontData((size_t)fsize);
-    fread(fontData.data(), 1, (size_t)fsize, f);
+    const size_t got = fread(fontData.data(), 1, (size_t)fsize, f);
     fclose(f);
+    if (got != (size_t)fsize) {
+        std::fprintf(stderr, "[text_mask] Read %zu of %ld bytes of the font: %s\n", got, fsize, fontPath.c_str());
+        return mask;
+    }
 
     // Init font
     stbtt_fontinfo font;

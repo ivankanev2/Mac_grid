@@ -332,17 +332,66 @@ struct Settings {
     float water3DRigPlateDeg[3] = {120.0f, 120.0f, 60.0f};    // angle of each plate from the downstream direction, degrees (90 = straight across)
     bool  water3DRigPins = true;           // the round pins at the plates' feet are solids (10 mm)
     int   water3DRigFriction = -1;         // walls and solids hold the water (no-slip): -1 the mode's default, 0 free slip, 1 no-slip
+    // The solver's recipe for the scene (2026-12-03, bug scan P2-V1; applied on restart by Water3DSetup::applyRecipe).  The live
+    // view, its bake and Water3DRun start through the same function, so they run the same solver; before, these were options of
+    // Water3DRun only and the viewer's rig ran the plain solver whatever a clip had used.
+    int   water3DSolverFixes = -1;         // the solver fixes (after plan step 14) and, at a free surface, their free-surface set:
+                                           // -1 the scene's default (on where the box is full of water), 0 off, 1 on (FIXES; --solver-fixes)
+    bool  water3DFilm = false;             // the floor's film model, card only (FILM; --film 1)
+    float water3DFilmAngleDeg = 30.0f;     // its dry-edge contact angle, degrees; 0 = no edge force (FILM_ANGLE; --film-angle)
+    bool  water3DFilmEdgeBrake = false;    // the dry edge also brakes an advancing edge (FILM_BRAKE; --param filmEdgeBrake=1)
+    float water3DFilmUntilS = -1.0f;       // > 0: the film model off and the box walls no-slip from this simulated time on (FILM_UNTIL; --film-until)
+    float water3DRigAirMM = 0.0f;          // open air above the rim instead of the lid, mm; card only (RIG_AIR_MM; --rig-air-mm)
+    float water3DRigFillMM = 0.0f;         // > 0: the trough starts at rest filled to this height, mm (RIG_FILL_MM; --rig-fill-mm)
+    bool  water3DRigStraightenerLate = false;   // test device: the straightener added after the water, as before 2026-12-03 (RIG_STRAIGHTENER_LATE)
+    int   water3DSurfaceSet = -1;          // the pool's surface (SURFACE; --surface-set).  -1 (not given): the recipe's own, which is 2 with
+                                           // the solver fixes at a free surface and 0 otherwise (the user's decision of 2026-12-04).
+                                           // 0 none (the set before), 1 no transfer compensation in the top 8.5 mm at all air, 2 that +
+                                           // surface tension as a pressure jump (card only), 3 surface tension alone.  Bug scan IZ1
+    float water3DSurfaceTensionStep = 0.0f;   // with 2 or 3: the surface tension's step factor (SURFACE_STEP; 0 = the solver's 0.235)
+    char  water3DParamOverrides[768] = ""; // solver settings by name, "name=value;name=value", applied last (PARAM; --param)
+    bool  water3DFilmUntilDone = false;    // runtime: FILM_UNTIL has acted in this run
+    char  water3DRecipeRefused[256] = "";  // runtime: why the last start's recipe was refused (empty = it was applied)
+    char  water3DFaultText[320] = "";      // runtime: why the simulation stopped (MACWater3D::fault; empty = it runs); cleared by a restart
     // Dye per hole (live; with the Dye switch, off by default: the rig fills with clear water, the dye is switched on when
     // wanted): on / off and the colour (0 red, 1 green, 2 white) of each hole, or one colour for every hole.
     bool  water3DRigDyeHole[8] = {true, true, true, true, true, true, true, true};
     int   water3DRigDyeColour[8] = {0, 1, 0, 1, 0, 1, 0, 1};
     bool  water3DRigDyeOneColour = false;  // every dyed hole the colour below (VIZIOR_WATER3D_RIG_DYE_COLOUR=C)
     int   water3DRigDyeColourAll = 0;
+    // Dye ports on the plates (plan step 62, 2026-12-01; live, off by default, a switch of its own next to the holes' Dye):
+    // tracer dye born in a small box beside each plate's free edge at a set rate, marking the plate's vortices; passive (no
+    // water is added).  Water3DSetup::rigPlateDyePorts builds the ports from these; Water3DRun --plate-dye fills them too.
+    bool  water3DRigPlateDyeOn = false;            // VIZIOR_WATER3D_RIG_PLATE_DYE=MASK (e.g. 111: on, plates A B C)
+    bool  water3DRigPlateDyePlate[3] = {true, true, true};   // per plate A, B, C
+    int   water3DRigPlateDyeWhere = 1;             // bits: 1 tip (just beyond the free edge), 2 up (upstream face), 4 down (lee face)
+    float water3DRigPlateDyeYLoMM = 6.0f;          // the port's height range over the floor, mm (a line of holes)
+    float water3DRigPlateDyeYHiMM = 80.0f;
+    float water3DRigPlateDyeSizeMM = 2.0f;         // the port's size across, mm
+    float water3DRigPlateDyeRate = 0.5f;           // mL/min of water dyed at full strength per mm of port height
+    int   water3DRigPlateDyeColour[3] = {0, 1, 2}; // per plate: 0 red, 1 green, 2 white
+    float water3DRigPlateDyeStartS = 0.0f;         // open from (s; Water3DRun --plate-dye-start)
+    float water3DRigPlateDyePulseOnS = 0.0f;       // pulsed bleed, on / off (s; both > 0; Water3DRun --plate-dye-pulse)
+    float water3DRigPlateDyePulseOffS = 0.0f;
+    // Flow straightener (plan step 61, 2026-12-01; viewer switch 2026-12-03; off by default, applied on restart): a solid baffle
+    // across the trough that the jets hit, then a perforated plate from the floor to the rim, between the inlet wall and plate A
+    // (SDF boxes with the plates' wall friction; not part of the user's CAD).  Water3DSetup::rigStraightenerSpecs builds it from
+    // these; Water3DRun --rig-straightener 1 and --straight-* fill them (the same defaults).
+    bool  water3DRigStraightener = false;          // VIZIOR_WATER3D_RIG_STRAIGHTENER=1
+    float water3DRigStraightBaffleXMM = 21.0f;     // the baffle's upstream face, mm from the inlet wall (0: no baffle)
+    float water3DRigStraightBaffleLoMM = 21.0f;    // its bottom and top edge over the floor, mm
+    float water3DRigStraightBaffleHiMM = 67.0f;
+    float water3DRigStraightPlateXMM = 57.0f;      // the perforated plate's upstream face, mm (0: no plate)
+    float water3DRigStraightHoleMM = 12.0f;        // its square holes, mm
+    float water3DRigStraightBarMM = 4.0f;          // the bars between the holes, mm
+    float water3DRigStraightThickMM = 4.0f;        // baffle and plate thickness along the flow, mm
+    float water3DRigStraightOffsetMM = 1.0f;       // the hole pattern's shift from the front wall and the floor, mm
     // Runtime state (not settings): the rig as started (Water3DSetup::rigSignature, for "not applied yet"), its mode,
     // and the inflow ramp (Water3DSetup::applyInflowControl): the rate the scene's emitters were built at, and the ramp
     // from one rate to the next.
-    float water3DRigRunningSig[16] = {};
+    float water3DRigRunningSig[36] = {};      // kWater3DRigSigLen (16 before the straightener, 25 before the recipe, 34 before the surface set)
     int   water3DRigModeRunning = -1;
+    bool  water3DRigStraightenerRunning = false;   // the running rig was started with the straightener (Water3DSetup::addRigStraightener)
     float water3DInflowBuiltLps = 0.0f;
     float water3DInflowFromLps = 0.0f;
     float water3DInflowToLps = 0.0f;
@@ -542,7 +591,7 @@ constexpr int kWater3DSceneChannel = 5;
 // The rig (Settings::water3DScene 6, "rig", 2026-11-29): holes in the left wall, vertical plates, a notched outlet wall; dye per hole.
 constexpr int kWater3DSceneRig = 6;
 constexpr int kWater3DSceneCount = 7;
-constexpr int kWater3DRigSigLen = 16;   // Settings::water3DRigRunningSig
+constexpr int kWater3DRigSigLen = 36;   // Settings::water3DRigRunningSig (16 + the straightener's 9 + the recipe's 9 + the surface set's 2)
 // A scene whose inlet paints dye (the channel and the rig): the dye's panels and pictures are on there.
 inline bool Water3DSceneHasDye(int scene) { return scene == kWater3DSceneChannel || scene == kWater3DSceneRig; }
 // The rig's tank (Water3DSetup::kRigTroughMM + kRigWeirThickMM + kRigChamberMM long, 100 x 100 mm, 2 mm cells, closed top).

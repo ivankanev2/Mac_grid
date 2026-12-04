@@ -126,6 +126,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -256,6 +257,8 @@ bool writePng(const fs::path& path, int w, int h, const std::vector<unsigned cha
 
 // ---------------------------------------------------------------- options
 struct Options {
+    std::set<std::string> given;   // every option on the command line, by name (2026-12-03: an option a scene does not use is refused)
+    std::map<std::string, std::string> givenValue;   // ... and the word after it (its value)
     std::string scene = "tap10";
     double seconds = 1.0;
     double fps = 30.0;
@@ -324,6 +327,7 @@ struct Options {
     std::string dyeInterp = "df";     // --dye-interp df|trilinear: MACWater3D::dyeTracerInterp (divergence-free, the default; trilinear = before)
     int dyeFill = -1;                 // --dye-fill CH (test): the whole channel dyed at the start with tracers of colour CH (MACWater3D::dyeFillTracers)
     int dyeFlux = -1;                 // --dye-flux 0|1: MACWater3D::dyeFluxForm (velocity x open face fraction at the plates; default 1; 0 = before)
+    int dyeWallsBefore = -1;          // --dye-walls-before 1: MACWater3D::dyeWallsBefore (the tracers' inlet-wall and outlet rules before 2026-12-03; every scene)
     int dyeJetsAcross = 3;            // --dye-jets-across N (1-4): the jets layout's ports across the depth (--dye-ports jets; --dye-lines = rows)
     float dyeJetMM = 8.0f;            // --dye-jet-mm D: diameter of a jet's round port
     // solver damping (plan step 10)
@@ -379,7 +383,14 @@ struct Options {
     std::vector<std::pair<std::string, std::string>> solverParams;   // --param NAME=VALUE: a solver Params field by name (diagnosis)
     int solverFixes = -1;              // --solver-fixes 0|1: the fixes after plan step 14 (default 1 where the box is full; 0 = before, to the bit)
     float reboundDiag = 0.0f;          // --rebound-diag V (2026-11-30, rig): where particles faster than V m/s are (output only)
+    float fastDiag = 0.0f;             // --fast-diag V (2026-12-02, plan step 55, rig): after each step with a particle faster than V m/s, the fastest (output only)
+    int fastDiagMax = 300;             // --fast-diag-max N: at most N such steps printed
+    int maxFrameSteps = 20000;         // --max-frame-steps N (2026-12-02): stop (exit 3) when a frame needs more than N steps; 0 = no limit
+    float rigRampS = -1.0f;            // --rig-ramp-s S (2026-12-02, rig leftovers item 5, test): the holes' start ramp (default: Water3DSetup::kChannelRampS, 1 s)
+    int cutDiag = 0;                   // --cut-diag 1 (2026-12-02, rig leftovers item 1, rig, output only): the SDF solids' zero-volume cut faces
     int secondary = 0;                 // --secondary 1 (2026-11-30, rig): look-only bubbles, foam and drops (tools/water3d_secondary.h)
+    int secondaryFull = 0;             // --secondary-full 1 (2026-12-01, rig; plan steps 51, 35, 36): the full form (tools/water3d_secondary_full.h)
+    std::vector<std::string> secSettings;   // --sec NAME=VALUE (repeatable): its settings (secfull::Settings::set)
     int subgrid = -1;                  // --subgrid off|wale|sigma (2026-11-29): Params::subgridModel (default off: the solver as tested)
     float subgridC = -1.0f;            // --subgrid-c C: Params::subgridConstant (0 = the published constant: WALE 0.5, sigma 1.5)
     // ground truth (plan step 15, tools/water3d_truth.h); everything off by default (runs and gate rows unchanged)
@@ -398,6 +409,7 @@ struct Options {
     std::string read;
     // the rig (2026-11-29, --scene rig; tools/water3d_rig_run.h): the --rig-* options are start options (RIG_*, into `sets`)
     std::vector<std::string> rateAt;     // --rate-at T:LPS (repeatable): the live flow control at simulated time T
+    std::vector<std::string> testParticles;   // --test-particle X,Y,Z,U,V,W (2026-12-02, item 4, rig, test; repeatable): one more particle, tank mm and m/s
     std::vector<std::string> rigDyeAt;   // --rig-dye-at T:MASK (repeatable): the dye buttons of the holes at T
     int picturesEvery = 1;               // --pictures-every N: a picture every N-th frame
     // the rig's value files (2026-11-30, tools/water3d_rig_truth.h): --truth ...,surface writes the liquid particles' surface field
@@ -409,8 +421,47 @@ struct Options {
     float rigAirMM = 0.0f;              // --rig-air-mm H (2026-11-30, plan step 60): H mm of open air above the rig's rim (Params::rimSpillHeight)
     int film = 0;                       // --film 1 (2026-11-30, plan step 46): the rig floor's film model (Params::filmFloorPressure / filmFloorFriction, free-slip box walls)
     int surfaceWallFill = 0;            // --surface-wall-fill 1 (2026-11-30): the rig surface field reaches the walls where the solve has water
+    int surfaceClip = 0;                // --surface-clip 1 (2026-12-04, bug scan D3): the rig surface field ends at the closed walls and the solids' surfaces
+    // plan step 30 (2026-12-02, the single-phase level set; all off by default)
+    int levelSet = 0;                   // --level-set 1: Params::levelSetGhost + levelSetMask (the pressure's surface and the liquid mask; card only)
+    int lsDiag = 0;                     // --ls-diag 1: the level set of every frame measured (OUT/ls_diag.txt, OUT/ls_heights.bin; output only)
+    int surfaceLs = 0;                  // --surface-ls 1: --truth surface writes the solver's level set (with spheres for the water it does not resolve)
     float dyeStartS = -1.0f;             // --dye-start S: the rig's Dye switch on at S s (the holes' dye from then on; implies the dye)
     float dyeStopS = -1.0f;              // --dye-stop S: the rig's Dye switch off at S s (the dye in the water keeps moving)
+    // plan step 50 (2026-12-01, free-surface benchmarks; all off by default, the rig's run is unchanged without them)
+    int rigNoInflow = 0;                 // --rig-no-inflow 1: the holes closed, no inflow at all (the rest test)
+    float rigFaceInletMM = 0.0f;         // --rig-face-inlet H: the holes replaced by one plug inflow over the inlet wall's whole width, floor to H mm
+    int sheetDiag = 0;                   // --sheet-diag 1 (plan step 31, output only): OUT/sheet_diag.csv, the water ahead of the body by column depth
+    int jetDump = 0;                     // --jet-dump 1: the jets' particles (x < 120 mm, 4 mm over the floor and up) to OUT/jet_particles.bin
+    float jetFrom = 1.2f, jetTo = 2.0f;  // --jet-window A,B: the frames dumped (s)
+    int rigWake = 0;                     // --rig-wake 1: the wake probes and recirculation lines behind the plates to OUT/rig_wake.csv
+    // plan step 61 (2026-12-01, a flow straightener between the inlet wall and plate A; all off by default)
+    int rigStraightener = 0;             // --rig-straightener 1: a baffle the jets hit, then a perforated plate (SDF solids)
+    float straightBaffleX = 21.0f;       // --straight-baffle-x MM: the baffle's upstream face (0: no baffle)
+    float straightBaffleLo = 21.0f, straightBaffleHi = 67.0f;   // --straight-baffle-y LO,HI: its bottom and top edge over the floor (mm)
+    float straightPlateX = 57.0f;        // --straight-plate-x MM: the perforated plate's upstream face (0: no plate)
+    float straightHole = 12.0f;          // --straight-hole-mm H: square holes
+    float straightBar = 4.0f;            // --straight-bar-mm B: the bars between the holes
+    float straightThick = 4.0f;          // --straight-thick-mm T: baffle and plate thickness along the flow
+    float straightOffset = 1.0f;         // --straight-offset-mm O: the hole pattern's shift from the front wall and the floor
+    std::vector<float> sectionX;         // --rig-section X[,X...]: time-mean and rms of the grid velocity in the planes x = X mm
+    float sectionFrom = 10.0f;           // --section-from S: the window of --rig-section, --rig-level-profile, --rig-slice
+    int levelProfile = 0;                // --rig-level-profile 1: the time-mean water level along the trough (OUT/rig_level_profile.csv)
+    float sliceY = -1.0f;                // --rig-slice Y: the time-mean u, w in the plane y = Y mm (OUT/rig_slice.csv)
+    float filmUntil = -1.0f;             // --film-until S: with --film 1, the film model off and the glass no-slip from S s on
+    // plan step 62 (2026-12-01, dye ports on the rig's plates; all off by default)
+    std::string plateDye;                // --plate-dye MASK: ports on plates A, B, C (1 on, 0 off), e.g. 111
+    std::string plateDyeWhere = "tip";   // --plate-dye-where tip|up|down[,...]: the port's place (several: one port each, the colour by place: tip red, up green, down white)
+    float plateDyeYLo = 6.0f, plateDyeYHi = 80.0f;    // --plate-dye-y Y | LO,HI: height over the floor (mm; one value = a 2 mm point port)
+    float plateDyeMM = 2.0f;             // --plate-dye-mm S: the port's size across (mm)
+    float plateDyeRate = 0.5f;           // --plate-dye-rate R: mL/min of water marked at full strength per mm of port height
+    std::string plateDyeColours;          // --plate-dye-colours a,b,c: per plate (default 0,1,2: red, green, white)
+    int plateDyeColour = -1;             // --plate-dye-colour C: one colour for every plate port
+    float plateDyeStart = 0.0f, plateDyeStop = -1.0f;   // --plate-dye-start S, --plate-dye-stop S
+    std::vector<std::string> plateDyeAt; // --plate-dye-at T:MASK (repeatable)
+    float plateDyePulseOn = 0.0f, plateDyePulseOff = 0.0f;   // --plate-dye-pulse ON,OFF (s)
+    int dyeProbe = 0;                    // --dye-probe 1: the dye behind each plate per frame (OUT/rig_dye_probes.csv)
+    int dyeMapEvery = 0;                 // --dye-map-every N: top / side dye maps every N frames (OUT/dyemap/*.npy)
 };
 
 void usage() {
@@ -425,7 +476,11 @@ void usage() {
         "                  1000 / N ms for a whole rate N is exactly 1 / N s, anything else 0.001 x MS); instead of --fps\n"
         "  --state 0|1 (1)  --state-every N (1)  --pictures 0|1 (1)  --picture-scale PX  --picture-speed-max M/S\n"
         "  --set NAME=VALUE   a viewer start option without VIZIOR_WATER3D_ (repeatable), also EMITTER_STOP=S\n"
-        "  --dt-max S  --cfl C  --dt-min S   the viewer's time step settings (0.02, 0.9, 0.001)\n"
+        "  --dt-max S  --cfl C  --dt-min S   the viewer's time step settings (0.02, 0.9, 0.001); --dt-min is not a floor: a step\n"
+        "      the flow asks for (cell crossing, gravity, surface tension) is taken however small\n"
+        "  --max-frame-steps N (20000)   stop (exit 3, line RUN_STALL) when a frame needs more than N steps (a time step that\n"
+        "                  collapsed); 0 = no limit.  A card run also stops (exit 3, line RUN_ERROR) when the card fails, instead of\n"
+        "                  going on with the CPU solver\n"
         "  channel: --fill-mm H (full)  --push-speed M/S (0)  --track 0|1 (0)  --diag 1 (where the particles in a plate and the fast ones are)  --plates 0|AB (0 = empty box, letters = only those plates; empty box)\n"
         "  --verify-state 1  --break frame_late|state_io|frame_emitter|setup|no_push|no_extend  --quiet 1\n"
         "  --read FILE   print the header of a state file and exit\n"
@@ -497,6 +552,20 @@ void usage() {
         "      --param NAME=VALUE sets one solver setting by its Params name (after the defaults)\n"
         "      --scene rig: --solver-fixes 1 switches them on at the free surface of start empty / filled too (off by default\n"
         "      there; start full has them); --param works there as well (2026-11-30)\n"
+        "      since 2026-12-02 also solidSliverCellsClosed, stepSpeedWaterFaces, isolatedDropsBallistic (line RIG_LEFTOVER_FIXES;\n"
+        "      --param NAME=0 gives the earlier set)\n"
+        "      line RIG_WALLS (2026-12-04) says what the glass, the floor and the solids are in each stage: with --film 1 the box\n"
+        "      walls are free slip in the transport and hold the water through the viscosity solve\n"
+        "      --surface-set 0|1|2|3 (2026-12-04, the creased pool surface).  Not given: 2 with --solver-fixes 1 at a free surface\n"
+        "      (the default since 2026-12-04; 2.3 x the steps at 2 mm), nothing otherwise.  0 = none, the set before.  1 = no transfer compensation in the top\n"
+        "      8.5 mm at all air (a numerical device); 2 = that and surface tension as a pressure jump (physics; card only);\n"
+        "      3 = surface tension alone, without the device; with 2 or 3\n"
+        "      --surface-step F its step factor (0.235 if not given: 0.69 ms steps at 2 mm, 0.34 ms at 1.25 mm; 0.94 at 2 mm costs\n"
+        "      no extra steps and measured as smooth; at 1.25 mm the pool gets rougher as F grows)\n"
+        "      since 2026-12-03 also pressureReflectionSmoothLimit 0.25 (an impact's pressure push is not handed on: the speed\n"
+        "      kicks), isolatedDropsPinned (a lone drop on a wall or the floor is held by its contact line), solidBoxFacesHeld\n"
+        "      (line RIG_FIXES_2026_12; --param NAME=0 gives the set before).  Lines RIG_SPEED (the fastest particle of every\n"
+        "      step, carried velocity and real move, against the energy bound), RIG_REFLECTION, RIG_SOLVE, RIG_WALLFACES\n"
         "  subgrid turbulence (2026-11-29, off by default): --subgrid off|wale|sigma (an eddy viscosity for the eddies smaller than\n"
         "      a cell, Params::subgridModel; wale: Nicoud & Ducros 1999, zero for pure shear; sigma: Baya Toda et al. 2010, zero for\n"
         "      any two-dimensional flow, pure shear and solid rotation; card only)  --subgrid-c C (0 = the published constant,\n"
@@ -513,6 +582,9 @@ void usage() {
         "      --rig-cc C (jet area / hole area, 1)  --rig-notch-w-mm W (80)  --rig-notch-d-mm D (25)  --rig-sill-mm H (75)  --rig-plate-x XA,XB,XC\n"
         "      --rig-plate-deg A,B,C (120,120,60: from the downstream direction)  --rig-pins 0|1  --rig-friction 0|1\n"
         "      --dye 1 (the Dye switch on from the start) or --dye-start S [--dye-stop S]  --rig-dye MASK (per hole 0|1)\n"
+        "      --dye-walls-before 1 (every scene): the dye tracers' rules at the inlet's wall and the open outlet as before 2026-12-03\n"
+        "                (the closed part of the inlet wall copied its face, tracers collected on it; a tracer that crossed the\n"
+        "                outlet's plane under the floor's level was put back and never left); default 0\n"
         "      --rig-dye-colours C,C,... (0 red, 1 green, 2 white) or --rig-dye-colour C (one for every hole)  --rate-at T:LPS\n"
         "      --rig-dye-at T:MASK (changes while running)  --pictures-every N; lines RIG RIG_FLOW RIG_LEVEL RIG_JET RIG_FRONT\n"
         "      RIG_DYE RIG_RATE RIG_STABLE\n"
@@ -520,13 +592,66 @@ void usage() {
         "      (surface: the liquid particles' surface field, frames/NNNNNN/surface.npy, Zhu-Bridson, --surface-factor F (2)\n"
         "      --surface-radius S (1.0) --surface-kernel S (4.0) in particle spacings); --truth-every N; line RIG_TRUTH\n"
         "      --secondary 1: look-only bubbles, foam and drops (one-way; written as secondary.npy with the surface; line RIG_SECONDARY)\n"
+        "      --secondary-full 1: the full form (2026-12-01): per step, one-way, look-only; bubbles where the jets enter the pool\n"
+        "                (onset and air flux from measurements), surface bubbles, drops = the simulator's own detached water;\n"
+        "                OUT/secondary_full*.csv, frames/NNNNNN/secondary_full.npy with the surface, lines RIG_SECONDARY_FULL*;\n"
+        "                --sec NAME=VALUE (onset beta_c every d50_mm sigma dmin_mm dmax_mm foam_life drops pool ...; off by default)\n"
+        "      --fast-diag V: after every step with a particle faster than V m/s, where the fastest are (lines FAST, FASTP, FASTF;\n"
+        "                output only; --fast-diag-max N steps, 300)\n"
+        "      --cut-diag 1: the SDF solids' zero-volume cut faces (line RIG_CUTDIAG; output only; 2026-12-02)\n"
+        "      --sec sync=0|1 (1: copy only what the module reads), verify=1 (a second copy on the full copy, compared: SECF_VERIFY)\n"
+        "      test devices (2026-12-02, off unless given): --rig-ramp-s S (the holes' start ramp, default 1 s; 0 = full flow at once),\n"
+        "                --test-particle X,Y,Z,U,V,W (one more particle, tank mm and m/s; repeatable)\n"
         "      --film 1: the floor's film model (sub-cell layers: no pressure cell, shallow-water push, laminar film friction;\n"
         "                free-slip box walls; card only; off by default)\n"
         "      --rig-air-mm H: H mm of open air above the rim instead of the lid (taller grid, open top; water that goes over the\n"
         "                side or inlet walls, or out of the top, is removed and counted as spilled_L; card only; off by default)\n"
-        "      --rig-fill-mm H: with --rig-mode filled, the trough at rest up to H mm instead of the sill (a test of the rim)\n"
+        "      --rig-fill-mm H: with --rig-mode filled, the trough at rest up to H mm instead of the sill (a test of the rim); with\n"
+        "                --rig-mode empty (plan step 50), the trough at rest filled to H mm, any height (e.g. under the sill)\n"
         "      --film-angle DEG: with --film 1, the film's dry-edge contact angle (assumed advancing angle; 30; 0 = off)\n"
+        "      plan step 50 (free-surface benchmarks, 2026-12-01; off by default): --rig-no-inflow 1 (the holes closed: water at rest)\n"
+        "      --rig-face-inlet H (the holes replaced by one plug inflow over the inlet wall's whole width from the floor to H mm, the\n"
+        "                same rate and ramp: a calm approach flow, a test device)  --jet-dump 1 [--jet-window A,B] (the jets' particles,\n"
+        "                x < 120 mm and 4 mm over the floor and up, in the frames of A-B s (1.2,2.0): OUT/jet_particles.bin, float32\n"
+        "                t x y z u v w in tank metres; RIG_JETMETA lines per hole)  --rig-wake 1 (OUT/rig_wake.csv per frame: the\n"
+        "                channel's wake probes behind each plate in the rig's axes and the depth-averaged u along lines 10 / 20 mm off\n"
+        "                each plate's wall)\n"
+        "      plan step 61 (flow straightener, 2026-12-01; off by default): --rig-straightener 1 (a solid baffle across the trough that\n"
+        "                the jets hit, water passing under and over it, then a perforated plate with square holes from the floor to the\n"
+        "                rim; SDF solids with the plates' wall friction)  --straight-baffle-x MM (21; 0 = none)  --straight-baffle-y LO,HI\n"
+        "                (21,67)  --straight-plate-x MM (57; 0 = none)  --straight-hole-mm H (12)  --straight-bar-mm B (4)\n"
+        "                --straight-thick-mm T (4)  --straight-offset-mm O (1: the hole pattern's shift from the front wall and floor)\n"
+        "                --rig-section X[,X] (the grid's u, v, w in the planes x = X mm: time mean and rms per cell, OUT/rig_section_X.csv,\n"
+        "                RIG_SECTION lines)  --rig-level-profile 1 (time-mean level along x, OUT/rig_level_profile.csv, RIG_LEVEL_PROFILE)\n"
+        "                --rig-slice Y (time-mean u, w in the plane y = Y mm, OUT/rig_slice.csv)  --section-from S (10: their window)\n"
+        "                --film-until S (with --film 1: the film model off and the box walls no-slip from S s on)\n"
+        "      plan step 62 (dye ports on the plates, 2026-12-01; off by default): --plate-dye MASK (ports on plates A, B, C, e.g. 111;\n"
+        "                tracer dye born in a small box in the water beside the plate at a set rate: passive marking, no water added)\n"
+        "                --plate-dye-where tip|up|down[,..] (tip, the default: just beyond the free edge; up: the upstream face 2 mm back from\n"
+        "                the edge; down: the lee face; several: one port each, then the colour goes by place, tip red, up green, down white)\n"
+        "                --plate-dye-y Y | LO,HI (6,80 mm: a line)  --plate-dye-mm S (2)\n"
+        "                --plate-dye-rate R (0.5 mL/min of fully dyed water per mm of port height)  --plate-dye-colours a,b,c (0,1,2) |\n"
+        "                --plate-dye-colour C  --plate-dye-start S  --plate-dye-stop S  --plate-dye-at T:MASK  --plate-dye-pulse ON,OFF\n"
+        "                (each option changes its setting only when given, so --set RIG_PLATE_DYE_* stay; without --plate-dye or\n"
+        "                --set RIG_PLATE_DYE the --plate-dye-* options are refused)\n"
+        "                --dye-probe 1 (the dye 30 mm behind each plate per frame, OUT/rig_dye_probes.csv)  --dye-map-every N (top / side\n"
+        "                maps of the dye, metres of full dye through the depth / the width, OUT/dyemap/*.npy)  --truth dye (rig: frames/\n"
+        "                NNNNNN/dye.npy float16 [colour][z][y][x] and run.json \"dye\" as the channel writes it)\n"
         "      --surface-wall-fill 1: the surface field reaches the walls and solids inside the water the solve counts as water (off by default)\n"
+        "      --surface-clip 1: the surface field holds no water inside the closed box walls and the solids (phi = max(phi, -distance);\n"
+        "                off by default: the field then marks water up to a particle radius inside them and a reader masks it)\n"
+        "      plan step 30 (the single-phase level set, 2026-12-02; off by default; card only): --level-set 1 (Params::levelSetGhost +\n"
+        "                levelSetMask: the pressure's surface at the level set's zero and the liquid mask from it; --param levelSetGhost=1 /\n"
+        "                levelSetMask=1 one at a time; --param levelSetKernel=R / levelSetRadius=r in particle spacings, 4 / 1)\n"
+        "      plan step 31 (surface tension, 2026-12-02; off by default; card only): --param capillaryPressure=1 (the pressure jump\n"
+        "                sigma kappa at the free surface, kappa from the level set; capillarySmoothPasses 2, capillaryKappaFade 0.5,\n"
+        "                capillaryFloorBand 2; its step limit, capillaryStepFactor 0.235 x Brackbill's = 0.70 ms at 2 mm, joins the cap),\n"
+        "                --param filmEdgeBrake=1 (with --film 1: the film's dry\n"
+        "                edge brakes an advancing edge, Cox-Voinov angle; filmCoxVoinovLog 14, 0 = static angle)\n"
+        "                --ls-diag 1 (output only: per frame the level set's volume, build time, water outside it, and the height of its\n"
+        "                top surface in two windows, OUT/ls_diag.txt, OUT/ls_heights.bin; line RIG_LS)  --surface-ls 1 (with --truth\n"
+        "                surface: surface.npy is the solver's level set, interpolated to the surface voxels, plus spheres of radius\n"
+        "                --surface-radius for the particles outside it)\n"
         "  ground truth (step 15, tools/water3d_truth.h; all off by default): --truth LIST into OUT/truth/, LIST of\n"
         "      faces (u v w on the MAC faces, m/s), centres (vel_cc, the faces averaged to the cell centres), pressure (Pa),\n"
         "      ink (ink per cell + particles per cell), dye (with --dye 1: the dye field, float16), flags (liquid / solid / cut / outlet / wall bits), grid (once: SDF at\n"
@@ -540,143 +665,177 @@ void usage() {
         "      face), truth_ink_cell (particles binned in tank instead of grid metres), truth_pressure_dt (pressure x dt_proj / dt)\n");
 }
 
+// A number given to an option, read strictly (2026-12-03, bug scan P2-O3): "--time abc" or "--cfl 1x" stops with exit 2
+// (std::atof read them as 0 or 1 without a word).
+double numArg(const std::string& option, const std::string& text) {
+    double v = 0.0;
+    if (!water3d_params::readNumber(text, v)) { std::fprintf(stderr, "%s %s: not a number\n", option.c_str(), text.c_str()); std::exit(2); }
+    return v;
+}
+int intArg(const std::string& option, const std::string& text) {
+    long long v = 0;
+    if (!water3d_params::readWhole(text, v)) { std::fprintf(stderr, "%s %s: not a whole number\n", option.c_str(), text.c_str()); std::exit(2); }
+    return (int)v;
+}
+
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        if (a.rfind("--", 0) == 0) { o.given.insert(a); o.givenValue[a] = (i + 1 < argc) ? argv[i + 1] : ""; }
         auto val = [&]() -> std::string {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
         if (a == "--help" || a == "-h") { usage(); std::exit(0); }
         else if (a == "--scene") o.scene = val();
-        else if (a == "--time") o.seconds = std::atof(val().c_str());
-        else if (a == "--fps") o.fps = std::atof(val().c_str());
-        else if (a == "--frame-ms") o.frameMs = (float)std::atof(val().c_str());
+        else if (a == "--time") o.seconds = numArg(a, val());
+        else if (a == "--fps") o.fps = numArg(a, val());
+        else if (a == "--frame-ms") o.frameMs = (float)numArg(a, val());
         else if (a == "--out") o.out = val();
         else if (a == "--backend") o.backend = val();
-        else if (a == "--state") o.state = std::atoi(val().c_str()) != 0;
-        else if (a == "--state-every") o.stateEvery = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--pictures") o.pictures = std::atoi(val().c_str()) != 0;
-        else if (a == "--picture-scale") o.pictureScale = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--picture-speed-max") o.pictureSpeedMax = (float)std::atof(val().c_str());
-        else if (a == "--verify-state") o.verifyState = std::atoi(val().c_str()) != 0;
+        else if (a == "--state") o.state = intArg(a, val()) != 0;
+        else if (a == "--state-every") o.stateEvery = std::max(1, intArg(a, val()));
+        else if (a == "--pictures") o.pictures = intArg(a, val()) != 0;
+        else if (a == "--picture-scale") o.pictureScale = std::max(1, intArg(a, val()));
+        else if (a == "--picture-speed-max") o.pictureSpeedMax = (float)numArg(a, val());
+        else if (a == "--verify-state") o.verifyState = intArg(a, val()) != 0;
         else if (a == "--set") {
             const std::string kv = val();
             const std::size_t eq = kv.find('=');
             if (eq == std::string::npos) { std::fprintf(stderr, "--set wants NAME=VALUE\n"); return false; }
             o.sets.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
         }
-        else if (a == "--dt-max") o.dtMax = (float)std::atof(val().c_str());
-        else if (a == "--cfl") o.cfl = (float)std::atof(val().c_str());
-        else if (a == "--dt-min") o.dtMin = (float)std::atof(val().c_str());
-        else if (a == "--fill-mm") o.fillMM = (float)std::atof(val().c_str());
-        else if (a == "--push-speed") o.pushSpeed = (float)std::atof(val().c_str());
-        else if (a == "--track") o.track = std::atoi(val().c_str()) != 0;
-        else if (a == "--diag") o.diag = std::atoi(val().c_str()) != 0;
-        else if (a == "--plates") { const std::string pv = val(); if (!pv.empty() && std::isalpha((unsigned char)pv[0])) { o.plates = true; o.plateNames = pv; } else o.plates = std::atoi(pv.c_str()) != 0; }
-        else if (a == "--break") o.brk = val();
-        else if (a == "--quiet") o.quiet = std::atoi(val().c_str()) != 0;
+        else if (a == "--dt-max") o.dtMax = (float)numArg(a, val());
+        else if (a == "--cfl") o.cfl = (float)numArg(a, val());
+        else if (a == "--dt-min") o.dtMin = (float)numArg(a, val());
+        else if (a == "--fill-mm") o.fillMM = (float)numArg(a, val());
+        else if (a == "--push-speed") o.pushSpeed = (float)numArg(a, val());
+        else if (a == "--track") o.track = intArg(a, val()) != 0;
+        else if (a == "--diag") o.diag = intArg(a, val()) != 0;
+        else if (a == "--plates") { const std::string pv = val(); if (!pv.empty() && std::isalpha((unsigned char)pv[0])) { o.plates = true; o.plateNames = pv; } else o.plates = intArg(a, pv) != 0; }
+        else if (a == "--break") {
+            // 2026-12-03: a deliberate error must be one that exists (a misspelt name ran the plain case with exit 0, and
+            // a gate row built on it would then report that the check did not catch its error, or worse, pass)
+            static const char* const kBreaks[] = {"air_holes", "corr_inflow", "dye_surface", "flat_profile", "frame_emitter", "frame_late", "friction_all_solids",
+                "friction_free_mirror", "friction_inside_to_wall", "friction_mirror_closed_only", "friction_staircase", "ink_blend", "ink_frame",
+                "ink_seed", "ink_skip", "ink_unsorted", "ink_zero", "inlet_rate", "nan_face", "nan_particle", "no_extend", "no_push", "outlet_backflow", "outlet_closed",
+                "outlet_gravity", "pic", "rest_gravity", "rig_rate", "setup", "state_io", "truth_cc", "truth_ink_cell", "truth_order",
+                "truth_pressure_dt", "truth_stagger", "visc_half"};
+            o.brk = val();
+            bool known = false;
+            for (const char* k : kBreaks) known = known || (o.brk == k);
+            if (!known) { std::fprintf(stderr, "--break %s: not a deliberate error this tool knows\n", o.brk.c_str()); return false; }
+        }
+        else if (a == "--quiet") o.quiet = intArg(a, val()) != 0;
         else if (a == "--read") o.read = val();
-        else if (a == "--inlet") o.inlet = std::atoi(val().c_str()) != 0;
-        else if (a == "--inlet-lps") o.inletLps = (float)std::atof(val().c_str());
-        else if (a == "--old-settings") o.oldSettings = std::atoi(val().c_str()) != 0;
+        else if (a == "--inlet") o.inlet = intArg(a, val()) != 0;
+        else if (a == "--inlet-lps") o.inletLps = (float)numArg(a, val());
+        else if (a == "--old-settings") o.oldSettings = intArg(a, val()) != 0;
         else if (a == "--profile") o.profile = val();
-        else if (a == "--ramp-s") o.rampS = (float)std::atof(val().c_str());
-        else if (a == "--wall-friction") o.wallFriction = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--start-flow") o.startFlow = std::atoi(val().c_str()) != 0;
+        else if (a == "--ramp-s") o.rampS = (float)numArg(a, val());
+        else if (a == "--wall-friction") o.wallFriction = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--start-flow") o.startFlow = intArg(a, val()) != 0;
         else if (a == "--vortex") o.vortex = val();
         else if (a == "--probes") o.probes = val();
-        else if (a == "--profile-check") o.profileCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--profile-from") o.profileFrom = (float)std::atof(val().c_str());
+        else if (a == "--profile-check") o.profileCheck = intArg(a, val()) != 0;
+        else if (a == "--profile-from") o.profileFrom = (float)numArg(a, val());
         else if (a == "--compare") o.compare = val();
-        else if (a == "--compare-x") { const std::string v = val(); std::sscanf(v.c_str(), "%f,%f", &o.compareX0, &o.compareX1); }
-        else if (a == "--compare-t") { const std::string v = val(); std::sscanf(v.c_str(), "%f,%f", &o.compareT0, &o.compareT1); }
-        else if (a == "--fast-factor") o.fastFactor = (float)std::atof(val().c_str());
-        else if (a == "--flow-from") o.flowFrom = (float)std::atof(val().c_str());
-        else if (a == "--ink") o.ink = std::atoi(val().c_str()) != 0;
+        else if (a == "--compare-x") { const std::string v = val(); char junk = 0; if (std::sscanf(v.c_str(), "%f,%f%c", &o.compareX0, &o.compareX1, &junk) != 2) { std::fprintf(stderr, "--compare-x %s: wants two numbers X0,X1\n", v.c_str()); std::exit(2); } }
+        else if (a == "--compare-t") { const std::string v = val(); char junk = 0; if (std::sscanf(v.c_str(), "%f,%f%c", &o.compareT0, &o.compareT1, &junk) != 2) { std::fprintf(stderr, "--compare-t %s: wants two numbers T0,T1\n", v.c_str()); std::exit(2); } }
+        else if (a == "--fast-factor") o.fastFactor = (float)numArg(a, val());
+        else if (a == "--flow-from") o.flowFrom = (float)numArg(a, val());
+        else if (a == "--ink") o.ink = intArg(a, val()) != 0;
         else if (a == "--ink-port") o.inkPorts.push_back(val());
         else if (a == "--ink-moved") o.inkMoved = val();
         else if (a == "--ink-ports") o.inkKind = val();
-        else if (a == "--ink-stripe-mm") o.inkStripeMM = (float)std::atof(val().c_str());
-        else if (a == "--ink-check") o.inkCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--ink-check-from") o.inkCheckFrom = (float)std::atof(val().c_str());
-        else if (a == "--ink-holes") o.inkHoles = std::atoi(val().c_str()) != 0;
-        else if (a == "--dye") o.dye = std::atoi(val().c_str()) != 0;
+        else if (a == "--ink-stripe-mm") o.inkStripeMM = (float)numArg(a, val());
+        else if (a == "--ink-check") o.inkCheck = intArg(a, val()) != 0;
+        else if (a == "--ink-check-from") o.inkCheckFrom = (float)numArg(a, val());
+        else if (a == "--ink-holes") o.inkHoles = intArg(a, val()) != 0;
+        else if (a == "--dye") o.dye = intArg(a, val()) != 0;
         else if (a == "--dye-ports") o.dyeKind = val();   // "jets" stays when --dye-lines (its rows) comes after it
-        else if (a == "--dye-lines") { o.dyeLines = std::atoi(val().c_str()); if (o.dyeKind != "jets") o.dyeKind = "lines"; }   // with jets: the rows
-        else if (a == "--dye-stripe-mm") o.dyeStripeMM = (float)std::atof(val().c_str());
-        else if (a == "--dye-factor") o.dyeFactor = std::atoi(val().c_str());
-        else if (a == "--dye-maccormack") o.dyeMacCormack = std::atoi(val().c_str()) != 0;
-        else if (a == "--dye-slab-mm") o.dyeSlabMM = (float)std::atof(val().c_str());
-        else if (a == "--dye-depth-panel") o.dyeDepthPanel = std::atoi(val().c_str()) != 0;
-        else if (a == "--dye-absorb-scale") o.dyeAbsorbScale = std::max(0.0f, (float)std::atof(val().c_str()));
-        else if (a == "--dye-edge-x") o.dyeEdgeXMM = (float)std::atof(val().c_str());
+        else if (a == "--dye-lines") { o.dyeLines = intArg(a, val()); if (o.dyeKind != "jets") o.dyeKind = "lines"; }   // with jets: the rows
+        else if (a == "--dye-stripe-mm") o.dyeStripeMM = (float)numArg(a, val());
+        else if (a == "--dye-factor") o.dyeFactor = intArg(a, val());
+        else if (a == "--dye-maccormack") o.dyeMacCormack = intArg(a, val()) != 0;
+        else if (a == "--dye-slab-mm") o.dyeSlabMM = (float)numArg(a, val());
+        else if (a == "--dye-depth-panel") o.dyeDepthPanel = intArg(a, val()) != 0;
+        else if (a == "--dye-absorb-scale") o.dyeAbsorbScale = std::max(0.0f, (float)numArg(a, val()));
+        else if (a == "--dye-edge-x") o.dyeEdgeXMM = (float)numArg(a, val());
         else if (a == "--dye-scheme") o.dyeScheme = val();
-        else if (a == "--dye-tracers") o.dyeTracers = std::atoi(val().c_str());
+        else if (a == "--dye-tracers") o.dyeTracers = intArg(a, val());
         else if (a == "--dye-count") o.dyeCount = val();
-        else if (a == "--dye-colours") o.dyeColours = std::atoi(val().c_str());
-        else if (a == "--truth-tracers-thin") o.truthTracerThin = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--dye-wall-band") o.dyeWallBand = (float)std::atof(val().c_str());
+        else if (a == "--dye-colours") o.dyeColours = intArg(a, val());
+        else if (a == "--truth-tracers-thin") o.truthTracerThin = std::max(1, intArg(a, val()));
+        else if (a == "--dye-wall-band") o.dyeWallBand = (float)numArg(a, val());
         else if (a == "--dye-interp") o.dyeInterp = val();
-        else if (a == "--dye-fill") o.dyeFill = std::atoi(val().c_str());
-        else if (a == "--dye-flux") o.dyeFlux = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--dye-jets-across") o.dyeJetsAcross = std::atoi(val().c_str());
-        else if (a == "--dye-jet-mm") o.dyeJetMM = (float)std::atof(val().c_str());
+        else if (a == "--dye-fill") o.dyeFill = intArg(a, val());
+        else if (a == "--dye-flux") o.dyeFlux = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--dye-walls-before") o.dyeWallsBefore = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--dye-jets-across") o.dyeJetsAcross = intArg(a, val());
+        else if (a == "--dye-jet-mm") o.dyeJetMM = (float)numArg(a, val());
         else if (a == "--dye-pulse") {
             const std::string s = val();
             const std::size_t c = s.find(',');
             if (c == std::string::npos) { std::fprintf(stderr, "--dye-pulse ON,OFF (seconds)\n"); return false; }
-            o.dyePulseOn = (float)std::atof(s.substr(0, c).c_str());
-            o.dyePulseOff = (float)std::atof(s.substr(c + 1).c_str());
+            o.dyePulseOn = (float)numArg(a, s.substr(0, c));
+            o.dyePulseOff = (float)numArg(a, s.substr(c + 1));
         }
         else if (a == "--tg") o.tg = val();
-        else if (a == "--viscosity-x") o.viscosityX = (float)std::atof(val().c_str());
-        else if (a == "--apic") o.apic = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--flip-blend") o.flipBlend = (float)std::atof(val().c_str());
-        else if (a == "--tg-shape-min") o.tgShapeMin = (float)std::atof(val().c_str());
-        else if (a == "--visc-slip") o.viscSlip = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--wake-from") o.wakeFrom = (float)std::atof(val().c_str());
-        else if (a == "--plate-friction") o.plateFriction = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--theta-min") o.thetaMin = (float)std::atof(val().c_str());
-        else if (a == "--slot-angle") o.slotAngle = (float)std::atof(val().c_str());
-        else if (a == "--slot-gap-mm") o.slotGapMM = (float)std::atof(val().c_str());
-        else if (a == "--slot-len-mm") o.slotLenMM = (float)std::atof(val().c_str());
-        else if (a == "--slot-plenum-mm") o.slotPlenumMM = (float)std::atof(val().c_str());
-        else if (a == "--slot-margin-mm") o.slotMarginMM = (float)std::atof(val().c_str());
-        else if (a == "--slot-depth-cells") o.slotDepthCells = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--slot-speed") o.slotSpeed = (float)std::atof(val().c_str());
-        else if (a == "--slot-start") o.slotStart = std::atoi(val().c_str()) != 0;
-        else if (a == "--slot-pre") o.slotPre = std::max(0.0f, (float)std::atof(val().c_str()));
-        else if (a == "--slot-from") o.slotFrom = (float)std::atof(val().c_str());
-        else if (a == "--slot-windows") { const std::string v = val(); std::sscanf(v.c_str(), "%f,%f,%f,%f", &o.slotWin[0], &o.slotWin[1], &o.slotWin[2], &o.slotWin[3]); }
-        else if (a == "--hash") o.hash = std::atoi(val().c_str()) != 0;
-        else if (a == "--visc-reltol") o.viscRelTol = (float)std::atof(val().c_str());
-        else if (a == "--visc-check") o.viscCheck = std::max(0, std::atoi(val().c_str()));
+        else if (a == "--viscosity-x") o.viscosityX = (float)numArg(a, val());
+        else if (a == "--apic") o.apic = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--flip-blend") o.flipBlend = (float)numArg(a, val());
+        else if (a == "--tg-shape-min") o.tgShapeMin = (float)numArg(a, val());
+        else if (a == "--visc-slip") o.viscSlip = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--wake-from") o.wakeFrom = (float)numArg(a, val());
+        else if (a == "--plate-friction") o.plateFriction = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--theta-min") o.thetaMin = (float)numArg(a, val());
+        else if (a == "--slot-angle") o.slotAngle = (float)numArg(a, val());
+        else if (a == "--slot-gap-mm") o.slotGapMM = (float)numArg(a, val());
+        else if (a == "--slot-len-mm") o.slotLenMM = (float)numArg(a, val());
+        else if (a == "--slot-plenum-mm") o.slotPlenumMM = (float)numArg(a, val());
+        else if (a == "--slot-margin-mm") o.slotMarginMM = (float)numArg(a, val());
+        else if (a == "--slot-depth-cells") o.slotDepthCells = std::max(1, intArg(a, val()));
+        else if (a == "--slot-speed") o.slotSpeed = (float)numArg(a, val());
+        else if (a == "--slot-start") o.slotStart = intArg(a, val()) != 0;
+        else if (a == "--slot-pre") o.slotPre = std::max(0.0f, (float)numArg(a, val()));
+        else if (a == "--slot-from") o.slotFrom = (float)numArg(a, val());
+        else if (a == "--slot-windows") { const std::string v = val(); char junk = 0; if (std::sscanf(v.c_str(), "%f,%f,%f,%f%c", &o.slotWin[0], &o.slotWin[1], &o.slotWin[2], &o.slotWin[3], &junk) != 4) { std::fprintf(stderr, "--slot-windows %s: wants four numbers\n", v.c_str()); std::exit(2); } }
+        else if (a == "--hash") o.hash = intArg(a, val()) != 0;
+        else if (a == "--visc-reltol") o.viscRelTol = (float)numArg(a, val());
+        else if (a == "--visc-check") o.viscCheck = std::max(0, intArg(a, val()));
         else if (a == "--obstacle") o.obstacle = val();
-        else if (a == "--dp-check") o.dpCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--rest-check") o.restCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--slot-parabola") o.slotParabola = std::atoi(val().c_str()) != 0;
-        else if (a == "--slot-entrance") o.slotEntrance = std::atoi(val().c_str()) != 0;
-        else if (a == "--slot-flux" || a == "--flux-x") o.slotFlux = std::atoi(val().c_str()) != 0;
-        else if (a == "--split-check") o.splitCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--check-from") o.checkFrom = (float)std::atof(val().c_str());
-        else if (a == "--density-projection") o.densityProjection = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--cyl-d-mm") o.cylDmm = (float)std::atof(val().c_str());
-        else if (a == "--re") o.cylRe = (float)std::atof(val().c_str());
-        else if (a == "--cyl-len-d") o.cylLenD = (float)std::atof(val().c_str());
-        else if (a == "--cyl-h-d") o.cylHD = (float)std::atof(val().c_str());
-        else if (a == "--plate-angle") o.plateAngle = (float)std::atof(val().c_str());
-        else if (a == "--plate-thick-mm") o.plateThickMM = (float)std::atof(val().c_str());
-        else if (a == "--force-from") o.forceFrom = (float)std::atof(val().c_str());
-        else if (a == "--body") o.bodyPresent = std::atoi(val().c_str());
-        else if (a == "--obstacle-force") o.obstacleForce = std::atoi(val().c_str());
-        else if (a == "--inlet-density-fix") o.inletDensityFix = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--inflow-to-face") o.inflowToFace = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--density-mean-outlet") o.densityMeanOutlet = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--density-mean-band") o.densityMeanBand = (float)std::atof(val().c_str());
-        else if (a == "--solver-fixes") o.solverFixes = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--rebound-diag") o.reboundDiag = (float)std::atof(val().c_str());
-        else if (a == "--secondary") o.secondary = std::atoi(val().c_str()) != 0 ? 1 : 0;
+        else if (a == "--dp-check") o.dpCheck = intArg(a, val()) != 0;
+        else if (a == "--rest-check") o.restCheck = intArg(a, val()) != 0;
+        else if (a == "--slot-parabola") o.slotParabola = intArg(a, val()) != 0;
+        else if (a == "--slot-entrance") o.slotEntrance = intArg(a, val()) != 0;
+        else if (a == "--slot-flux" || a == "--flux-x") o.slotFlux = intArg(a, val()) != 0;
+        else if (a == "--split-check") o.splitCheck = intArg(a, val()) != 0;
+        else if (a == "--check-from") o.checkFrom = (float)numArg(a, val());
+        else if (a == "--density-projection") o.densityProjection = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--cyl-d-mm") o.cylDmm = (float)numArg(a, val());
+        else if (a == "--re") o.cylRe = (float)numArg(a, val());
+        else if (a == "--cyl-len-d") o.cylLenD = (float)numArg(a, val());
+        else if (a == "--cyl-h-d") o.cylHD = (float)numArg(a, val());
+        else if (a == "--plate-angle") o.plateAngle = (float)numArg(a, val());
+        else if (a == "--plate-thick-mm") o.plateThickMM = (float)numArg(a, val());
+        else if (a == "--force-from") o.forceFrom = (float)numArg(a, val());
+        else if (a == "--body") o.bodyPresent = intArg(a, val());
+        else if (a == "--obstacle-force") o.obstacleForce = intArg(a, val());
+        else if (a == "--inlet-density-fix") o.inletDensityFix = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--inflow-to-face") o.inflowToFace = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--density-mean-outlet") o.densityMeanOutlet = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--density-mean-band") o.densityMeanBand = (float)numArg(a, val());
+        else if (a == "--solver-fixes") o.solverFixes = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--rebound-diag") o.reboundDiag = (float)numArg(a, val());
+        else if (a == "--fast-diag") o.fastDiag = (float)numArg(a, val());
+        else if (a == "--fast-diag-max") o.fastDiagMax = std::max(1, intArg(a, val()));
+        else if (a == "--max-frame-steps") o.maxFrameSteps = std::max(0, intArg(a, val()));
+        else if (a == "--cut-diag") o.cutDiag = intArg(a, val());
+        else if (a == "--rig-ramp-s") o.rigRampS = (float)numArg(a, val());
+        else if (a == "--secondary") o.secondary = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--secondary-full") o.secondaryFull = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--sec") o.secSettings.push_back(val());
         else if (a == "--subgrid") {
             const std::string s = val();
             if (s == "off" || s == "0") o.subgrid = 0;
@@ -684,14 +843,14 @@ bool parse(int argc, char** argv, Options& o) {
             else if (s == "sigma" || s == "2") o.subgrid = 2;
             else { std::fprintf(stderr, "--subgrid off|wale|sigma\n"); return false; }
         }
-        else if (a == "--subgrid-c") o.subgridC = (float)std::atof(val().c_str());
+        else if (a == "--subgrid-c") o.subgridC = (float)numArg(a, val());
         else if (a == "--truth") o.truth = val();
-        else if (a == "--truth-every") o.truthEvery = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--truth-verify") o.truthVerify = std::atoi(val().c_str()) != 0;
-        else if (a == "--truth-check") o.truthCheck = std::atoi(val().c_str()) != 0;
-        else if (a == "--truth-check-from") o.truthCheckFrom = (float)std::atof(val().c_str());
+        else if (a == "--truth-every") o.truthEvery = std::max(1, intArg(a, val()));
+        else if (a == "--truth-verify") o.truthVerify = intArg(a, val()) != 0;
+        else if (a == "--truth-check") o.truthCheck = intArg(a, val()) != 0;
+        else if (a == "--truth-check-from") o.truthCheckFrom = (float)numArg(a, val());
         else if (a == "--state-format") o.stateFormat = val();
-        else if (a == "--state-thin") o.stateThin = std::max(1, std::atoi(val().c_str()));
+        else if (a == "--state-thin") o.stateThin = std::max(1, intArg(a, val()));
         else if (a == "--truth-compare") o.truthCompare = val();
         else if (a == "--rerun") o.rerunFrom = val();   // read by main before the parse
         else if (a == "--param") {
@@ -715,18 +874,72 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--rig-pins") o.sets.push_back({"RIG_PINS", val()});
         else if (a == "--rig-friction") o.sets.push_back({"RIG_FRICTION", val()});
         else if (a == "--rate-at") o.rateAt.push_back(val());
+        else if (a == "--test-particle") o.testParticles.push_back(val());
         else if (a == "--rig-dye-at") o.rigDyeAt.push_back(val());
-        else if (a == "--pictures-every") o.picturesEvery = std::max(1, std::atoi(val().c_str()));
-        else if (a == "--surface-factor") o.surfaceFactor = std::atoi(val().c_str());
-        else if (a == "--surface-radius") o.surfaceRadius = std::atof(val().c_str());
-        else if (a == "--surface-kernel") o.surfaceKernel = std::atof(val().c_str());
-        else if (a == "--surface-wall-fill") o.surfaceWallFill = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--film") o.film = std::atoi(val().c_str()) != 0 ? 1 : 0;
-        else if (a == "--rig-air-mm") o.rigAirMM = (float)std::atof(val().c_str());
-        else if (a == "--rig-fill-mm") o.rigFillMM = (float)std::atof(val().c_str());
-        else if (a == "--film-angle") o.filmAngle = (float)std::atof(val().c_str());
-        else if (a == "--dye-start") o.dyeStartS = (float)std::atof(val().c_str());
-        else if (a == "--dye-stop") o.dyeStopS = (float)std::atof(val().c_str());
+        else if (a == "--pictures-every") o.picturesEvery = std::max(1, intArg(a, val()));
+        else if (a == "--surface-factor") o.surfaceFactor = intArg(a, val());
+        else if (a == "--surface-radius") o.surfaceRadius = numArg(a, val());
+        else if (a == "--surface-kernel") o.surfaceKernel = numArg(a, val());
+        else if (a == "--surface-wall-fill") o.surfaceWallFill = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--surface-clip") o.surfaceClip = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--level-set") o.levelSet = intArg(a, val()) != 0 ? 1 : 0;      // plan step 30 (2026-12-02)
+        else if (a == "--ls-diag") o.lsDiag = intArg(a, val()) != 0 ? 1 : 0;          // plan step 30
+        else if (a == "--surface-ls") o.surfaceLs = intArg(a, val()) != 0 ? 1 : 0;    // plan step 30
+        else if (a == "--film") o.film = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--rig-air-mm") o.rigAirMM = (float)numArg(a, val());
+        else if (a == "--rig-fill-mm") o.rigFillMM = (float)numArg(a, val());
+        else if (a == "--film-angle") o.filmAngle = (float)numArg(a, val());
+        else if (a == "--dye-start") o.dyeStartS = (float)numArg(a, val());
+        else if (a == "--dye-stop") o.dyeStopS = (float)numArg(a, val());
+        else if (a == "--rig-no-inflow") o.rigNoInflow = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--rig-face-inlet") o.rigFaceInletMM = (float)numArg(a, val());
+        else if (a == "--jet-dump") o.jetDump = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--sheet-diag") o.sheetDiag = intArg(a, val()) != 0 ? 1 : 0;   // plan step 31, output only
+        else if (a == "--jet-window") { if (std::sscanf(val().c_str(), "%f,%f", &o.jetFrom, &o.jetTo) != 2) { std::fprintf(stderr, "--jet-window wants A,B\n"); return false; } }
+        else if (a == "--rig-wake") o.rigWake = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--rig-straightener") o.rigStraightener = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--straight-baffle-x") o.straightBaffleX = (float)numArg(a, val());
+        else if (a == "--straight-baffle-y") { if (std::sscanf(val().c_str(), "%f,%f", &o.straightBaffleLo, &o.straightBaffleHi) != 2) { std::fprintf(stderr, "--straight-baffle-y wants LO,HI\n"); return false; } }
+        else if (a == "--straight-plate-x") o.straightPlateX = (float)numArg(a, val());
+        else if (a == "--straight-hole-mm") o.straightHole = (float)numArg(a, val());
+        else if (a == "--straight-bar-mm") o.straightBar = (float)numArg(a, val());
+        else if (a == "--straight-thick-mm") o.straightThick = (float)numArg(a, val());
+        else if (a == "--straight-offset-mm") o.straightOffset = (float)numArg(a, val());
+        else if (a == "--rig-section") {
+            std::stringstream ss(val());
+            std::string item;
+            while (std::getline(ss, item, ',')) if (!item.empty()) o.sectionX.push_back((float)numArg(a, item));
+        }
+        else if (a == "--section-from") o.sectionFrom = (float)numArg(a, val());
+        else if (a == "--rig-level-profile") o.levelProfile = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--rig-slice") o.sliceY = (float)numArg(a, val());
+        else if (a == "--film-until") o.filmUntil = (float)numArg(a, val());
+        else if (a == "--surface-set") o.sets.push_back({"SURFACE", val()});         // the pool's surface (2026-12-04): start option SURFACE
+        else if (a == "--surface-step") o.sets.push_back({"SURFACE_STEP", val()});   // ... SURFACE_STEP
+        else if (a == "--plate-dye") o.plateDye = val();
+        else if (a == "--plate-dye-where") o.plateDyeWhere = val();
+        else if (a == "--plate-dye-y") {   // Y | LO,HI, read strictly since 2026-12-04 (before, "abc" gave a port from -1 to 1 mm)
+            const std::string v = val();
+            const std::size_t comma = v.find(',');
+            if (comma == std::string::npos) { const float y = (float)numArg(a, v); o.plateDyeYLo = y - 1.0f; o.plateDyeYHi = y + 1.0f; }
+            else { o.plateDyeYLo = (float)numArg(a, v.substr(0, comma)); o.plateDyeYHi = (float)numArg(a, v.substr(comma + 1)); }
+        }
+        else if (a == "--plate-dye-mm") o.plateDyeMM = (float)numArg(a, val());
+        else if (a == "--plate-dye-rate") o.plateDyeRate = (float)numArg(a, val());
+        else if (a == "--plate-dye-colours") o.plateDyeColours = val();
+        else if (a == "--plate-dye-colour") o.plateDyeColour = intArg(a, val());
+        else if (a == "--plate-dye-start") o.plateDyeStart = (float)numArg(a, val());
+        else if (a == "--plate-dye-stop") o.plateDyeStop = (float)numArg(a, val());
+        else if (a == "--plate-dye-at") o.plateDyeAt.push_back(val());
+        else if (a == "--plate-dye-pulse") {   // ON,OFF, read strictly since 2026-12-04
+            const std::string v = val();
+            const std::size_t comma = v.find(',');
+            if (comma == std::string::npos) { std::fprintf(stderr, "--plate-dye-pulse wants ON,OFF\n"); return false; }
+            o.plateDyePulseOn = (float)numArg(a, v.substr(0, comma));
+            o.plateDyePulseOff = (float)numArg(a, v.substr(comma + 1));
+        }
+        else if (a == "--dye-probe") o.dyeProbe = intArg(a, val()) != 0 ? 1 : 0;
+        else if (a == "--dye-map-every") o.dyeMapEvery = std::max(0, intArg(a, val()));
         else if (a == "--rig-dye-colour") o.sets.push_back({"RIG_DYE_COLOUR", val()});
         else { std::fprintf(stderr, "unknown option %s (--help)\n", a.c_str()); return false; }
     }
@@ -930,44 +1143,19 @@ bool listHas(const std::string& list, const char* item) {
 // --param NAME=VALUE (the channel path since plan step 14, the rig path since 2026-11-30): solver settings by their
 // Params name, applied in the order given.  false (and a message) for an unknown name.
 bool applySolverParamOverrides(MACWater3D::Params& p, const Options& o) {
+    // 2026-12-03 (bug scan P2-O1 / P2-O3): every field of MACWater3D::Params can be set by its name (the list:
+    // Sim/Water3D/water3d_params_list.h; before, a hand-kept table lacked useAPIC, flipBlend, densityProjection,
+    // viscositySlipWalls and others), and a value that is not a number / a whole number / 0 or 1 stops the run
+    // (before, "filmEdgeBrake=true" and "=abc" were read as 0).  Not settable here: what the scene's geometry and
+    // seeding were built with (set those with the scene's own options), and the parked two-phase mode.
+    static const char* const kBuiltWith[] = {"particlesPerCell", "borderThickness", "maxParticles", "openTop", "outletPlusX", "liquidFillsBox"};
     for (const auto& kv : o.solverParams) {
-        const double x = std::atof(kv.second.c_str());
         const std::string& n = kv.first;
-        if (n == "reseedInterval") p.reseedInterval = (int)x;
-        else if (n == "reseedRelaxIters") p.reseedRelaxIters = (int)x;
-        else if (n == "reseedRelaxStrength") p.reseedRelaxStrength = (float)x;
-        else if (n == "extrapolationIters") p.extrapolationIters = (int)x;
-        else if (n == "densityRelaxTime") p.densityRelaxTime = (float)x;
-        else if (n == "densityDeadBand") p.densityDeadBand = (float)x;
-        else if (n == "viscosityAbsTol") p.viscosityAbsTol = (float)x;
-        else if (n == "viscosityRelTol") p.viscosityRelTol = (float)x;
-        else if (n == "viscosityConverge") p.viscosityConverge = x != 0.0;
-        else if (n == "pressureReflection") p.pressureReflection = (float)x;
-        else if (n == "transferCompensation") p.transferCompensation = (float)x;
-        else if (n == "particlesToWalls") p.particlesToWalls = x != 0.0;
-        else if (n == "transferCompensationIters") p.transferCompensationIters = (int)x;
-        else if (n == "viscosityPressurePredictor") p.viscosityPressurePredictor = x != 0.0;
-        else if (n == "densityCorrectsPositions") p.densityCorrectsPositions = x != 0.0;
-        else if (n == "reseedAffine") p.reseedAffine = x != 0.0;
-        else if (n == "pressureReflectionGravityMove") p.pressureReflectionGravityMove = x != 0.0;   // 2026-11-30, card only
-        else if (n == "transferCompensationGhosts") p.transferCompensationGhosts = x != 0.0;
-        else if (n == "transferCompensationCutCells") p.transferCompensationCutCells = (float)x;
-        else if (n == "transferCompensationSurfaceBand") p.transferCompensationSurfaceBand = (int)x;   // 2026-11-30
-        else if (n == "transferCompensationMaxShare") p.transferCompensationMaxShare = (float)x;          // 2026-11-30
-        else if (n == "transferCompensationThinOnly") p.transferCompensationThinOnly = x != 0.0;          // 2026-11-30
-        else if (n == "liquidSurfaceByFraction") p.liquidSurfaceByFraction = x != 0.0;                    // 2026-11-30, plan step 45
-        else if (n == "wallGhostMirror") p.wallGhostMirror = x != 0.0;                                    // 2026-11-30, plan step 45
-        else if (n == "filmFloorPressure") p.filmFloorPressure = x != 0.0;                                // 2026-11-30, plan step 46, card only
-        else if (n == "filmFloorFriction") p.filmFloorFriction = x != 0.0;                                // 2026-11-30, plan step 46, card only
-        else if (n == "freeSlipWalls") p.freeSlipWalls = x != 0.0;
-        else if (n == "filmContactAngleDeg") p.filmContactAngleDeg = (float)x;                             // 2026-11-30, plan step 46
-        else if (n == "rimSpillHeight") p.rimSpillHeight = (float)x;                                       // 2026-11-30, plan step 60
-        else if (n == "pressureTol") p.pressureTol = (float)x;
-        else if (n == "pressureMGRelativeTol") p.pressureMGRelativeTol = (float)x;
-        else if (n == "subgridModel") p.subgridModel = (int)x;
-        else if (n == "subgridConstant") p.subgridConstant = (float)x;
-        else if (n == "subgridMaxCfl") p.subgridMaxCfl = (float)x;
-        else { std::fprintf(stderr, "--param %s: not a known solver setting\n", n.c_str()); return false; }
+        for (const char* b : kBuiltWith)
+            if (n == b) { std::fprintf(stderr, "--param %s: the scene is built with this setting; it cannot be changed after the set-up\n", n.c_str()); return false; }
+        if (n.rfind("twoPhase", 0) == 0 || n == "airDensity") { std::fprintf(stderr, "--param %s: the two-phase air mode is not part of this tool's scenes\n", n.c_str()); return false; }
+        std::string why;
+        if (!water3d_params::setByName(p, n, kv.second, &why)) { std::fprintf(stderr, "--param %s=%s: %s\n", n.c_str(), kv.second.c_str(), why.c_str()); return false; }
     }
     return true;
 }
@@ -1019,6 +1207,48 @@ int main(int argc, char** argv) {
     if (!o.compare.empty()) return compareProbes(o);
     if (o.out.empty() || !(o.fps > 0.0) || !(o.seconds >= 0.0)) { usage(); return 2; }
     if (o.scene == "rig") return runRig(o);   // the rig (2026-11-29): its own path, tools/water3d_rig_run.h
+    // 2026-12-04, the mirror of bug scan P2-O1: these options are read by the rig's path only.  Every other scene took them
+    // and did nothing, exit 0 (--scene channel --dye 1 --dye-start 2 dyed from the first step, --film 1 ran without a film
+    // model, --rate-at changed no rate, --pictures-every 5 wrote every picture).  Refused here, as the rig refuses the other
+    // scenes' options.  A switch or an amount given as 0 asks nothing and passes.
+    {
+        struct RigOnly { const char* option; bool zeroAsksNothing; };
+        static const RigOnly kRigOnly[] = {
+            {"--cut-diag", true}, {"--dye-map-every", true}, {"--dye-probe", true}, {"--dye-start", false}, {"--dye-stop", false}, {"--fast-diag", true},
+            {"--fast-diag-max", false}, {"--film", true}, {"--film-angle", false}, {"--film-until", true}, {"--jet-dump", true}, {"--jet-window", false},
+            {"--pictures-every", false}, {"--plate-dye", false}, {"--plate-dye-at", false}, {"--plate-dye-colour", false}, {"--plate-dye-colours", false},
+            {"--plate-dye-mm", false}, {"--plate-dye-pulse", false}, {"--plate-dye-rate", false}, {"--plate-dye-start", false}, {"--plate-dye-stop", false},
+            {"--plate-dye-where", false}, {"--plate-dye-y", false}, {"--rate-at", false}, {"--rebound-diag", true}, {"--rig-air-mm", true},
+            {"--rig-dye-at", false}, {"--rig-face-inlet", true}, {"--rig-fill-mm", true}, {"--rig-level-profile", true}, {"--rig-no-inflow", true},
+            {"--rig-ramp-s", false}, {"--rig-section", false}, {"--rig-slice", false}, {"--rig-straightener", true}, {"--rig-wake", true}, {"--secondary", true},
+            {"--section-from", false}, {"--sheet-diag", true}, {"--straight-baffle-x", false}, {"--straight-baffle-y", false}, {"--straight-bar-mm", false},
+            {"--straight-hole-mm", false}, {"--straight-offset-mm", false}, {"--straight-plate-x", false}, {"--straight-thick-mm", false},
+            {"--surface-factor", false}, {"--surface-kernel", false}, {"--surface-radius", false}, {"--surface-wall-fill", true}, {"--surface-clip", true}, {"--test-particle", false},
+            // the rig's start options (RIG_*; a --set RIG_* is refused below)
+            {"--rig-mode", false}, {"--rig-inlet", false}, {"--rig-lps", false}, {"--rig-dye", false}, {"--rig-dye-colours", false}, {"--rig-dye-colour", false},
+            {"--rig-notch-w-mm", false}, {"--rig-notch-d-mm", false}, {"--rig-sill-mm", false}, {"--rig-hole-mm", false}, {"--rig-cc", false},
+            {"--rig-plate-x", false}, {"--rig-plate-deg", false}, {"--rig-pins", false}, {"--rig-friction", false}};
+        bool refused = false;
+        for (const RigOnly& n : kRigOnly) {
+            if (!o.given.count(n.option)) continue;
+            const auto gv = o.givenValue.find(n.option);
+            if (n.zeroAsksNothing && gv != o.givenValue.end() && gv->second == "0") continue;
+            std::fprintf(stderr, "%s is used by --scene rig only (this is --scene %s); remove it\n", n.option, o.scene.c_str());
+            refused = true;
+        }
+        bool sceneSetToRig = false;   // --set SCENE=rig without --scene rig: the start options then build the rig's tank, RIG_* belong to it
+        for (const auto& kv : o.sets) if (kv.first == "SCENE" && kv.second == "rig") sceneSetToRig = true;
+        if (!refused && !sceneSetToRig) {   // (a refused --rig-* option above is in `sets` as its RIG_* too: named once)
+            for (const auto& kv : o.sets) {
+                if (kv.first.rfind("RIG_", 0) != 0) continue;
+                std::fprintf(stderr, "--set %s=%s: a start option of the rig (this is --scene %s); remove it\n", kv.first.c_str(), kv.second.c_str(), o.scene.c_str());
+                refused = true;
+            }
+        }
+        if (refused) return 2;
+    }
+    if (o.secondaryFull || !o.secSettings.empty()) { std::fprintf(stderr, "--secondary-full / --sec: the rig only (--scene rig)\n"); return 2; }
+    if (o.levelSet || o.lsDiag || o.surfaceLs) { std::fprintf(stderr, "--level-set / --ls-diag / --surface-ls: the rig only (--scene rig; elsewhere --param levelSetGhost=1 / levelSetMask=1)\n"); return 2; }
     // The channel's inlet, chosen by plan step 10 on 2026-11-24 (reports/step10-solver-damping-2026-11-24.md): of the
     // inlet speeds, carriers and time steps tried in the channel with its three plates, 2 cm/s mean (0.2 L/s) with
     // APIC and the usual 20 ms time step cap was the least damped setting (3.9 x water at the plates' gap against 5.6
@@ -1069,6 +1299,13 @@ int main(int argc, char** argv) {
     const bool slotScene = (o.scene == "slot");      // plan step 11: flow between two SDF plates
     const bool channel = (o.scene == "channel") || box || slotScene;   // the box and the slot run through the channel's set-up (full, no plates)
     if (box && o.inlet) { std::fprintf(stderr, "--scene box has no inlet\n"); return 2; }
+    // 2026-12-04 (bug scan P2-C1): the channel with its inlet is a full conduit; gravity is folded into the pressure there,
+    // which holds only without a free surface.  With --fill-mm it ran a free surface with gravity 0 (exit 0).  Refused.
+    if (channel && o.inlet && o.fillMM > 0.0f) {
+        std::fprintf(stderr, "--fill-mm with an inlet: the channel with its inlet runs full of water (gravity is folded into the pressure, which holds only "
+                             "without a free surface). Give --inlet 0 with --fill-mm, or use --scene rig for a part-filled trough with a through-flow\n");
+        return 2;
+    }
     if (o.ink && !(o.scene == "channel" && o.inlet)) { std::fprintf(stderr, "--ink needs --scene channel --inlet 1\n"); return 2; }
     if (o.dye && !(o.scene == "channel" && o.inlet)) { std::fprintf(stderr, "--dye needs --scene channel --inlet 1\n"); return 2; }
     if (o.dye && o.dyeFactor != 1 && o.dyeFactor != 2) { std::fprintf(stderr, "--dye-factor 1|2\n"); return 2; }
@@ -1090,17 +1327,54 @@ int main(int argc, char** argv) {
 
     // ---- set up exactly as the viewer's bake of the workspace as set up
     UI::Settings cfg;
+    std::vector<std::string> optionErrors;   // 2026-12-03 (bug scan P2-O3): a bad value stops the run instead of being replaced
     Water3DSetup::applyStartOptions(cfg, [&](const char* n) -> const char* {
         auto it = opts.find(n);
         return it == opts.end() ? nullptr : it->second.c_str();
-    });
+    }, &optionErrors);
+    if (!optionErrors.empty()) {
+        for (const std::string& e : optionErrors) std::fprintf(stderr, "start option %s\n", e.c_str());
+        return 2;
+    }
+    if (opts.count("BACKEND")) { std::fprintf(stderr, "--set BACKEND: use --backend cuda|cpu (the run's backend is not a start option here)\n"); return 2; }
     cfg.water3DBackendMode = (o.backend == "cpu") ? 1 : 2;
     if (o.dtMax > 0.0f) cfg.dtMax = o.dtMax;
     if (o.cfl > 0.0f) cfg.cfl = o.cfl;
     if (o.dtMin >= 0.0f) cfg.dtMin = o.dtMin;
+    if (cfg.dtMax < cfg.dtMin) {
+        // 2026-12-04: the step rule never goes under the smallest step, so a cap below it was silently raised to it
+        // (--dt-max 0.00069 ran at 1 ms)
+        std::fprintf(stderr, "--dt-max %g s is below the smallest step (--dt-min, %g s): the cap would be ignored; give --dt-min %g as well\n",
+                     (double)cfg.dtMax, (double)cfg.dtMin, (double)cfg.dtMax);
+        return 2;
+    }
     cfg.water3DMaxParticles = std::clamp(cfg.water3DMaxParticles, 10000, 50000000);   // as the viewer's panels do
     MACWater3D w3(1, 1, 1, 1.0f, Water3DSetup::kDtInitial);
+    // Params::pressureReflectionSmoothLimit (2026-12-03): one line, however the run ends, on how often and how widely the
+    // limit acted (a smooth flow must show steps_limited=0); printed only when the limit is on
+    struct ReflectionLine {
+        const MACWater3D& sim;
+        ~ReflectionLine() {
+            const MACWater3D::PressureSolveTotals& pt = sim.pressureSolveTotals();   // review B9: how the pressure solves ended
+            if (pt.steps > 0)
+                std::printf("RUN_SOLVE steps=%lld solves_per_step=%.2f iterations_per_solve=%.2f iterations_per_step=%.2f cap_hits=%lld steps_with_cap_hit=%lld breakdowns=%lld\n",
+                            pt.steps, (double)pt.solves / (double)pt.steps, pt.solves > 0 ? (double)pt.iterations / (double)pt.solves : 0.0,
+                            (double)pt.iterations / (double)pt.steps, pt.capHits, pt.stepsWithCapHit, pt.breakdowns);
+            const MACWater3D::ReflectionLimitTotals& rt = sim.reflectionLimitTotals();
+            if (rt.steps <= 0 || sim.reflectionSmoothLimitInUse() <= 0.0f) return;
+            const double ns = (double)rt.steps;
+            std::printf("RUN_REFLECTION smooth_limit=%g gravity_x=%g steps=%lld steps_limited=%lld limited_cells_per_step=%.2f stopped_cells_per_step=%.2f "
+                        "liquid_cells_per_step=%.0f limited_share_of_liquid=%.6f max_limited_cells=%d\n",
+                        (double)sim.reflectionSmoothLimitInUse(), (double)sim.params.pressureReflectionSmoothGravity, rt.steps, rt.limitedSteps,
+                        rt.limitedCells / ns, rt.stoppedCells / ns, rt.liquidCells / ns,
+                        rt.liquidCells > 0.0 ? rt.limitedCells / rt.liquidCells : 0.0, rt.maxLimitedCells);
+        }
+    } reflectionLine{w3};
+    w3.strictBackend = (o.backend != "cpu");   // a card run never goes on with the CPU solver (MACWater3D::fault, 2026-12-03)
     if (o.brk == "no_push") w3.solidTest.noPush = true;
+    if (o.brk == "nan_face") w3.faultTestNaNStep = 3;   // deliberate error: one NaN velocity face at step 3 (the run must stop with RUN_ERROR)
+    if (o.brk == "nan_particle") w3.faultTestNaNParticleStep = 3;   // deliberate error: the first particle's velocity NaN from step 3 on (the scan's P2-N3)
+    if (o.brk == "corr_inflow") w3.correctionKeepsInflowFaces = true;   // deliberate error (CPU): the correction field carries the inflow velocity (review G, 8)
     if (o.brk == "no_extend") w3.solidTest.noLiquidExtend = true;
     if (o.brk == "outlet_backflow") w3.solidTest.outletBackflow = true;
     if (o.brk == "ink_unsorted") w3.inkTestUnsorted = true;
@@ -1112,7 +1386,30 @@ int main(int argc, char** argv) {
     if (o.brk == "friction_all_solids") w3.solidTest.frictionAllSolids = true;
     if (o.brk == "friction_inside_to_wall") w3.solidTest.frictionInsideToWall = true;
     if (o.brk == "friction_mirror_closed_only") w3.solidTest.frictionMirrorClosedOnly = true;
-    Water3DSetup::startAsSetUp(w3, cfg);
+    if (channel) {
+        // 2026-12-04 (patch review F3): the channel, the box, the slot and the benchmark bodies are built by this tool
+        // AFTER the start as set up, with its own solver block (--solver-fixes, --param, ...).  The recipe's start options
+        // would act on the scene that is thrown away, or be overwritten: refused here, with the option that does work.
+        static const char* const kRecipeOptions[] = {"FIXES", "PARAM", "FILM", "FILM_ANGLE", "FILM_BRAKE", "FILM_UNTIL", "SURFACE", "SURFACE_STEP"};
+        for (const auto& kv : o.sets)
+            for (const char* name : kRecipeOptions)
+                if (kv.first == name) {
+                    std::fprintf(stderr, "--set %s: scene %s builds its solver from this tool's own options; use --solver-fixes 0|1 and --param NAME=VALUE (the film model is for free-surface scenes)\n",
+                                 name, o.scene.c_str());
+                    return 2;
+                }
+    }
+    {
+        std::string recipeRefused;   // FIXES / FILM / PARAM given with --set (2026-12-03: the shared recipe, Water3DSetup::applyRecipe)
+        if (!Water3DSetup::startAsSetUp(w3, cfg, &recipeRefused)) { std::fprintf(stderr, "%s\n", recipeRefused.c_str()); return 2; }
+    }
+    // 2026-12-03 (bug scan P2-B1): the backend that runs is the one asked for.  Before, a missing card gave a CPU run with
+    // exit 0 (the card-only physics silently off).
+    if (o.backend != "cpu" && !w3.isCudaEnabled()) {
+        std::printf("RUN_ERROR no usable graphics card: this run was asked for on the card (--backend cuda, the default); use --backend cpu for the CPU solver\n");
+        std::fprintf(stderr, "no usable graphics card (--backend cuda); nothing was run\n");
+        return 3;
+    }
 
     const Vec3 tank = w3.tankInterior();
     const Vec3 origin = w3.tankOrigin();
@@ -1295,7 +1592,10 @@ int main(int argc, char** argv) {
         if (o.flipBlend >= 0.0f) p.flipBlend = o.flipBlend;
         if (o.brk == "pic") { p.useAPIC = false; p.flipBlend = 0.0f; }   // deliberate error: pure PIC, the most damping carrier
         // walls without any friction: also the viscosity solve free slip (the box's default; Params::viscositySlipWalls)
-        p.viscositySlipWalls = (o.viscSlip >= 0) ? (o.viscSlip != 0) : (box || slotScene);
+        // (assigned only where this tool decides it: in a scene started as set up, tap10 or the glass, a value from the
+        // recipe or --set PARAM= is kept; 2026-12-04, patch review F3)
+        if (o.viscSlip >= 0) p.viscositySlipWalls = o.viscSlip != 0;
+        else if (channel) p.viscositySlipWalls = (box || slotScene);
         if (o.thetaMin > 0.0f) p.frictionThetaMin = o.thetaMin;
         if (o.viscRelTol > 0.0f) p.viscosityRelTol = o.viscRelTol;
         if (o.viscCheck > 0) p.viscosityCheckSweeps = o.viscCheck;
@@ -1314,6 +1614,7 @@ int main(int argc, char** argv) {
         // --param NAME=VALUE: solver settings by their Params name (diagnosis and the fixes' switches)
         if (!applySolverParamOverrides(p, o)) return 2;
         if (p.subgridModel != 0 && o.backend == "cpu") { std::fprintf(stderr, "--subgrid: the subgrid model runs on the card only (--backend cuda)\n"); return 2; }
+        if ((p.levelSetGhost || p.levelSetMask || p.capillaryPressure) && o.backend == "cpu") { std::fprintf(stderr, "levelSetGhost / levelSetMask / capillaryPressure: the level set runs on the card only (--backend cuda)\n"); return 2; }
         // plan step 12: the exact answers use the intended values; the deliberate errors change only the solver's
         nuIntended = p.viscosity; gIntended = p.gravity;
         if (o.brk == "visc_half") p.viscosity *= 0.5f;
@@ -1410,6 +1711,7 @@ int main(int argc, char** argv) {
         if (o.dyeWallBand >= 0.0f) w3.dyeWallBandCells = o.dyeWallBand;
         w3.dyeTracerInterp = (o.dyeInterp == "trilinear") ? 0 : 1;
         if (o.dyeFlux >= 0) w3.dyeFluxForm = o.dyeFlux != 0;
+        if (o.dyeWallsBefore >= 0) w3.dyeWallsBefore = o.dyeWallsBefore != 0;
         w3.dyeEnabled = true;
         w3.clearDye();
         if (o.dyeFill >= 0) w3.dyeFillTracers(o.dyeFill);   // test: the whole channel dyed from the start
@@ -1848,6 +2150,7 @@ int main(int argc, char** argv) {
     // the static files: grid description, SDF, open fractions, solids as OBJ
     auto writeStatic = [&]() {
         if (!tr.grid) return;
+        w3.refreshSolids();   // the solids as the steps will use them (2026-12-03, bug scan D1; see the rig's writer)
         w3.syncHostAll();
         std::vector<float> node = w3.solidNodePhi();
         if (node.size() != (std::size_t)(w3.nx + 1) * (w3.ny + 1) * (w3.nz + 1)) node.assign((std::size_t)(w3.nx + 1) * (w3.ny + 1) * (w3.nz + 1), 1.0e9f);
@@ -3595,6 +3898,11 @@ int main(int argc, char** argv) {
         writeStatic();
         if (tr.params) { tr.start = buildRunJson(false); writeRunJson(tr.start); }
     }
+    // 2026-12-02 (plan step 55): a card run stops when the card fails (the solver would go on with the CPU solver,
+    // hours per frame on a large grid) or when a frame needs more than --max-frame-steps steps (a collapsed time step)
+    const bool cudaAtStart = w3.isCudaEnabled();
+    bool runStopped = false;
+    std::string stopReason;   // why a run stopped early (run.json "stopped"; 2026-12-03, bug scan P2-R1)
     while (clock.nextFrame < clock.totalFrames) {
         if (!slotSwitched && w3.simulatedTime() >= (double)o.slotPre - 1.0e-9) {
             MACWater3D::Params p = w3.params;
@@ -3617,6 +3925,20 @@ int main(int argc, char** argv) {
             }
         } else {
             stepped = clock.stepTowardsFrame(w3, cfg);
+        }
+        if (stepped && (w3.fault() != MACWater3D::Fault::None || (cudaAtStart && !w3.isCudaEnabled()))) {
+            // MACWater3D::fault (2026-12-03): non-finite values, a failed card, the card out of memory
+            stopReason = (w3.fault() != MACWater3D::Fault::None) ? std::string(MACWater3D::faultName(w3.fault())) + ": " + w3.faultMessage() : "the card failed";
+            std::printf("RUN_ERROR %s at t=%.6f s (frame %d, step %lld); the run stops\n", stopReason.c_str(), w3.simulatedTime(), clock.nextFrame, clock.stepsTotal);
+            runStopped = true;
+            break;
+        }
+        if (stepped && o.maxFrameSteps > 0 && clock.stepsThisFrame > o.maxFrameSteps) {
+            std::printf("RUN_STALL frame %d needs more than %d steps (t=%.6f s, smallest step %.3g s, max speed %.4g m/s); the run stops\n",
+                        clock.nextFrame, o.maxFrameSteps, w3.simulatedTime(), (double)clock.dtMinSeen, (double)w3.stats().maxSpeed);
+            stopReason = "stalled: a frame needed more steps than --max-frame-steps";
+            runStopped = true;
+            break;
         }
         if (stepped) {
             if (o.dye) { dyeMsSum += w3.dyeLastStepMs; dyeMsMax = std::max(dyeMsMax, (double)w3.dyeLastStepMs); ++dyeMsSteps; }
@@ -3660,7 +3982,9 @@ int main(int argc, char** argv) {
         for (const auto& fb : tr.frameFileBytes) perFrame += fb.second;
         for (const auto& sf : tr.staticFiles) staticBytes += sf.second;
         if (tr.params) {
-            J r = buildRunJson(true);
+            // 2026-12-03 (bug scan P2-R1): a run that stopped early is not "complete" (before: true, with the planned frame count)
+            J r = buildRunJson(!runStopped);
+            if (runStopped) r.set("stopped", J::str(stopReason));
             J files = J::obj();
             J sa = J::arr();
             for (const auto& sf : tr.staticFiles) { J e = J::obj(); e.set("path", J::str(sf.first)).set("bytes", J::integer(sf.second)); sa.push(e); }
@@ -3780,6 +4104,18 @@ int main(int argc, char** argv) {
                     winIn > 0 ? winOut / winIn : 0.0, particlesFull, winNMin, winNMax,
                     particlesFull > 0 ? std::max(std::fabs((double)winNMin / particlesFull - 1.0), std::fabs((double)winNMax / particlesFull - 1.0)) : 0.0,
                     backFrames > 0 ? backFracSum / backFrames : 0.0, backFracMax, (Q > 0 && backFrames > 0) ? backRateSum / backFrames / Q : 0.0, Q > 0 ? backRateMax / Q : 0.0);
+        if (!w3.isCudaEnabled() && o.scene == "channel") {
+            // 2026-12-04 (review G, difference 8): how full the first cell layer behind the inlet is, CPU runs (the particles
+            // are on the host).  With the CPU's old density correction (--break corr_inflow) the layer is thinned out.
+            const int bt0 = w3.effectiveBorderThickness();
+            const double x0 = (double)bt0 * w3.dx, x1 = x0 + (double)w3.dx;
+            long long inLayer = 0;
+            for (const MACWater3D::Particle& q : w3.particles)
+                if (q.phase != MACWater3D::kPhaseAir && q.x >= x0 && q.x < x1) ++inLayer;
+            const double nominal = (double)std::max(1, w3.params.particlesPerCell) * (double)(w3.ny - 2 * bt0) * (double)(w3.nz - 2 * bt0);
+            std::printf("FLOW_INLET_LAYER backend=cpu particles=%lld nominal=%.0f fill=%.4f (the first cell layer behind the inlet face; 1 = as seeded)\n",
+                        inLayer, nominal, nominal > 0.0 ? (double)inLayer / nominal : 0.0);
+        }
         if (o.profileCheck && profFrames > 0) {
             const int bt0 = w3.effectiveBorderThickness();
             const int nyIn = w3.ny - 2 * bt0, nzIn2 = w3.nz - 2 * bt0;
@@ -3803,7 +4139,11 @@ int main(int argc, char** argv) {
     }
     if (o.dye) {
         // the bookkeeping: put in = inside + left up to the scheme's error (semi-Lagrangian steps do not conserve)
-        const double in = w3.dyeEmitted[0] + w3.dyeEmitted[1] + w3.dyeEmitted[2], left = w3.dyeLeft[0] + w3.dyeLeft[1] + w3.dyeLeft[2],
+        // 2026-12-04 (review D-11): the tracers the free-surface rule removed ("lost") are part of the books: put in = inside +
+        // left + lost.  Before, a run with that rule on printed its lost dye as a balance error and DYE_TRACERS did not name it.
+        const double tracerVol = w3.dyeTracersOn() ? std::pow((double)w3.dyeTracerSpacing(), 3.0) : 0.0;
+        const double lostVol = tracerVol * (double)(w3.dyeTracersLost[0] + w3.dyeTracersLost[1] + w3.dyeTracersLost[2]);
+        const double in = w3.dyeEmitted[0] + w3.dyeEmitted[1] + w3.dyeEmitted[2], left = w3.dyeLeft[0] + w3.dyeLeft[1] + w3.dyeLeft[2] + lostVol,
                      inside = dyeInsideLast[0] + dyeInsideLast[1] + dyeInsideLast[2];
         std::printf("DYE factor=%d cells=%lld cell_mm=%.3f MB=%.1f ms_per_step_mean=%.3f ms_per_step_max=%.3f steps=%lld scheme=%s ports=%s colours=%d"
                     " put_in_L=%.6f,%.6f,%.6f inside_L=%.6f,%.6f,%.6f left_L=%.6f,%.6f,%.6f balance_error_of_put_in=%.5f min=%.6f max=%.6f sum_max=%.6f\n",
@@ -3814,11 +4154,12 @@ int main(int argc, char** argv) {
                     dyeMinSeen < 1e29f ? dyeMinSeen : 0.0f, dyeMaxSeen > -1e29f ? dyeMaxSeen : 0.0f, dyeSumMaxSeen);
         if (w3.dyeTracersOn())   // 2026-11-28: the tracer scheme's own numbers (its bookkeeping is exact by construction: a tracer is in, inside or out)
             std::printf("DYE_TRACERS per_dye_cell=%d spacing_mm=%.3f born=%lld,%lld,%lld gone=%lld,%lld,%lld alive=%lld slots=%lld not_born_store_full=%lld store_MB=%.1f pulse_on_off_s=%.3f,%.3f"
-                        " interp=%s volume_flux=%d wall_band_cells=%.2f pushed_out_of_solids=%lld\n",
+                        " interp=%s volume_flux=%d wall_band_cells=%.2f pushed_out_of_solids=%lld lost_at_the_surface=%lld,%lld,%lld\n",
                         w3.dyeTracersPerAxisClamped() * w3.dyeTracersPerAxisClamped() * w3.dyeTracersPerAxisClamped(), 1000.0 * w3.dyeTracerSpacing(),
                         w3.dyeTracersIn[0], w3.dyeTracersIn[1], w3.dyeTracersIn[2], w3.dyeTracersOut[0], w3.dyeTracersOut[1], w3.dyeTracersOut[2], w3.dyeTracersAlive(), w3.dyeTracerSlots,
                         w3.dyeTracersDropped, w3.dyeTracerStoreMB, o.dyePulseOn, o.dyePulseOff,
-                        w3.dyeTracerInterp != 0 ? "divergence_free" : "trilinear", w3.dyeFluxForm ? 1 : 0, w3.dyeWallBandCells, w3.dyeTracersPushed);
+                        w3.dyeTracerInterp != 0 ? "divergence_free" : "trilinear", w3.dyeFluxForm ? 1 : 0, w3.dyeWallBandCells, w3.dyeTracersPushed,
+                        w3.dyeTracersLost[0], w3.dyeTracersLost[1], w3.dyeTracersLost[2]);
         if (w3.dyeTracersOn()) {
             // DYE_SPREAD (2026-11-28): how evenly the dye's tracers lie.  With --dye-fill (all water dyed from the
             // start) the sum of the colours has to read 1 in every dye cell of the water for as long as the run goes:
@@ -4377,5 +4718,5 @@ int main(int argc, char** argv) {
                     vr, vu, vortexBaseFor(flow, o, inletMean), T, vxE[0], vxE.back(), rho, expect(nuWater), expect(w3.params.viscosity), nuEff / nuWater);
     }
     if (wantCuda && !st.cudaEnabled) { std::fprintf(stderr, "the CUDA backend was requested but did not run (%s)\n", st.backendName); return 3; }
-    return 0;
+    return runStopped ? 3 : 0;
 }

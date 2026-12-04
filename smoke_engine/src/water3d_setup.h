@@ -38,7 +38,9 @@ float cellSizeOf(const UI::Settings& s, int gx, int gy, int gz);
 // `get(name)` returns the value or nullptr; the viewer passes the environment ("VIZIOR_WATER3D_" + name), the
 // command-line run its scene and --set options.  One parser, so both read a switch the same way.
 using OptionLookup = std::function<const char*(const char*)>;
-void applyStartOptions(UI::Settings& s, const OptionLookup& get);
+// errors (2026-12-03): one line per option whose value cannot be read or built ("RIG_LPS=5: wants a number from 0 to 2");
+// such an option leaves its setting untouched, and the caller must stop when the list is not empty.
+void applyStartOptions(UI::Settings& s, const OptionLookup& get, std::vector<std::string>* errors = nullptr);
 // The names applyStartOptions reads (for --help and for refusing a misspelt --set).
 const std::vector<std::string>& startOptionNames();
 
@@ -66,9 +68,21 @@ float ruleStep(const MACWater3D& w3, const UI::Settings& s, MACWater3D::StepLimi
 // The settings' fluid, pressure, transfer, two-phase and backend choices into the solver.  asSetUp = false is the
 // procedural hidden scene of the old bake (fixed step, closed top).
 void configure(const UI::Settings& cfg, MACWater3D& w3, bool asSetUp);
-// A run of the workspace as set up (the viewer's bake and Water3DRun): the solver goes through what a start of
-// the live workspace goes through (grid or tank, start scene, every setting, backend, nozzle through the guards).
-void startAsSetUp(MACWater3D& w3, UI::Settings& cfg);
+// The solver's recipe for the running scene (2026-12-03, bug scan P2-V1): the fixes after plan step 14 with their
+// free-surface set (Settings::water3DSolverFixes), the open air above the rim (water3DRigAirMM), the floor's film model
+// (water3DFilm, water3DFilmAngleDeg, water3DFilmEdgeBrake) and the solver settings given by name (water3DParamOverrides),
+// in that order.  One function for the live view, its bake and Water3DRun: what one runs, all run.  Returns false and the
+// reason in *refused (also kept in Settings::water3DRecipeRefused) when the settings ask for something that cannot run
+// (a card-only model on the CPU solver, an unknown setting name); the solver's settings are then left as they were.
+bool applyRecipe(MACWater3D& w3, UI::Settings& s, std::string* refused = nullptr);
+// The recipe's solver settings by name ("name=value;name=value") into p; false and the reason for an unknown name,
+// an unreadable value, a setting the scene is built with, or a two-phase setting.
+bool applyParamOverrides(MACWater3D::Params& p, const char* list, std::string* refused);
+// The start of a scene (2026-12-03: THE start for the live view, its bake and Water3DRun): default solver settings,
+// the grid or tank, the start scene (solids, water, inlets), every setting, the backend, the recipe (applyRecipe), the
+// nozzle through its guards.  false and the reason in *refused when the recipe was refused (the scene is set up
+// without it; a tool must stop, the viewer shows the reason).
+bool startAsSetUp(MACWater3D& w3, UI::Settings& cfg, std::string* refused = nullptr);
 
 // Liquid now (L): liquid particles of the last step x particle volume.
 double liquidLitres(const MACWater3D& w3);
@@ -232,14 +246,61 @@ struct RigPlate {
 std::vector<RigPlate> rigPlates(const UI::Settings& s, const MACWater3D::Vec3& tankInterior);
 // The rig's SDF solids: the three plates, their pins and the notched outlet wall (three boxes); `friction`: SolidSpec::wallFriction.
 std::vector<MACWater3D::SolidSpec> rigSolids(const UI::Settings& s, const MACWater3D::Vec3& tankInterior, bool friction);
+// The flow straightener (plan step 61, 2026-12-01; moved here from tools/water3d_rig_run.h on 2026-12-03 unchanged, so the
+// viewer and Water3DRun --rig-straightener 1 build it with one piece of code), between the inlet wall and plate A, as SDF boxes
+// (tank metres) with the plates' wall friction, from Settings::water3DRigStraight*:
+//  - a solid baffle across the whole width, from LO to HI mm over the floor, T thick: the jets hit it and lose their
+//    momentum on it; the water passes under it (along the floor) and over it;
+//  - a perforated plate across the whole width from the floor to the rim (through the lid on the usual grid), T thick, with
+//    square holes H wide and bars B wide; the pattern starts O mm from the front wall and the floor, the first row of holes
+//    is open at the floor (no water held back behind it), what is left at the far wall and under the rim is a bar.
+// Built of axis-aligned boxes; with O = 1 mm on the 2 mm grid every face lies mid-cell (none on a cell-face plane, where the
+// cut-cell open fractions would be decided by rounding).  The boxes reach kChannelPlateWallOverlap into the side walls and the floor.
+// Not part of the user's CAD.
+std::vector<MACWater3D::SolidSpec> rigStraightenerSpecs(const UI::Settings& s, const MACWater3D::Vec3& tankInterior, bool friction);
+// Adds the straightener to a running rig when Settings::water3DRigStraightener is on (nothing otherwise): its boxes with the
+// rig's wall friction, then MACWater3D::refreshSolids.  Called AFTER the rig is set up (the water seeded), as Water3DRun has
+// done since step 61: in a filled or full start the water already in the new boxes is pushed out by the solver as for the
+// plates (the bug scan of 2026-12-03 measured 31 mL squeezed onto its faces at t = 0 in a filled start; kept as it is so the
+// viewer, its bake and Water3DRun stay alike).  Callers: the viewer's restart (main.cpp activateWorkspace, after seedScene),
+// its bake of the workspace as set up (after startAsSetUp) and Water3DRun's rig path (after startAsSetUp and its test inlets).
+// Sets Settings::water3DRigStraightenerRunning.  Returns the boxes added.
+std::vector<MACWater3D::SolidSpec> addRigStraightener(MACWater3D& w3, UI::Settings& s);
 // Hole q as the solver's emitter (tank metres): a round opening in the left wall, plug flow along +x, the jet's area
 // the hole's x Settings::water3DRigContraction, its share (by area) of the total flow `lps`, ramped over kChannelRampS.
 MACWater3D::EmitterSpec rigHoleSpec(const MACWater3D& w3, const RigHoleMM& h, float contraction, float lps, float totalArea);
-// The rig's start (seedScene for UI::kWater3DSceneRig): solids, holes, outlet, and the water of the start mode.
+// The rig's start (seedScene for UI::kWater3DSceneRig): solids (with the flow straightener when switched on), the water of
+// the start mode (to Settings::water3DRigFillMM when set), holes, outlet.
 void seedRig(MACWater3D& w3, UI::Settings& s);
 // Dye of the running rig (with syncDye): one round port per hole (Settings::water3DRigDyeHole / water3DRigDyeColour),
-// the dye's free-surface rule in the empty mode (MACWater3D::dyeFreeSurface).  Returns true when it changed.
+// the dye's free-surface rule in the empty mode (MACWater3D::dyeFreeSurface), and the plates' dye ports (below; their
+// own switch: the dye's work is on while either is on).  Returns true when it changed.
 bool syncRigDye(MACWater3D& w3, const UI::Settings& s);
+// The plates' dye ports (plan step 62, 2026-12-01): for every plate A, B, C and every place in
+// Settings::water3DRigPlateDyeWhere (tip, up, down in that order) a MACWater3D::DyeSource: a box (grid metres) beside the
+// plate, size water3DRigPlateDyeSizeMM across and water3DRigPlateDyeYLoMM..YHiMM over the floor, rate
+// water3DRigPlateDyeRate mL/min per mm of height, colour per plate (several places: colour by place, tip red, up green,
+// down white), its own random seed; open (DyeSource::enabled) while water3DRigPlateDyeOn and the plate's switch.
+// tip: centre 1.5 mm beyond the free edge in the plate's mid-plane; up: on the face that meets the flow, centre 2 mm back
+// from the edge and 1.5 mm off the face; down: the same on the lee face.
+struct RigPlateDyePort {
+    MACWater3D::DyeSource source;
+    int plate = 0;                       // 0 A, 1 B, 2 C
+    int where = 0;                       // 0 tip, 1 up, 2 down
+    MACWater3D::Vec3 centreTank;         // the box's centre, tank metres
+    double rateMlMin = 0.0;              // mL/min of water dyed at full strength
+};
+std::vector<RigPlateDyePort> rigPlateDyePorts(const UI::Settings& s, const MACWater3D& w3);
+const char* rigPlateDyeWhereName(int where);   // "tip" "up" "down"
+// An opening (a rig hole, the channel's inlet) whose faces cover less than this share of its flow integral lies partly in a
+// wall, in a solid or outside the tank (MACWater3D::EmitterReport::openShare; 2026-12-04, bug scan P2-E1): the runner prints
+// RIG_WARNING, the Inspector shows the row in the warning colour.  The standard holes are at 0.99 or above at 1 to 2 mm cells
+// (the sub-samples' quadrature).
+constexpr double kOpeningOpenShareWarn = 0.98;
+int rigPlateDyeWhereMask(const char* list);    // "tip,up" -> 1 | 2 (Settings::water3DRigPlateDyeWhere); -1 for an unknown name
+// The ports into MACWater3D::dyeSources (rebuilt when their geometry, colour, rate or timing changes; otherwise only the
+// open switches follow the settings).  Nothing happens while the ports were never switched on (the default).
+bool syncRigPlateDye(MACWater3D& w3, const UI::Settings& s);
 // What the rig's set-up settings were when the running rig started, packed (Settings::water3DRigRunningSig): the
 // panels compare it with the settings to say "not applied yet".
 void rigSignature(const UI::Settings& s, float out[UI::kWater3DRigSigLen]);

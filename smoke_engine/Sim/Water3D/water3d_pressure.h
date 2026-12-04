@@ -340,6 +340,7 @@ inline void MACWater3D::projectLiquid() {
             effectivePressureTol(),   // 1/s, scaled with the box (Params::referenceBoxSize)
             projectionDt());
         const int componentIters = pressurePoisson.lastIterations();
+        notePressureSolve(componentIters, componentIters >= std::max(1, params.pressureMGVCycles), false);   // review B9: ended at the cap
 
         const auto solveEnd = clock::now();
         totalPressureMs += std::chrono::duration<float, std::milli>(solveEnd - solveStart).count();
@@ -525,7 +526,10 @@ inline void MACWater3D::projectLiquid() {
             }
         }
     }
-    lastPressureResidual = postProjectionMaxDivergence;
+    // max |r| in divergence / dt units (1/s^2), as Stats::pressureResidual documents it and as the card reports it
+    // (2026-12-04, bug scan P2-N2: this was the divergence itself, 1/s, so a CPU run's number was 1 / dt = 200-800 times
+    // smaller than the card's for the same field; the parked two-phase step keeps its own line)
+    lastPressureResidual = postProjectionMaxDivergence / std::max(1.0e-8f, projectionDt());
 }
 
 // Ghost-fluid liquid fraction per cell from the particle mass splat; empty

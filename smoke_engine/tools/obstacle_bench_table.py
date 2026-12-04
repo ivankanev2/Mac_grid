@@ -36,10 +36,19 @@ GUARDS = {
     # the dataset channel: the wake frequency is read in bins of 1 / 20 s = 0.05 Hz, so the band is at least one bin
     # (MINE: the measure's resolution); the swirl (v rms over the gap speed) min.  Plate C: no guard (irregular wake, a finding)
     # Plate A sheds twice as fast after the fixes (less damping): its frequency band is re-recorded FOR THE USER TO CONFIRM.
-    "channel_f_A": (0.83, "band", 0.15),         # 0.846 / 0.846 Hz (2 runs) [0.415 +- 0.149: 0.398 / 0.448 / 0.398]
-    "channel_f_B": (0.415, "band", 0.149),       # 0.398 / 0.448 after the fixes (unchanged guard: 0.398 / 0.448 / 0.398)
-    "channel_swirl_A": (0.016, "min"),           # 0.044 / 0.037 (2 runs; worst - 3 x spread) [0.004: 0.028-0.036]
-    "channel_swirl_B": (0.144, "min"),           # 0.198 / 0.179 after the fixes (unchanged guard: 0.171-0.180)
+    # Re-recorded 2026-12-04 from 27 runs (reports/sim-overhaul-2026-12/progress.md, rounds 18 and 18b: the tree before the
+    # overhaul, the repo build and the sandbox build, each on several paths of the same run: 10 to 17 and 30 pictures
+    # per second give other frame boundaries, so another step sequence of the same physics).  The gate of 2026-12-04
+    # failed this row on its one run (A 0.647, B 0.697) although nothing had changed in the channel: the bands below
+    # had been recorded from two runs of one path, and the peak is the largest bin of a spectrum of which it holds only
+    # 20-70 %.  All three builds scatter alike: A 0.65-0.90 Hz, B 0.30-0.70 Hz (the old build 0.35-0.65).  The bands are
+    # that range plus one bin (0.05 Hz); they catch a wake that is gone or has moved to another regime, not a shift of
+    # one bin.  The swirl is the steadier measure (A 0.037-0.058, B 0.160-0.226 over the 27): its minima stay, B's with
+    # 3.5 standard deviations of room instead of 2.7.  Before: A 0.83 +- 0.15, B 0.415 +- 0.149, swirl B 0.144.
+    "channel_f_A": (0.77, "band", 0.18),         # 0.59-0.95 Hz
+    "channel_f_B": (0.50, "band", 0.25),         # 0.25-0.75 Hz
+    "channel_swirl_A": (0.016, "min"),           # mean 0.046, standard deviation 0.0055
+    "channel_swirl_B": (0.130, "min"),           # mean 0.193, standard deviation 0.018
 }
 
 # Published ranges and the method limits (written before the results)
