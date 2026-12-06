@@ -1289,6 +1289,8 @@ int main()
     if (const char* v = std::getenv("VIZIOR_WATER3D_DYE_SLAB_CENTRE")) ui.water3DDyeSlabCentre = std::clamp((float)std::atof(v), 0.0f, 1.0f);
     //   VIZIOR_WATER3D_PREVIEW=1: the real-time preview (cells twice the set size; ui.water3DPreview).
     if (const char* v = std::getenv("VIZIOR_WATER3D_PREVIEW")) ui.water3DPreview = (std::atoi(v) != 0);
+    //   VIZIOR_WATER3D_PREVIEW_STEPS=1|2: the preview's steps, up to one cell (as before 2026-12-04) or two (the default)
+    if (const char* v = std::getenv("VIZIOR_WATER3D_PREVIEW_STEPS")) ui.water3DPreviewTwoCellSteps = (std::atoi(v) >= 2);
     if (const char* v = std::getenv("VIZIOR_WATER3D_DYE_LINES")) { ui.water3DDyeLines = std::clamp(std::atoi(v), 1, 4); if (ui.water3DDyePortKind != 3) ui.water3DDyePortKind = 1; }
     if (const char* v = std::getenv("VIZIOR_WATER3D_DYE_STRIPE_MM")) ui.water3DDyeStripeMM = std::max(2.0f, (float)std::atof(v));
     if (const char* v = std::getenv("VIZIOR_WATER3D_DYE_FACTOR")) ui.water3DDyeFactor = std::atoi(v) >= 2 ? 2 : 1;

@@ -19,7 +19,19 @@
 # that fail belong to later plan rows (wave energy loss, bubble).  The CPU rows must repeat to every digit.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-B=build/Water3DBenchmark
+# 2026-12-05: every call of a tool runs under a time limit (W3D_ROW_LIMIT seconds, default 3600).  Gate 4 of 2026-12-04
+# stood for two and a half hours in the solid test (a test loop that never ended after the solver had stopped); a tool
+# that hangs now ends its row as a FAIL and the gate goes on.  B and W are shell functions: "$B args" works as before.
+ROW_LIMIT=${W3D_ROW_LIMIT:-3600}
+w3d_limited() {
+  local tool=$1; shift
+  timeout -k 30 "$ROW_LIMIT" "$tool" "$@"; local rc=$?
+  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then echo "ROW_TIMEOUT $tool $* (stopped after $ROW_LIMIT s)"; fi
+  return $rc
+}
+w3d_bench() { w3d_limited build/Water3DBenchmark "$@"; }
+w3d_run() { w3d_limited build/Water3DRun "$@"; }
+B=w3d_bench
 C=build/Water3DBackendCompare
 BASE=tools/check_baseline.txt
 FULL=0; UPDATE=0; VIEWER=1; KEEP=0
@@ -167,7 +179,7 @@ fi
 # 8b-8e. the command-line run with no window (plan step 7, build/Water3DRun, 2026-11-22): the workspace as set up, the
 #     viewer's own set-up code (src/water3d_setup.cpp), frames at exact simulated times, particle state files.
 #     Every row is also run with a deliberate error (--break) that must make it fail.
-W=build/Water3DRun
+W=w3d_run   # build/Water3DRun under the time limit (w3d_limited, at the top)
 # 8b. frame k is taken at exactly k / fps s of simulated time.  Limit 5e-9 s: four half-units of the float rounding
 #     of a 20 ms step (the solver's step is a float); at 30 fps, at 1000 fps (every frame shorter than one step) and
 #     at 7 fps (many steps a frame).  frame_late (the frame at the first step past its time) must fail.
@@ -651,7 +663,7 @@ fi
 #     break them).  The full benchmark (55 min) is
 #     tools/smooth_bench.sh without --gate.  The duct as is (density projection on) is printed as INFO: at 5 ms it carries
 #     0.93 Q right after the inlet (the finding of step 12).
-tools/smooth_bench.sh --gate --out "$OUT/smooth" > "$OUT/smooth.log" 2>&1
+timeout -k 30 $((2 * ROW_LIMIT)) tools/smooth_bench.sh --gate --out "$OUT/smooth" > "$OUT/smooth.log" 2>&1
 sn=0
 while IFS='|' read -r sname sverdict stext; do
   sn=$((sn + 1)); row "${sname#SMOOTH_ROW }" "$sverdict" "$stext"
@@ -698,7 +710,7 @@ fi
 #     Re), and guards (measured + spread, NOT physics) on the production cylinder (water, 2 mm, 20 ms) and on the dataset
 #     channel's plate wakes (pic must fail them).  The onset of shedding, the inclined plate, the CPU against the card and
 #     the convergence of the meter are in tools/obstacle_bench.sh without --gate.
-tools/obstacle_bench.sh --gate --out "$OUT/obstacle" > "$OUT/obstacle.log" 2>&1
+timeout -k 30 $((2 * ROW_LIMIT)) tools/obstacle_bench.sh --gate --out "$OUT/obstacle" > "$OUT/obstacle.log" 2>&1
 on=0
 while IFS='|' read -r oname overdict otext; do
   on=$((on + 1)); row "${oname#OBSTACLE_ROW }" "$overdict" "$otext"
@@ -941,7 +953,7 @@ fi
 #     Before 2026-12-03, 37 of its first 40 cases ran to the end with exit 0 and a silently replaced value (a rate of 0
 #     became 0.2 L/s, TWO_PHASE=0 switched two-phase on, an unknown option of another scene was ignored, a missing card
 #     gave a CPU run without the card-only physics, a stalled run wrote "complete": true).
-tools/check_run_options.sh "$W" > "$OUT/options.log" 2>&1
+timeout -k 30 "$ROW_LIMIT" tools/check_run_options.sh build/Water3DRun > "$OUT/options.log" 2>&1
 l=$(grep -E "^OPTIONS_RESULT" "$OUT/options.log" | tail -1)
 if echo "$l" | grep -q " fail=0"; then row "run tool: bad input refused" PASS "$l"; else row "run tool: bad input refused" FAIL "${l:-no result} (options.log)"; fi
 # 8ov-b. a non-finite value stops the run on the card (bug scan P2-N3: one NaN particle velocity made 79 % of the card's
@@ -1036,20 +1048,24 @@ fi
 # 8ov-i. the pool-surface set of the free-surface recipe (2026-12-04, the user's decision; bug scan IZ1): with the solver
 #     fixes at a free surface the top 8.5 mm run without transfer compensation and surface tension acts, unless
 #     --surface-set says otherwise; --surface-set 0 is the set before.  A 2 s fill each way: the record names the set,
-#     the default takes surface tension's steps (over 1.8 x those of the set before at 2 mm), no water is lost, no
-#     solve hits its cap, and no step moves water over 1.15 x the energy bound more than twice.
+#     no water is lost, no solve hits its cap, and no step moves water over 1.15 x the energy bound more than twice.
+#     Surface tension's step factor (2026-12-04, the user's decision): not given it is 0.94 at 2 mm and the run takes
+#     within 0.7-1.3 x the steps of the set before; --surface-step 0.235 is the factor before and takes over 1.8 x.
 PS="--scene rig --rig-mode empty --rig-lps 0.2 --solver-fixes 1 --set RIG_FRICTION=1 --film 1 --param filmEdgeBrake=1 --set RIG_CC=0.62 --time 2 --fps 10 --pictures 0 --quiet 1"
 $W $PS --out "$OUT/pool_a" > "$OUT/pool_a.log" 2>&1; pa=$?
 $W $PS --surface-set 0 --out "$OUT/pool_b" > "$OUT/pool_b.log" 2>&1; pb=$?
-rm -rf "$OUT/pool_a" "$OUT/pool_b"
+$W $PS --surface-step 0.235 --out "$OUT/pool_c" > "$OUT/pool_c.log" 2>&1; pc=$?
+rm -rf "$OUT/pool_a" "$OUT/pool_b" "$OUT/pool_c"
+pfa=$(tget RIG_SURFACE_SET step_factor "$OUT/pool_a.log"); pfc=$(tget RIG_SURFACE_SET step_factor "$OUT/pool_c.log")
+pnc=$(tget RIG_SPEED steps "$OUT/pool_c.log")
 psa=$(tget RIG_SURFACE_SET set "$OUT/pool_a.log"); psb=$(tget RIG_SURFACE_SET set "$OUT/pool_b.log")
 pna=$(tget RIG_SPEED steps "$OUT/pool_a.log"); pnb=$(tget RIG_SPEED steps "$OUT/pool_b.log")
 pla=$(tget RIG_FLOW lost_share "$OUT/pool_a.log"); pca=$(tget RIG_SOLVE cap_hits "$OUT/pool_a.log"); pma=$(tget RIG_SPEED steps_move_over_1.15_bound "$OUT/pool_a.log")
-if [ $pa -eq 0 ] && [ $pb -eq 0 ] && [ "$psa" = 2 ] && [ "$psb" = 0 ] && [ "${pca:-1}" = 0 ] \
-   && awk -v a="${pna:-0}" -v b="${pnb:-1}" -v l="${pla:-1}" -v m="${pma:-9}" 'BEGIN{ exit !(a > 1.8 * b && l < 1e-6 && l > -1e-6 && m <= 2) }'; then
-  row "rig: pool-surface set of the recipe" PASS "default: set $psa (band + surface tension), $pna steps, lost share $pla, $pma steps over 1.15 x the bound; --surface-set 0: set $psb, $pnb steps"
+if [ $pa -eq 0 ] && [ $pb -eq 0 ] && [ $pc -eq 0 ] && [ "$psa" = 2 ] && [ "$psb" = 0 ] && [ "${pca:-1}" = 0 ] && [ "$pfa" = 0.94 ] && [ "$pfc" = 0.235 ] \
+   && awk -v a="${pna:-0}" -v b="${pnb:-1}" -v c="${pnc:-0}" -v l="${pla:-1}" -v m="${pma:-9}" 'BEGIN{ exit !(a < 1.3 * b && a > 0.7 * b && c > 1.8 * b && l < 1e-6 && l > -1e-6 && m <= 2) }'; then
+  row "rig: pool-surface set of the recipe" PASS "default: set $psa (band + surface tension), step factor $pfa, $pna steps, lost share $pla, $pma steps over 1.15 x the bound; --surface-step 0.235: $pnc steps; --surface-set 0: set $psb, $pnb steps"
 else
-  row "rig: pool-surface set of the recipe" FAIL "exit $pa / $pb; set ${psa:-?} (want 2) / ${psb:-?} (want 0); steps ${pna:-?} / ${pnb:-?}; lost ${pla:-?}; cap hits ${pca:-?}; over 1.15 x ${pma:-?} (pool_*.log)"
+  row "rig: pool-surface set of the recipe" FAIL "exit $pa / $pb / $pc; set ${psa:-?} (want 2) / ${psb:-?} (want 0); step factor ${pfa:-?} (want 0.94) / ${pfc:-?} (want 0.235); steps ${pna:-?} / ${pnb:-?} / ${pnc:-?}; lost ${pla:-?}; cap hits ${pca:-?}; over 1.15 x ${pma:-?} (pool_*.log)"
 fi
 # 8ov-e. a lone drop on a surface (bug scan S2).  One particle (1 mm^3 of water) put 0.3 mm over the dry floor at 0.5 m/s
 #     along it, 0.3 s: held by its contact line it must be at rest at the end (model: sigma w (cos theta_R - cos theta_A)
@@ -1192,8 +1208,10 @@ fi
 echo
 if [ "$FAILS" -eq 0 ]; then
   echo "RESULT: all checks passed ($SKIPS skipped)"
+  tl=$(cat "$OUT"/*.log 2>/dev/null | grep -a -c "^ROW_TIMEOUT"); [ "${tl:-0}" -gt 0 ] && echo "NOTE: $tl tool call(s) hit the time limit of $ROW_LIMIT s (grep ROW_TIMEOUT in $OUT)"
   [ "$KEEP" -eq 0 ] && [ "$SKIPS" -eq 0 ] && rm -rf "$OUT"
   exit 0
 fi
+tl=$(cat "$OUT"/*.log 2>/dev/null | grep -a -c "^ROW_TIMEOUT"); [ "${tl:-0}" -gt 0 ] && echo "NOTE: $tl tool call(s) hit the time limit of $ROW_LIMIT s (grep ROW_TIMEOUT in $OUT)"
 echo "RESULT: $FAILS check(s) FAILED, logs kept in $OUT"
 exit 1

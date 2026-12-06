@@ -178,13 +178,15 @@ static void Water3DRecipeGroup(Frame& f) {
          "surface tension 22 / 0.5 and 21 / 5; surface tension alone (no device) 33 / 14-28 at 2 mm in two single runs. Needs the solver "
          "fixes at a free surface. Applied on restart.");
     if (ui.water3DSurfaceSet >= 2 || (ui.water3DSurfaceSet < 0 && ui.water3DSolverFixes == 1)) {
-        RowSliderFloat("Surface tension step factor##w3drig", &ui.water3DSurfaceTensionStep, 0.0f, 1.0f, ui.water3DSurfaceTensionStep <= 0.0f ? "%.2f (the solver's 0.235)" : "%.2f");
+        RowSliderFloat("Surface tension step factor##w3drig", &ui.water3DSurfaceTensionStep, 0.0f, 1.0f, ui.water3DSurfaceTensionStep <= 0.0f ? "%.2f (0.94 at 2 mm and up, else 0.235)" : "%.2f");
         ui.water3DSurfaceTensionStep = (ui.water3DSurfaceTensionStep <= 0.0f) ? 0.0f : std::clamp(ui.water3DSurfaceTensionStep, 0.05f, 1.0f);
         Help(K::Device, "Settings::water3DSurfaceTensionStep (VIZIOR_WATER3D_SURFACE_STEP; Water3DRun --surface-step; Params::capillaryStepFactor)",
              "Surface tension as an explicit force limits the time step to this factor times sqrt(rho dx^3 / (4 pi sigma)): 0.235 gives 0.69 ms "
              "at 2 mm (2.4 times the steps) and 0.34 ms at 1.25 mm (2.7 times). Measured: at 2 mm 0.94 costs no extra steps and the pool is as "
              "smooth (22 / 3); at 1.25 mm the pool away from the jets gets rougher as the factor grows (5 % steeper than 30 degrees at 0.235, "
-             "17 % at 0.47, 28 % at 0.94).");
+             "17 % at 0.47, 28 % at 0.94). Left at 0 the factor is therefore 0.94 at cells of 2 mm and coarser and 0.235 at finer cells "
+             "(since 2026-12-04; set 0.235 here for the steps before). Known limit at 0.94: a large drop at rest (10 cells across) breaks up; "
+             "the rig has none.");
     }
     RowInputText("Solver settings by name##w3drig", ui.water3DParamOverrides, sizeof(ui.water3DParamOverrides));
     Help(K::Device, "Settings::water3DParamOverrides (VIZIOR_WATER3D_PARAM=\"name=value;name=value\"; Water3DRun --param NAME=VALUE)",
@@ -1431,6 +1433,10 @@ void Water3DViewTab(Frame& f) {
     Help(K::Display, "ui.water3DSmoothDisplay (VIZIOR_SIM_SLICES=0 turns it off)", "On (default): on the graphics card the simulation step runs in time slices between the frames, so the window is drawn 60 times a second and the camera stays smooth however long a step takes; the picture of the water and the dye changes when a step is finished. Only states the simulation produced are shown, none in between. Display only: the step and its results are the same with it off. Off: one whole step per frame, as before. Not used with the slice view, the particle views, the CPU backend or during a bake.");
     Check("Real-time preview (coarse cells)", &ui.water3DPreview);
     Help(K::Display, "ui.water3DPreview (VIZIOR_WATER3D_PREVIEW=1)", "Off (default): the simulation runs on the set cell size, however long that takes (the channel at 2 mm: about a third of real time on the RTX 4070 SUPER). On: at the next restart the tank is built with cells twice the set size (the channel: 4 mm, an eighth of the cells and particles), which keeps up with the clock: one simulated second per second. A preview only and not for data: the flow is the coarser grid's and differs from the fine one (thinner features are lost, more numerical damping). A bake of the workspace as set up ignores this switch and uses the set cell size; a bake of the live simulation is refused while the preview runs; the status bar says PREVIEW. Tank given in metres only. Applied on restart.");
+    if (ui.water3DPreview) {
+        Check("Preview: steps of up to two cells", &ui.water3DPreviewTwoCellSteps);
+        Help(K::Display, "ui.water3DPreviewTwoCellSteps (VIZIOR_WATER3D_PREVIEW_STEPS=1 switches it off)", "On (default since 2026-12-04): while the preview runs, the fastest water may cross twice the set cells per step (CFL x 2, at most 2 cells), which takes about 1.7 times fewer steps. A numerical setting (time integration), preview only: bakes and Water3DRun never use it. Measured in the rig at 4 mm cells and 0.2 L/s against steps of one cell: filling 0.64 -> 1.05 times real time and filled 0.45 -> 0.73 (solver alone); level, volume, front, wakes, pool roughness and speed kicks within the run-to-run scatter; the jets land 1.2 mm shorter and the front's tip reaches the outlet wall about 0.1 s early. At 0.4 and 0.8 L/s (10-14 s, filling and filled) it ran as sound as with steps of one cell: no water lost, no speed kicks, the level within 2 mm; at 0.8 L/s the jets land 7 mm shorter. In the viewer on the RTX 4070 SUPER: 1.0 times real time while the trough fills and 0.8 once it is full and spilling (0.9 and 0.45 with steps of one cell); started full 0.68 (0.43). Not measured beyond 24 s or with dye. A stress test (a glass thrown at its wall) ran clean up to 3 cells per step and blew up in 1 run of 4 at 4 cells, so 2 is inside the range with room. Off: steps of one cell, the preview as before. Takes effect at once.");
+    }
     Check("Limit the render rate", &ui.water3DThrottleRendering);
     Help(K::Display, "ui.water3DThrottleRendering", "On: the image is refreshed at most at the rate below while the simulation runs, the steps in between are not drawn. Off (default): every frame; a frame costs about half a millisecond on the GPU path.");
     ImGui::BeginDisabled(!ui.water3DThrottleRendering);
@@ -1469,6 +1475,7 @@ void Water3DViewTab(Frame& f) {
         ui.waterAlpha = d.waterAlpha;
         ui.water3DSmoothDisplay = d.water3DSmoothDisplay;
         ui.water3DPreview = d.water3DPreview;
+        ui.water3DPreviewTwoCellSteps = d.water3DPreviewTwoCellSteps;
         ui.water3DThrottleRendering = d.water3DThrottleRendering;
         ui.water3DRenderFPS = d.water3DRenderFPS;
         ui.volumeRenderScale = d.volumeRenderScale;

@@ -468,7 +468,7 @@ static RunStatus BuildRunStatus(Frame& f)
         case kWorkspaceWater3D: {
             const MACWater3D& w = f.water3D;
             const MACWater3D::Stats& st = w.stats();
-            const MACWater3D::TimeStepLimits lim = w.timeStepLimits(ui.dtMax, ui.cfl, st.maxSpeed);
+            const MACWater3D::TimeStepLimits lim = w.timeStepLimits(ui.dtMax, ui.water3DStepCells(), st.maxSpeed);
             s.time = w.simulatedTime();
             std::snprintf(s.grid, sizeof(s.grid), "%d x %d x %d", w.nx, w.ny, w.nz);
             std::snprintf(s.cell, sizeof(s.cell), "%.4g mm", 1000.0f * w.dx);
@@ -678,7 +678,8 @@ static void DrawStatusBar(Frame& f)
         ImGui::PushStyleColor(ImGuiCol_Text, kVizWarning);
         // 2026-12-04: the label names the cells that run and the set size they stand in for (the real-time mode is the
         // preview, the user's decision of that day; the set size keeps its accuracy rules)
-        std::snprintf(cell, sizeof(cell), "PREVIEW: %s cells instead of %.4g mm (not for data)", s.cell, (double)ui.water3DCellSizeMM);
+        std::snprintf(cell, sizeof(cell), "PREVIEW: %s cells instead of %.4g mm%s (not for data)", s.cell, (double)ui.water3DCellSizeMM,
+                      ui.water3DPreviewTwoCellSteps ? ", steps of up to 2 cells" : "");
         FixedCell(cell, cell);
         ImGui::PopStyleColor();
     }
@@ -894,7 +895,7 @@ static void DrawViziorHub(Frame& f)
             // The step the solver's rule gives now, and which limit sets it
             // (cap = largest step; cell crossing = CFL x cell / max speed;
             // gravity = sqrt(cell / g), about 10 ms at 1 mm cells).
-            const MACWater3D::TimeStepLimits lim = f.water3D.timeStepLimits(ui.dtMax, ui.cfl, f.water3D.stats().maxSpeed);
+            const MACWater3D::TimeStepLimits lim = f.water3D.timeStepLimits(ui.dtMax, ui.water3DStepCells(), f.water3D.stats().maxSpeed);
             char crossing[32];
             if (lim.cellCrossing < 10.0f) std::snprintf(crossing, sizeof(crossing), "%.3f ms", LiveNum(1000.0f * lim.cellCrossing, 0.01, 999.0));
             else std::snprintf(crossing, sizeof(crossing), "none (at rest)");

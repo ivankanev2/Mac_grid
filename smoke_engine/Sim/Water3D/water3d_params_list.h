@@ -28,7 +28,7 @@
     X(b, pressureMGKeepSurface) X(b, pressureFlexibleCG) X(f, pressureMGRelativeTol) X(f, diffuseOmega) \
     X(f, reseedRelaxStrength) X(b, openTop) X(b, liquidFillsBox) X(b, outletPlusX) X(b, useAPIC) X(b, freeSlipWalls) \
     X(b, ghostFluidSurface) X(b, densityProjection) X(f, densityRelaxTime) X(f, densityDeadBand) X(f, densityMaxError) \
-    X(b, inflowParticlesToFace) X(b, densityCorrectsPositions) X(b, densityMeanWithOutlet) X(f, densityMeanOutletBand) \
+    X(b, inflowParticlesToFace) X(b, densityCorrectsPositions) X(f, densityCorrectionRelativeTol) X(b, densityMeanWithOutlet) X(f, densityMeanOutletBand) \
     X(b, twoPhase) X(f, liquidDensity) X(f, airDensity) X(f, surfaceTension) X(f, twoPhaseParticleRadius) \
     X(f, twoPhaseEscapeRadius) X(b, twoPhaseBumping) X(f, twoPhaseCarveRadius) X(b, twoPhaseVolumeControl) \
     X(f, twoPhaseVolumeGain) X(f, twoPhaseVolumeRefDt) X(f, twoPhaseAirMaxSpeed) X(b, twoPhaseLiquidInterface) \

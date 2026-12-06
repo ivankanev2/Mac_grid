@@ -597,7 +597,8 @@ void step(MACWater3D& w3, UI::Settings& s, float dt) {
 float ruleStep(const MACWater3D& w3, const UI::Settings& s, MACWater3D::StepLimit& binding) {
     // Params::stepSpeedWaterFaces (2026-12-02, rig leftovers item 2): only the faces that carry water set the step
     const float speed = (w3.params.stepSpeedWaterFaces && !w3.params.twoPhase) ? w3.stats().maxWaterFaceSpeed : w3.stats().maxSpeed;
-    const MACWater3D::TimeStepLimits limits = w3.timeStepLimits(s.dtMax, s.cfl, speed);
+    // Settings::water3DStepCells: the CFL setting; twice that (at most 2 cells) while the viewer's preview runs
+    const MACWater3D::TimeStepLimits limits = w3.timeStepLimits(s.dtMax, s.water3DStepCells(), speed);
     // Params::capillaryPressure (2026-12-02, plan step 31): its explicit limit counts as the cap's (infinite when off)
     const float dtCFL = std::min(std::min(limits.cellCrossing, limits.gravity), limits.capillary);
     binding = limits.binding;
@@ -792,7 +793,10 @@ bool applyRecipe(MACWater3D& w3, UI::Settings& s, std::string* refused) {
         }
         if (surfaceSet >= 2) {
             p.capillaryPressure = true;
+            // the step factor: as given; not given: kSurfaceStepCoarse (0.94) at 2 mm cells and coarser, the solver's
+            // own 0.235 at finer cells (water3d_setup.h has the measurement and the known limit)
             if (s.water3DSurfaceTensionStep > 0.0f) p.capillaryStepFactor = s.water3DSurfaceTensionStep;
+            else if ((double)w3.dx >= kSurfaceStepCoarseCell) p.capillaryStepFactor = kSurfaceStepCoarse;
         }
     }
     // 4. Solver settings by name: they have the last word.

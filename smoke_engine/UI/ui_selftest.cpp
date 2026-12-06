@@ -716,6 +716,22 @@ void BuildChecks() {
                const bool tank = f.ui.water3DTankMode && setMM > 0.0f;
                return std::fabs(runMM - wantMM) < 1.0e-3f * wantMM && f.ui.water3DPreviewRunning == (tank && i == 0);
            }, 6, 2);
+    Custom("Water 3D preview steps (2026-12-04): the step rule's cells per step are the CFL setting, twice that (at most 2) only while the preview runs with its two-cell switch on",
+           [](Frame&, int) {},
+           [](Frame& f, int, std::string& t) {
+               Settings a = f.ui;
+               a.cfl = 0.9f;
+               a.water3DPreviewRunning = false; a.water3DPreviewTwoCellSteps = true;
+               const float plain = a.water3DStepCells();
+               a.water3DPreviewRunning = true;
+               const float two = a.water3DStepCells();
+               a.water3DPreviewTwoCellSteps = false;
+               const float off = a.water3DStepCells();
+               a.water3DPreviewTwoCellSteps = true; a.cfl = 1.5f;
+               const float capped = a.water3DStepCells();
+               t = "no preview " + Num(plain) + ", preview " + Num(two) + ", preview with the switch off " + Num(off) + ", CFL 1.5 in the preview " + Num(capped);
+               return std::fabs(plain - 0.9f) < 1.0e-6f && std::fabs(two - 1.8f) < 1.0e-6f && std::fabs(off - 0.9f) < 1.0e-6f && std::fabs(capped - 2.0f) < 1.0e-6f;
+           }, 1, 1);
     Custom("Water 3D dye jets (2026-11-28): 3 rows x 3 round ports of 8 mm, not the same through the depth; a row has one colour (red, green, white from the floor up); 2 x 4 of 12 mm",
            [](Frame& f, int i) {
                f.ui.water3DDyeOn = true; f.ui.water3DDyePortKind = 3; f.ui.water3DDyeColours = 3; f.ui.water3DDyePulsed = false;

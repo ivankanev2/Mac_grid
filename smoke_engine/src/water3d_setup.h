@@ -297,6 +297,16 @@ const char* rigPlateDyeWhereName(int where);   // "tip" "up" "down"
 // RIG_WARNING, the Inspector shows the row in the warning colour.  The standard holes are at 0.99 or above at 1 to 2 mm cells
 // (the sub-samples' quadrature).
 constexpr double kOpeningOpenShareWarn = 0.98;
+// Surface tension's step factor when none is given (SURFACE_STEP, --surface-step; 2026-12-04, the user's decision): 0.94
+// at cells of 2 mm and coarser, the solver's own 0.235 (Params::capillaryStepFactor) at finer cells.  Measured in the
+// rig at 2 mm (three runs each, share of the pool top steeper than 30 degrees near the jets / away from them): 22.5 / 0.5
+// at 0.235 and 21.5 / 2.4-3.8 at 0.94, water at rest stays at rest, no more speed kicks, and no extra steps (the flow's
+// own limit is 1.6 ms there) against 2.3 times the steps at 0.235.  At 1.25 mm the pool away from the jets roughens as
+// the factor grows (5 % -> 17 % at 0.47 -> 28 % at 0.94) and speed kicks return, so finer cells keep 0.235.
+// KNOWN LIMIT: a resolved drop at rest (10 cells across, plan step 31) broke up at steps of 1 and 2 ms and held at 0.7 ms;
+// the rig has no such drops (its drops are 1-3 cells, where the force is faded out), a scene that has them wants 0.235.
+constexpr double kSurfaceStepCoarseCell = 0.0019;   // m: "2 mm and coarser" with room for rounding
+constexpr float kSurfaceStepCoarse = 0.94f;
 int rigPlateDyeWhereMask(const char* list);    // "tip,up" -> 1 | 2 (Settings::water3DRigPlateDyeWhere); -1 for an unknown name
 // The ports into MACWater3D::dyeSources (rebuilt when their geometry, colour, rate or timing changes; otherwise only the
 // open switches follow the settings).  Nothing happens while the ports were never switched on (the default).

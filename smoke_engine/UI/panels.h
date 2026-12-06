@@ -129,6 +129,19 @@ struct Settings {
     // simulation is refused while it runs.  water3DPreviewRunning: the running tank was built that way (read-out).
     bool  water3DPreview = false;
     bool  water3DPreviewRunning = false;
+    // The preview's steps (2026-12-04, the user's decision after the measurement; VIZIOR_WATER3D_PREVIEW_STEPS=1 = off):
+    // while the preview runs, the step rule lets the fastest water cross twice the set cells per step (CFL x 2, at most
+    // 2 cells).  Measured in the rig at 4 mm, 0.2 L/s (reports/sim-overhaul-2026-12/preview-two-cell-steps-2026-12-04.md):
+    // 1.7 times fewer steps (fill 0.64 -> 1.05 x real time, filled 0.45 -> 0.73 x, solver alone); level, volume, front,
+    // wakes, pool roughness and speed kicks within the scatter of the one-cell preview; jets land 1.2 mm shorter, the
+    // front's tip about 0.1 s early.  A NUMERICAL SETTING (time integration).  Never in a bake or in Water3DRun.
+    bool  water3DPreviewTwoCellSteps = true;
+    // cells the fastest water may cross per step in the step rule (MACWater3D::timeStepLimits' cfl): the CFL setting, or
+    // the preview's doubled one
+    float water3DStepCells() const {
+        if (!(water3DPreviewRunning && water3DPreviewTwoCellSteps)) return cfl;
+        return (2.0f * cfl < 2.0f) ? 2.0f * cfl : 2.0f;
+    }
     float water3DRenderFPS = 30.0f;
 
     bool  showCombinedView = true;
@@ -348,7 +361,8 @@ struct Settings {
                                            // the solver fixes at a free surface and 0 otherwise (the user's decision of 2026-12-04).
                                            // 0 none (the set before), 1 no transfer compensation in the top 8.5 mm at all air, 2 that +
                                            // surface tension as a pressure jump (card only), 3 surface tension alone.  Bug scan IZ1
-    float water3DSurfaceTensionStep = 0.0f;   // with 2 or 3: the surface tension's step factor (SURFACE_STEP; 0 = the solver's 0.235)
+    float water3DSurfaceTensionStep = 0.0f;   // with 2 or 3: the surface tension's step factor (SURFACE_STEP; 0 = not given: 0.94 at
+                                              // cells of 2 mm and coarser, the solver's 0.235 at finer ones; Water3DSetup::kSurfaceStepCoarse)
     char  water3DParamOverrides[768] = ""; // solver settings by name, "name=value;name=value", applied last (PARAM; --param)
     bool  water3DFilmUntilDone = false;    // runtime: FILM_UNTIL has acted in this run
     char  water3DRecipeRefused[256] = "";  // runtime: why the last start's recipe was refused (empty = it was applied)

@@ -128,8 +128,21 @@ struct AuditSample {
     double streamSurfaceR = 0.0, streamDropR = 0.0, streamParticleR = 0.0;   // source "nozzle" without a solid: radii in the band 0.3-0.6 of the tank height (m)
 };
 
+// Audit runs the solver's fault check stopped (2026-12-05): counted over the rows of one --solid-test, with the texts.
+inline int g_auditStoppedRuns = 0;
+inline std::string g_auditStoppedText;
+// the same for runs at more than kAuditStepCellsTested cells per step: a known limit, see solidAuditRows' last rows
+inline int g_auditStoppedBeyond = 0;
+inline std::string g_auditStoppedBeyondText;
+constexpr float kAuditStepCellsTested = 3.0f;
+
 struct AuditResult {
     bool ok = false;
+    // 2026-12-05: the solver raised a fault (MACWater3D::fault) or the step rule gave no step: the run ended at stoppedAt.
+    // Before, the loop went on for ever (a stopped solver reports a speed that is not finite, the step rule then gives 0).
+    bool stopped = false;
+    double stoppedAt = -1.0;
+    std::string stoppedText;
     bool cuda = false;
     int n0 = 0, nEnd = 0;
     long long crossIn = 0, crossOut = 0, tunnels = 0, jumps = 0;
@@ -536,8 +549,18 @@ AuditResult runSolidAudit(const AuditCase& c) {
         const float dtCFL = std::min(lim.cellCrossing, lim.gravity);
         float dt = std::min(c.dtCap, dtCFL);
         if (c.dtMin <= dtCFL) dt = std::max(dt, c.dtMin);
+        if (!(dt > 0.0f) || !std::isfinite(dt)) {
+            R.stopped = true; R.stoppedAt = tNow;
+            R.stoppedText = "the step rule gave no step (dt = " + std::to_string(dt) + " s at a fastest speed of " + std::to_string(speedHint) + " m/s)";
+            break;
+        }
         sim->setDt(dt);
         sim->step();
+        if (sim->fault() != MACWater3D::Fault::None) {
+            R.stopped = true; R.stoppedAt = tNow;
+            R.stoppedText = sim->faultMessage();
+            break;
+        }
         tNow += dt;
         dtLast = dt;
         ++R.steps;
@@ -874,7 +897,16 @@ AuditResult runSolidAudit(const AuditCase& c) {
     }
     R.nEnd = R.samples.empty() ? R.n0 : R.samples.back().n;
     R.deliveredParticles = nozzle ? sim->emitterReport(0).delivered / pv : 0.0;
-    R.ok = true;
+    R.ok = !R.stopped;
+    if (R.stopped) {
+        const std::string what = "solid=" + c.solid + " source=" + c.source + " cells_per_step=" + std::to_string(c.cfl) + " stopped at t = " +
+                                 std::to_string(R.stoppedAt) + " s after " + std::to_string(R.steps) + " steps: " + R.stoppedText;
+        const bool beyond = c.cfl > kAuditStepCellsTested;
+        ++(beyond ? g_auditStoppedBeyond : g_auditStoppedRuns);
+        std::string& text = beyond ? g_auditStoppedBeyondText : g_auditStoppedText;
+        text += (text.empty() ? "" : " | ") + what;
+        std::cout << "AUDIT_STOPPED " << what << std::endl;
+    }
     if (!c.quiet) {
         std::cout << "AUDIT_SUM solid=" << c.solid << " source=" << c.source << " backend=" << (R.cuda ? "gpu" : "cpu")
                   << " steps=" << R.steps << " small_steps=" << R.smallSteps << " max_cells_per_step=" << fmt(R.maxCellsPerStep, 3)
@@ -1138,8 +1170,12 @@ void solidAuditRows(const Options& opt) {
     auto through = [](const AuditResult& r) { return (double)(r.crossIn + r.crossOut + r.tunnels); };
     auto noteOf = [](const AuditResult& r) {
         return std::to_string(r.n0) + " -> " + std::to_string(r.nEnd) + " particles, " + std::to_string(r.steps) + " steps, fastest face x dt up to " +
-               fmt(r.maxCellsPerStep, 3) + " cells";
+               fmt(r.maxCellsPerStep, 3) + " cells" + (r.stopped ? "; THE RUN WAS STOPPED at t = " + fmt(r.stoppedAt, 3) + " s (" + r.stoppedText + ")" : "");
     };
+    g_auditStoppedRuns = 0;
+    g_auditStoppedText.clear();
+    g_auditStoppedBeyond = 0;
+    g_auditStoppedBeyondText.clear();
 
     // S11. A glass half full thrown at its wall: no particle through the
     // 2-cell wall, with the step rule at 0.5, 1, 2 and 4 cells per step and
@@ -1403,4 +1439,15 @@ void solidAuditRows(const Options& opt) {
                        "0: the surface does not draw the stream there at all; above 1: the display blur spans 5 cells (row 28)");
         }
     }
+    // 2026-12-05: a run the solver's fault check stopped proves nothing about the rows above (a stopped throw has "0
+    // particles through the wall"); this row fails for every such run of this call and names them.
+    addUnitRow("S_audit_runs_stopped_" + tag, "audit runs of this call, at 3 cells per step or fewer, that the solver's fault check or a zero step stopped before their end",
+               (double)g_auditStoppedRuns, 0.0, 0.0, false, "runs", g_auditStoppedText.empty() ? std::string("none") : g_auditStoppedText);
+    // KNOWN LIMIT (2026-12-05, measured): at 4 cells per step S11's throw blows up in about 1 run of 4 (speeds past 1e4 m/s,
+    // then a particle that is not finite; the same before the speed work of 2026-12-04); at 2, 2.5 and 3 cells per step
+    // none of 36 runs did.  The step rule of a run is 0.9 cells, the viewer's preview 1.8.  TIME INTEGRATION beyond its
+    // range, not a wall leak: the row is kept so that every such run is on record.
+    addUnitRow("S_audit_runs_stopped_over_3_cells_per_step_" + tag, "the same at more than 3 cells per step (S11's 4-cell throw)",
+               (double)g_auditStoppedBeyond, 0.0, 0.0, false, "runs", g_auditStoppedBeyondText.empty() ? std::string("none") : g_auditStoppedBeyondText,
+               "known limit: the run blows up at 4 cells per step in about 1 of 4; clean at 3 cells and fewer; production steps are 0.9 cells, the preview's 1.8");
 }

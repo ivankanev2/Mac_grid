@@ -6495,7 +6495,9 @@ bool solvePressureMGPCG(MACWater3DCudaBackend* b, MACWater3D& sim, int mode = 0)
     mgResidualListKernel<<<gridFor(fluidCount), kThreads>>>(L0, fl, b->d_pressure, b->d_rhs, b->d_cgR, openTop, nullptr);
 
     const float tolRhs = std::max(0.0f, b->params.pressureTol) * invDt;   // scaled with the box (takeParams)
-    const float relTol = std::max(0.0f, b->params.pressureMGRelativeTol);
+    // Params::densityCorrectionRelativeTol (an experiment switch, 0 = off): the density correction's own relative tolerance
+    const float relTol = (mode == 2 && b->params.densityCorrectionRelativeTol > 0.0f)
+                             ? b->params.densityCorrectionRelativeTol : std::max(0.0f, b->params.pressureMGRelativeTol);
     const int maxIters = clampi3D(b->params.pressureMGVCycles, 1, 500);
     // Params::pressureMGCoarseItersFreeSurface (2026-12-04): fewer sweeps of the coarsest level where the water has a
     // free surface (measured: the same iteration counts there; not in a full box)

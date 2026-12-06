@@ -702,6 +702,11 @@ struct MACWater3D {
         // correction while their velocities are read from the velocity only.  Costs one more solve per step.
         // NUMERICAL DEVICE.  Single phase.
         bool densityCorrectsPositions = false;
+        // 2026-12-04 (speed work; an experiment switch, 0 = off = the projection's pressureMGRelativeTol): the relative
+        // tolerance of the density-correction solve alone (card).  The correction is a soft push repeated every step
+        // (relaxed over at least 4 steps), so an inexact answer is corrected again by the next step; whether a looser
+        // tolerance is free is a measurement (volume, density error, flow through sections), not a default.
+        float densityCorrectionRelativeTol = 0.0f;
         // densityMeanWithOutlet: the global mean-error term of the density
         // target (densityTargetDivergence: meanErr) in full also when the box
         // has an outlet (Params::outletPlusX).  Off (the default): with an
